@@ -130,3 +130,64 @@ Plan: `docs/plans/WP-B01-librumble-bot.md` in the `near` repository (revision 5,
   `w4_actorless_move_of_self_is_not_an_echo`, `echo_with_another_actor_is_not_ours` and
   `w10_noop_detected_after_barrier_not_before`; letting an echo win over a denial failed
   `denial_and_echo_reports_denied` and `concurrent_create_with_same_name_reports_denied`.
+
+## B6: fake server I (world, connections, handshake, scripts, transcripts)
+
+- `wire.rs` (not in the plan's file list, added because three modules need it): framing helpers on librumble's public
+  codecs only (`tcp::write_frame`, `message::write_message`/`read_message`); the `async fn`s run over a `Vec`/slice and
+  complete without suspending, so they are polled once with `Waker::noop()` and the helpers stay synchronous. The fake
+  needs no `prost` dependency (the codecs are generic over the message type; `mumble_proto` does not re-export it).
+- `world.rs`: `FakeServer` (cloneable handle over one `Mutex<State>`, never held across an await), `FakeServerBuilder`
+  (version, release, welcome text, `max_bandwidth`, `max_users`, text limits, server password, `ServerSync`
+  permission bits, autoban parameters, `stream_capacity`, `channel(id, parent, name)`, `user(session, name, channel)`),
+  `ConnId`, `NotConnected`, `Received` (frame plus decoded message; `Debug` omits the payload), `ClientHello`
+  (release, `version_v2`, username, `client_type`, opus, token count; no password), `UserInfo`.
+  Controls: `push`, `push_raw`, `push_bytes`, `stall_pings`/`resume_pings`, `drop_connection`, `reject_next`,
+  `hang_next`, `script`, `script_next`, `mark`; queries: `connections`, `is_closed`, `session_of`, `hello`, `users`,
+  `received`, `received_messages`, `transcript`. `connect()`/`connect_from(address)` return the id and the client end
+  of a `tokio::io::duplex` (plain stream, no TLS; it replaces the stream a TLS connector returns).
+- Autoban follows `Meta::banCheck` (`Meta.cpp:998-1021`) and `successfulConnectionFrom` (`:987-997`): an attempt
+  from a host that is not banned is recorded, the attempt after `autoban_attempts` inside the timeframe bans the host;
+  a banned host gets a stream that ends at once and does not add attempts; tokio `Instant`, so paused time works.
+- `conn.rs`: one task per connection plus a reader task that calls `tcp::read_frame` (not cancel-safe, so it never
+  races) and hands frames over a channel. The task takes one frame at a time and finishes everything for it before
+  the next. `select!` is biased: controls, then the script's sleep, then frames; while a script sleeps, frames stay
+  unread. A framing error (an oversized header included) or end of stream closes the connection. A frame that does not
+  decode is recorded with `message: None` and ignored, as Murmur ignores a failed `ParseFromArray`.
+  The model of a live connection is the `dispatch` method: `Ping` echo (`Messages.cpp:2127-2156`: timestamp back,
+  the server's four counters, which are zero) and nothing else. **B9 adds its semantics in `Conn::dispatch`** (the
+  one place outside its own files it has to touch); B11 does the same for tunnel relay.
+- `handshake.rs`: server `Version` first; `Version`/`Authenticate` from the client; checks in Murmur's order
+  (invalid name, server password, name in use from another address, server full); a name reused from the same
+  address kicks the ghost (`UserRemove` with the reason of `Messages.cpp:350`, then close); burst `CryptSetup`
+  (fixed valid bytes), `CodecVersion`, channels breadth first, own `UserState` (broadcast to the others first),
+  the other users, `ServerSync`, `ServerConfig`. Pre-authentication frames other than `Version`/`Authenticate` are
+  dropped. `ServerConfig` comes after `ServerSync`, so a `Connection` delivers it as its first event.
+  A closing connection broadcasts an actor-less `UserRemove`. `SuperUser`, registered ids and certificates are not
+  modelled (B9 with the permission oracle); the minimal `ChannelRecord`/`UserRecord` of `world.rs` are what B9's
+  `model.rs` replaces.
+- `script.rs`: `Script` (`send`, `sleep`, `reply_to(kind, closure)`, `await_frame(kind)`, `close`) and `Out`
+  (`Message`, `Raw`, `Bytes`). While a script runs, it owns the connection: other frames are recorded and dropped
+  and the model, pings included, is silent; after the last step the model resumes. `script_next` arms the next
+  handshake.
+- `transcript.rs`: `Transcript` of `Entry` (window marker, frame, raw bytes), `Names` (session/channel ids to
+  scenario-local names), `render_message`/`render_frame` (type and the fields the matchers read; ping timestamps,
+  key material and versions are left out so a run reproduces), `since_window`, `messages`.
+- Dev-dependency added to the fake: `tokio` with `test-util` (same crate and feature as D17 lists for `mumble-bot`;
+  no new package, `Cargo.lock` unchanged).
+- Tests: `wire` 4, `transcript` 6, `selftest.rs` 31 (raw `mumble_client::Connection`s and raw streams under paused
+  time): burst order and content, text limits reaching the client, hello recording (bot type, trimmed name, no
+  password in `Debug`), every reject kind, `reject_next`, `hang_next` plus a late pushed `ServerSync`, messages before
+  `Authenticate` dropped, ping echo, pong after the script's output, sleeping connection not reading ahead, wire-order
+  recording with undecodable and tunnel frames, `stall_pings`, `push`/`push_raw` (invalid UTF-8 repaired by
+  librumble)/`push_bytes` (half frame), `NotConnected`, shared users and join/leave broadcast, ghost kick, autoban
+  (11th banned, 300 s expiry, other host unaffected, window expiry, tuning, off, successful connections not counted),
+  five script scenarios, oversized client header, client close, window markers. `cargo test -p mumble-bot-fake`: 41
+  tests green (repeated five times, no flake).
+- Fail-before (mutations on a scratch copy, each run against the self-tests): autoban threshold `>=` instead of `>`
+  failed 2 tests; the ping echo ignoring the stall flag failed `stalled_pings_get_no_answer_until_resumed`; echoing
+  timestamp 0 failed 5; no broadcast of a joining user, a silent departure and no ghost kick each failed their
+  test; `ServerSync` before the user states failed the burst-order test; the model answering during a script
+  failed 4; reading frames while a script sleeps failed `a_sleeping_connection_does_not_read_ahead`.
+- Not done here (other tasks): `before_frame`, `async_effects`, read-only flag, permission policy, server
+  limiter, user/channel/text/blob semantics, tunnel relay (B9, B11).
