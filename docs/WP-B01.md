@@ -89,3 +89,44 @@ Plan: `docs/plans/WP-B01-librumble-bot.md` in the `near` repository (revision 5,
 - The private modules carry `#![allow(dead_code, reason = ...)]` until the actor and voice task use them.
 - Tests: ratelimit 11, budget 9, backoff 9, stats 7, bitrate 8, gain 6, pacer 9 plus one config test.
   `cargo test -p mumble-bot`: whole crate green (136 unit, 2 integration).
+
+## B5: command types, matchers and correlation
+
+- `command.rs`: public `Outcome<T>` (`applied`, `is_applied`, `map`), `NoEffectReason`, `NotApplied`, `CommandResult`,
+  `TextOutcome`, `Denial` (with `Display`), `DenialKind`, `TextTarget`, `InvalidArgument` (`EmptyText`), `CommandError`;
+  crate-private `CommandKind` (one variant per row of plan 3.4.3; kick and ban are one variant with a `ban` flag),
+  `Recipient` (a `TextTarget` with `CurrentChannel` resolved by `TextTarget::resolve`), `Wire` (the message a command
+  sends, with `check_limits`), `Payload`, `Answer` (`Outcome` or `Text`), `Reply` (a oneshot of
+  `Result<Answer, CommandError>`; the `Bot` methods type it) and `Matcher`.
+  `CommandKind` also offers `validate`, `check_present` (`UserNotPresent`/`ChannelNotPresent`, D9), `is_limited(own)`
+  and `wire(own)`. `error.rs` re-exports `CommandError`, `InvalidArgument` and `NotApplied`.
+- Choices where the plan was silent or differs:
+  - `DenialKind` uses `SessionId` for `subject` and the `MissingCertificate` session (the plan's rev. 6 text still
+    says `u32`; D9 names plain `SessionId`). A denial without `channel_id` reports `ChannelId(0)`, a missing type is
+    `Text`, an unknown type is `Unknown(raw)`.
+  - `Matcher::new(kind, own)` stores the bot's own session, so `observe(message, changes)` has no `own` argument.
+    Matchers read the raw message for attribution (actor, session, fields) and the state's `Change`s only for the
+    echoed entity and to tell a blob reply (`Change::BlobReply`) from a description echo.
+  - A matched window whose entity is gone after the barrier falls back to the echo; with neither it is
+    `NoEffect(TargetGone)`.
+  - Blob commands match an actor-less `UserState`/`ChannelState` that carries the field (plan table); the payload is
+    the message's content (`Payload::Text`/`Bytes`).
+- `correlate.rs`: `PingFifo` (`push`, `mark_written`, `mark_rejected`, `observe`, `on_pong`, `teardown`), `InFlight`
+  (keepalive or command; the ping timestamp is the id the writer reports `Written`/`Rejected` with), `Closed::finish`
+  (answers from the state as of the pong, or `Rejected`), `PongResult` (`Closed`, `Lost`, `Unknown`), `finalize`,
+  `finalize_teardown`, `diagnose`.
+  - `observe` returns a denial that no command owns (front is a keepalive or the FIFO is empty) for
+    `Event::UnattributedDenial`.
+  - On a pong for a later entry, the skipped entries fail with `CorrelationLost` and the matching entry stays; the
+    actor tears the connection down (`DisconnectReason::CorrelationLost`) and `teardown` answers the rest.
+  - `teardown` finalises the front window when it holds a denial or an echo, answers a writer-refused command with
+    `Rejected`, and fails the others with `ConnectionLost { written }`. A text without a denial is never answered
+    `NotRefused` at teardown.
+- Both modules carry `#![allow(dead_code, unused_imports, reason = ...)]` until the actor (B8/B10) uses them.
+- Tests: 44 in `correlate::tests` (the plan's correlation list on synthetic windows, plus teardown, rejected, create
+  and blob cases) and 12 in `command::tests` (denial mapping, helpers, lanes, presence, wire messages, limits).
+  `cargo test -p mumble-bot`: whole crate green (192 unit, 2 integration).
+- Fail-before (mutations run against `correlate::tests`): dropping the actor check of the move matcher failed
+  `w4_actorless_move_of_self_is_not_an_echo`, `echo_with_another_actor_is_not_ours` and
+  `w10_noop_detected_after_barrier_not_before`; letting an echo win over a denial failed
+  `denial_and_echo_reports_denied` and `concurrent_create_with_same_name_reports_denied`.
