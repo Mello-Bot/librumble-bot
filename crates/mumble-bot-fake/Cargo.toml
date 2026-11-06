@@ -1,0 +1,17 @@
+[package]
+name = "mumble-bot-fake"
+description = "In-process fake Mumble server for the tests of mumble-bot and its users"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+bytes.workspace = true
+mumble-client.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros", "io-util"] }
+
+[lints]
+workspace = true

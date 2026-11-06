@@ -1,0 +1,1 @@
+//! Linear gain with saturation.

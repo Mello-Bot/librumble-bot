@@ -1,0 +1,75 @@
+# CLAUDE.md
+
+Guidance for Claude Code (and every sub-agent) working in this repository. The rules of the `near` repository
+(`near/CLAUDE.md`, `near/docs/process/LESSONS.md`, the `near-rust-conventions` skill) apply here too, adapted to a
+library.
+
+## What this is
+
+`librumble-bot` is the bot layer above [librumble](https://github.com/Mello-Bot/librumble), the Rust Mumble protocol
+library. It is a workspace of two crates:
+
+- `mumble-bot`: the library. A cloneable `Bot` handle over an actor per bot; every command returns a definite, typed
+  outcome (no fire-and-forget, no per-command timeout); a state cache with snapshots and an event stream; a client-side
+  rate limiter; playback over UDP with a TCP-tunnel fallback. Many bots share one tokio runtime.
+- `mumble-bot-fake`: an in-process fake Mumble server for tests (`publish = false`), reusable by `near`'s tests. It does
+  not depend on `mumble-bot`.
+
+Licence: `MIT OR Apache-2.0`. Versions stay `0.0.0` in every `Cargo.toml`; the real version is computed from commits
+and tags.
+
+Design and task list: `near/docs/plans/WP-B01-librumble-bot.md` and ADR-0014 in the `near` repository. The work log of
+this repository is `docs/WP-B01.md`.
+
+## Commands
+
+```bash
+CARGO_BUILD_JOBS=2 cargo test -p mumble-bot <filter>         # iteration: only the tests you touch
+CARGO_BUILD_JOBS=2 cargo test -p mumble-bot                  # whole crate: before changing a public signature (LESSONS L6)
+CARGO_BUILD_JOBS=2 cargo clippy -p <crate> --all-targets -- -D warnings
+cargo fmt --check
+cargo deny check                                              # whenever Cargo.lock changes
+```
+
+Never run tests of the whole workspace from an implementer, and never change the toolchain (`rustup`) on the shared
+machine.
+
+## Co-developing with librumble
+
+The `mumble-client` dependency is a git dependency pinned to an exact `rev` in the root `Cargo.toml`. To change
+librumble and this repository side by side, clone both next to each other and create an **uncommitted**
+`.cargo/config.toml` here:
+
+```toml
+[patch."https://github.com/Mello-Bot/librumble"]
+mumble-client = { path = "../librumble/crates/mumble-client" }
+```
+
+The file is listed in `.gitignore` and must never be committed. After a librumble change is pushed, move the `rev` in
+a dedicated commit and refresh `Cargo.lock`.
+
+## Rules
+
+- **The owner decides dependencies.** Only crates listed in an accepted ADR; anything else is proposed first.
+- **Conventional Commits**, one logical change per commit; new public API is `feat`, not `test` (LESSONS L5). Stage
+  files by explicit path, never `git add -A`. Push after every commit.
+- **Lints**: workspace lints as in `near` plus `missing_docs`; no `unwrap`/`expect`/`panic` outside tests;
+  every `#[allow]`/`#[expect]` carries a `reason`; `unsafe_code` is denied.
+- **Timeless comments**: no "now", "currently", "today", "new", "old".
+- **Privacy**: no personal data in code, tests or docs; use `example.org`, `alice`, `/path/to/...`.
+- **Secrets** (passwords, tokens, private keys) live in zeroizing types with a redacted `Debug` and no `Display`;
+  error messages never contain them.
+- **Reuse of rumble code** is permitted by the owner under this repository's `MIT OR Apache-2.0` licence (ADR-0014,
+  D21); mark it with a comment naming the rumble source file. The exception is rumble's TCP-tunnel voice code, which
+  encrypts the tunnel (D16).
+- **Code-style lessons from rumble**: redact secrets in `Debug`; use `zeroize` for secret buffers; cap the depth of
+  walks over trees whose shape comes from the server; never leave dangling ids after removing an entity from a map;
+  reuse scratch buffers in hot paths; convert external types to this crate's own types at the module boundary.
+
+## Live-server constraints
+
+Tests against a real server follow `librumble/porting/COMPAT_TESTING.md`: read-only actions only (connect, snapshot,
+send a text to the bot's own session, read its own comment, play a second of generated tone, shut down). Never
+connect as `SuperUser` for voice: Murmur neither relays nor loops back its audio, so configuration validation refuses
+that username. Murmur bans an address after more than 10 connections within 120 s, so every connection attempt goes
+through the connection budget.

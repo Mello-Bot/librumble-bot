@@ -1,0 +1,58 @@
+# cargo-deny policy, the same as near's (ADR numbers in the reasons refer to near's decision records).
+# `cargo deny check` fetches the advisory database over the network.
+
+[graph]
+# Architecture-neutral: the graph is checked for every supported target.
+targets = [
+    "x86_64-unknown-linux-musl",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+    "aarch64-unknown-linux-gnu",
+]
+
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "all"
+# Every entry is `{ id = "...", reason = "..." }` and is reviewed by the owner.
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "Zlib",
+    "Unlicense",
+]
+confidence-threshold = 0.93
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "openssl-sys", reason = "static musl, single TLS stack (near ADR-0007)" },
+    { crate = "native-tls", reason = "rustls only (near ADR-0007, audit F3)" },
+    { crate = "ring", reason = "one crypto provider: aws-lc-rs (near ADR-0007)" },
+    { crate = "rustls-pemfile", reason = "unmaintained, RUSTSEC-2025-0134 (near ADR-0011)" },
+    { crate = "audiopus_sys", reason = "unmaintained, RUSTSEC-2026-0150 (near ADR-0011)" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[sources.allow-org]
+github = ["Mello-Bot"]

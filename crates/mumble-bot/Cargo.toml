@@ -1,0 +1,25 @@
+[package]
+name = "mumble-bot"
+description = "Deterministic Mumble bot layer over librumble: typed command outcomes, state cache, playback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes.workspace = true
+mumble-client.workspace = true
+rustls.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros", "io-util"] }
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+mumble-bot-fake.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls.workspace = true
+
+[lints]
+workspace = true
