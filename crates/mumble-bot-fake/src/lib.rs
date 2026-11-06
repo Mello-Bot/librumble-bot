@@ -15,4 +15,14 @@ mod text;
 mod transcript;
 mod users;
 mod voice;
+mod wire;
 mod world;
+
+#[cfg(test)]
+mod selftest;
+
+pub use script::{Out, Script};
+pub use transcript::{Entry, Names, Transcript, render_frame, render_message};
+pub use world::{
+    ClientHello, ConnId, DEFAULT_ADDRESS, FakeServer, FakeServerBuilder, NotConnected, Received, UserInfo,
+};
