@@ -1,1 +1,781 @@
-//! Bot configuration: `BotConfig` and its sub-configurations.
+//! Bot configuration: [`BotConfig`] and its sub-configurations.
+//!
+//! Every configuration struct is `#[non_exhaustive]`: build it with `new`/`Default` and the `with_*` methods, or
+//! assign to the public fields of a built value. [`BotConfig::validate`] checks the whole configuration and is what
+//! `Bot::spawn` runs before it starts anything.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use rustls::pki_types::ServerName;
+use thiserror::Error;
+
+pub use mumble_client::tcp::FrameLimit;
+
+use crate::identity::Identity;
+use crate::secret::Secret;
+
+/// The user name of the server's built-in administrator account.
+///
+/// Murmur neither relays nor loops back the voice of a connection authenticated as this user, so a bot must never
+/// connect as it.
+const SUPERUSER_NAME: &str = "SuperUser";
+
+/// Why a configuration, or the environment a bot is spawned in, is unusable.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// `Bot::spawn` was called outside a tokio runtime.
+    #[error("no tokio runtime is running")]
+    NoRuntime,
+    /// The host is empty or is neither a DNS name nor an IP address.
+    #[error("invalid server host {0:?}")]
+    InvalidHost(String),
+    /// The server port is zero.
+    #[error("the server port must not be zero")]
+    InvalidPort,
+    /// The user name is empty.
+    #[error("the user name must not be empty")]
+    EmptyUsername,
+    /// The user name is the server's administrator account, which cannot transmit voice.
+    #[error("the bot must not connect as `SuperUser`: Murmur does not relay its voice")]
+    SuperUserUsername,
+    /// A duration is zero or inconsistent; the value names the setting.
+    #[error("invalid timeout or delay `{0}`")]
+    InvalidTimeout(&'static str),
+    /// A limit or capacity is out of range; the value names the setting.
+    #[error("invalid limit `{0}`")]
+    InvalidLimit(&'static str),
+}
+
+/// The host and port of a Mumble server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ServerAddress {
+    /// DNS name or IP address, also used as the TLS server name.
+    pub host: String,
+    /// TCP (and UDP) port; the Mumble default is 64738.
+    pub port: u16,
+}
+
+impl ServerAddress {
+    /// An address of `host` and `port`; validated by [`BotConfig::validate`].
+    pub fn new(host: impl Into<String>, port: u16) -> Self {
+        Self {
+            host: host.into(),
+            port,
+        }
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if ServerName::try_from(self.host.as_str()).is_err() {
+            return Err(ConfigError::InvalidHost(self.host.clone()));
+        }
+        if self.port == 0 {
+            return Err(ConfigError::InvalidPort);
+        }
+        Ok(())
+    }
+}
+
+/// How many audio channels the bot encodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum AudioChannels {
+    /// One channel.
+    Mono,
+    /// Two interleaved channels (the default, as Mello's clients).
+    #[default]
+    Stereo,
+}
+
+/// Which transport carries voice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum UdpMode {
+    /// UDP from the start, with a fallback to the TCP tunnel when UDP fails (the default).
+    #[default]
+    Auto,
+    /// Always the TCP tunnel: no UDP socket and no UDP ping.
+    TunnelOnly,
+}
+
+/// Whether voice from other users is received.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum VoiceReceive {
+    /// Incoming audio is discarded (the default).
+    #[default]
+    Off,
+    /// Incoming audio from known sessions is forwarded as raw Opus packets.
+    Raw,
+}
+
+/// Voice settings of a bot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VoiceConfig {
+    /// Channels encoded; fixed per connection.
+    pub channels: AudioChannels,
+    /// Requested total bandwidth in bits per second, capped by the server's maximum (default 72 000).
+    pub bandwidth: u32,
+    /// Voice transport policy.
+    pub udp: UdpMode,
+    /// Voice receive mode.
+    pub receive: VoiceReceive,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            channels: AudioChannels::default(),
+            bandwidth: 72_000,
+            udp: UdpMode::default(),
+            receive: VoiceReceive::default(),
+        }
+    }
+}
+
+/// What to do when the server rejects the bot's credentials or configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum RejectPolicy {
+    /// Retry configuration rejects (wrong password, invalid user name, missing certificate, wrong version) at the
+    /// maximum delay straight away; transient rejects use the normal backoff (the default).
+    #[default]
+    SlowRetry,
+    /// Retry every reject with the normal backoff.
+    Retry,
+    /// End the bot on a configuration reject.
+    Stop,
+}
+
+/// Reconnection of a bot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReconnectPolicy {
+    /// Whether the bot reconnects after losing a connection (default `true`).
+    pub enabled: bool,
+    /// The first retry delay (default 1 s); it doubles up to `max_delay`.
+    pub initial_delay: Duration,
+    /// The largest retry delay (default 60 s).
+    pub max_delay: Duration,
+    /// How long a connection must stay up for the delay to reset (default 60 s).
+    pub reset_after: Duration,
+    /// Handling of rejected connections.
+    pub on_reject: RejectPolicy,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            initial_delay: Duration::from_secs(1),
+            max_delay: Duration::from_mins(1),
+            reset_after: Duration::from_mins(1),
+            on_reject: RejectPolicy::default(),
+        }
+    }
+}
+
+/// The client-side limiter for the commands the server rate-limits.
+///
+/// The defaults are Murmur's (`messagelimit` 1 per second, `messageburst` 5); the server does not announce them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RateLimitConfig {
+    /// Whether limited commands are paced (default `true`).
+    pub enabled: bool,
+    /// Sustained messages per second (default 1).
+    pub messages_per_second: u32,
+    /// Burst size (default 5).
+    pub burst: u32,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            messages_per_second: 1,
+            burst: 5,
+        }
+    }
+}
+
+/// Timeouts and intervals of a connection, aligned with the official client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Timeouts {
+    /// TCP connect plus TLS handshake, per resolved address (default 30 s).
+    pub connect: Duration,
+    /// Interval of keep-alive pings (default 5 s). The Mumble handshake is bounded by
+    /// `ping_interval × (max_in_flight_pings + 1)`.
+    pub ping_interval: Duration,
+    /// Unanswered keep-alive pings that end the connection (default 4); 0 disables the check.
+    pub max_in_flight_pings: u32,
+    /// How long `shutdown` lets in-flight commands finish (default 2 s).
+    pub shutdown_drain: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(30),
+            ping_interval: Duration::from_secs(5),
+            max_in_flight_pings: 4,
+            shutdown_drain: Duration::from_secs(2),
+        }
+    }
+}
+
+/// Bounds on memory and queues of one bot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ResourceLimits {
+    /// The floor of the incoming frame limit, used until the server announces its text limits (default 2 MiB).
+    pub frame_limit: FrameLimit,
+    /// Users kept in the state cache (default 65 536).
+    pub max_users: usize,
+    /// Channels kept in the state cache (default 65 536).
+    pub max_channels: usize,
+    /// Bytes of blobs kept in memory (default 8 MiB); 0 disables the in-memory cache.
+    pub blob_cache_bytes: usize,
+    /// Capacity of the event broadcast channel (default 1024).
+    pub event_capacity: usize,
+    /// Capacity of the request channel from `Bot` handles to the actor (default 256).
+    pub request_queue: usize,
+    /// Capacity of each writer lane (default 256).
+    pub lane_capacity: usize,
+    /// Commands in flight at once (default 32).
+    pub max_in_flight: usize,
+    /// Bytes of incoming messages queued for the actor (default 16 MiB).
+    pub inbound_bytes: usize,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            // 2 MiB lies inside the accepted range, so the fallback is never taken.
+            frame_limit: FrameLimit::new(2 * 1024 * 1024).unwrap_or(FrameLimit::PROTOCOL_MAX),
+            max_users: 65_536,
+            max_channels: 65_536,
+            blob_cache_bytes: 8 * 1024 * 1024,
+            event_capacity: 1024,
+            request_queue: 256,
+            lane_capacity: 256,
+            max_in_flight: 32,
+            inbound_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+/// The configuration of one bot.
+///
+/// `Debug` never prints the password, the access tokens or the identity.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct BotConfig {
+    /// The server to connect to.
+    pub server: ServerAddress,
+    /// The user name; must not be `SuperUser`.
+    pub username: String,
+    /// The server or user password.
+    pub password: Option<Secret>,
+    /// Access tokens sent in the handshake.
+    pub access_tokens: Vec<Secret>,
+    /// The TLS client identity that makes the bot a registered user.
+    pub identity: Option<Identity>,
+    /// The client release string sent in the `Version` message (default `mumble-bot`).
+    pub release: String,
+    /// A label for logs and spans; defaults to the user name. Never put secrets in it.
+    pub label: String,
+    /// Voice settings.
+    pub voice: VoiceConfig,
+    /// Reconnection settings.
+    pub reconnect: ReconnectPolicy,
+    /// Client-side command rate limiting.
+    pub rate_limit: RateLimitConfig,
+    /// Timeouts and intervals.
+    pub timeouts: Timeouts,
+    /// Memory and queue bounds.
+    pub limits: ResourceLimits,
+    /// Directory of the on-disk blob cache; `None` keeps blobs in memory only.
+    pub blob_dir: Option<PathBuf>,
+}
+
+impl BotConfig {
+    /// A configuration for `username` on `host:port` with every other setting at its default.
+    pub fn new(host: impl Into<String>, port: u16, username: impl Into<String>) -> Self {
+        let username = username.into();
+        Self {
+            server: ServerAddress::new(host, port),
+            label: username.clone(),
+            username,
+            password: None,
+            access_tokens: Vec::new(),
+            identity: None,
+            release: "mumble-bot".to_owned(),
+            voice: VoiceConfig::default(),
+            reconnect: ReconnectPolicy::default(),
+            rate_limit: RateLimitConfig::default(),
+            timeouts: Timeouts::default(),
+            limits: ResourceLimits::default(),
+            blob_dir: None,
+        }
+    }
+
+    /// Sets the password.
+    #[must_use]
+    pub fn with_password(mut self, password: impl Into<Secret>) -> Self {
+        self.password = Some(password.into());
+        self
+    }
+
+    /// Sets the access tokens.
+    #[must_use]
+    pub fn with_access_tokens(mut self, tokens: Vec<Secret>) -> Self {
+        self.access_tokens = tokens;
+        self
+    }
+
+    /// Sets the TLS client identity.
+    #[must_use]
+    pub fn with_identity(mut self, identity: Identity) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    /// Sets the client release string.
+    #[must_use]
+    pub fn with_release(mut self, release: impl Into<String>) -> Self {
+        self.release = release.into();
+        self
+    }
+
+    /// Sets the log label.
+    #[must_use]
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    /// Sets the voice settings.
+    #[must_use]
+    pub fn with_voice(mut self, voice: VoiceConfig) -> Self {
+        self.voice = voice;
+        self
+    }
+
+    /// Sets the reconnection policy.
+    #[must_use]
+    pub fn with_reconnect(mut self, reconnect: ReconnectPolicy) -> Self {
+        self.reconnect = reconnect;
+        self
+    }
+
+    /// Sets the rate limiter settings.
+    #[must_use]
+    pub fn with_rate_limit(mut self, rate_limit: RateLimitConfig) -> Self {
+        self.rate_limit = rate_limit;
+        self
+    }
+
+    /// Sets the timeouts.
+    #[must_use]
+    pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
+        self.timeouts = timeouts;
+        self
+    }
+
+    /// Sets the resource limits.
+    #[must_use]
+    pub fn with_limits(mut self, limits: ResourceLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Sets the directory of the on-disk blob cache.
+    #[must_use]
+    pub fn with_blob_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.blob_dir = Some(dir.into());
+        self
+    }
+
+    /// Checks the whole configuration and reports the first problem.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::InvalidHost`] and [`ConfigError::InvalidPort`] for the server address,
+    /// [`ConfigError::EmptyUsername`] and [`ConfigError::SuperUserUsername`] for the user name,
+    /// [`ConfigError::InvalidTimeout`] for a zero or inconsistent duration and [`ConfigError::InvalidLimit`] for a
+    /// zero capacity or rate; the payload names the setting.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.server.validate()?;
+        let username = self.username.trim();
+        if username.is_empty() {
+            return Err(ConfigError::EmptyUsername);
+        }
+        if username.eq_ignore_ascii_case(SUPERUSER_NAME) {
+            return Err(ConfigError::SuperUserUsername);
+        }
+        self.timeouts.validate()?;
+        self.reconnect.validate()?;
+        self.rate_limit.validate()?;
+        self.limits.validate()?;
+        if self.voice.bandwidth == 0 {
+            return Err(ConfigError::InvalidLimit("voice.bandwidth"));
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for BotConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BotConfig")
+            .field("server", &self.server)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field(
+                "access_tokens",
+                &format_args!("<{} redacted>", self.access_tokens.len()),
+            )
+            .field("identity", &self.identity)
+            .field("release", &self.release)
+            .field("label", &self.label)
+            .field("voice", &self.voice)
+            .field("reconnect", &self.reconnect)
+            .field("rate_limit", &self.rate_limit)
+            .field("timeouts", &self.timeouts)
+            .field("limits", &self.limits)
+            .field("blob_dir", &self.blob_dir)
+            .finish()
+    }
+}
+
+impl Timeouts {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.connect.is_zero() {
+            return Err(ConfigError::InvalidTimeout("timeouts.connect"));
+        }
+        if self.ping_interval.is_zero() {
+            return Err(ConfigError::InvalidTimeout("timeouts.ping_interval"));
+        }
+        Ok(())
+    }
+}
+
+impl ReconnectPolicy {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.initial_delay.is_zero() {
+            return Err(ConfigError::InvalidTimeout("reconnect.initial_delay"));
+        }
+        if self.max_delay < self.initial_delay {
+            return Err(ConfigError::InvalidTimeout("reconnect.max_delay"));
+        }
+        Ok(())
+    }
+}
+
+impl RateLimitConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.messages_per_second == 0 {
+            return Err(ConfigError::InvalidLimit("rate_limit.messages_per_second"));
+        }
+        if self.burst == 0 {
+            return Err(ConfigError::InvalidLimit("rate_limit.burst"));
+        }
+        Ok(())
+    }
+}
+
+impl ResourceLimits {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let positive = [
+            ("limits.max_users", self.max_users),
+            ("limits.max_channels", self.max_channels),
+            ("limits.event_capacity", self.event_capacity),
+            ("limits.request_queue", self.request_queue),
+            ("limits.lane_capacity", self.lane_capacity),
+            ("limits.max_in_flight", self.max_in_flight),
+            ("limits.inbound_bytes", self.inbound_bytes),
+        ];
+        match positive.into_iter().find(|&(_, value)| value == 0) {
+            Some((name, _)) => Err(ConfigError::InvalidLimit(name)),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid() -> BotConfig {
+        BotConfig::new("mumble.example.org", 64738, "alice")
+    }
+
+    #[test]
+    fn defaults_match_the_plan() {
+        let config = valid();
+        assert_eq!(config.server, ServerAddress::new("mumble.example.org", 64738));
+        assert_eq!(config.username, "alice");
+        assert_eq!(config.label, "alice");
+        assert_eq!(config.release, "mumble-bot");
+        assert!(config.password.is_none() && config.identity.is_none() && config.blob_dir.is_none());
+        assert!(config.access_tokens.is_empty());
+
+        assert_eq!(config.voice.channels, AudioChannels::Stereo);
+        assert_eq!(config.voice.bandwidth, 72_000);
+        assert_eq!(config.voice.udp, UdpMode::Auto);
+        assert_eq!(config.voice.receive, VoiceReceive::Off);
+
+        assert!(config.reconnect.enabled);
+        assert_eq!(config.reconnect.initial_delay, Duration::from_secs(1));
+        assert_eq!(config.reconnect.max_delay, Duration::from_mins(1));
+        assert_eq!(config.reconnect.reset_after, Duration::from_mins(1));
+        assert_eq!(config.reconnect.on_reject, RejectPolicy::SlowRetry);
+
+        assert!(config.rate_limit.enabled);
+        assert_eq!((config.rate_limit.messages_per_second, config.rate_limit.burst), (1, 5));
+
+        assert_eq!(config.timeouts.connect, Duration::from_secs(30));
+        assert_eq!(config.timeouts.ping_interval, Duration::from_secs(5));
+        assert_eq!(config.timeouts.max_in_flight_pings, 4);
+        assert_eq!(config.timeouts.shutdown_drain, Duration::from_secs(2));
+
+        let limits = &config.limits;
+        assert_eq!(limits.frame_limit.max_payload_len(), 2_097_152);
+        assert_eq!((limits.max_users, limits.max_channels), (65_536, 65_536));
+        assert_eq!(limits.blob_cache_bytes, 8 * 1024 * 1024);
+        assert_eq!(limits.event_capacity, 1024);
+        assert_eq!(
+            (limits.request_queue, limits.lane_capacity, limits.max_in_flight),
+            (256, 256, 32)
+        );
+        assert_eq!(limits.inbound_bytes, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn default_configuration_is_valid() {
+        assert_eq!(valid().validate(), Ok(()));
+    }
+
+    #[test]
+    fn builders_set_their_fields() {
+        let config = valid()
+            .with_password("pw")
+            .with_access_tokens(vec![Secret::from("t1"), Secret::from("t2")])
+            .with_release("near 1.0")
+            .with_label("bot-1")
+            .with_blob_dir("/path/to/blobs")
+            .with_voice(VoiceConfig {
+                channels: AudioChannels::Mono,
+                ..VoiceConfig::default()
+            });
+        assert_eq!(config.password.as_ref().map(Secret::expose), Some("pw"));
+        assert_eq!(config.access_tokens.len(), 2);
+        assert_eq!(config.release, "near 1.0");
+        assert_eq!(config.label, "bot-1");
+        assert_eq!(config.blob_dir, Some(PathBuf::from("/path/to/blobs")));
+        assert_eq!(config.voice.channels, AudioChannels::Mono);
+        assert_eq!(config.validate(), Ok(()));
+    }
+
+    #[test]
+    fn invalid_host_is_refused() {
+        for host in [
+            "",
+            " ",
+            "exa mple.org",
+            "mumble.example.org/path",
+            "http://mumble.example.org",
+            "mumble@example.org",
+            "[::1]",
+        ] {
+            let config = BotConfig::new(host, 64738, "alice");
+            assert_eq!(
+                config.validate(),
+                Err(ConfigError::InvalidHost(host.to_owned())),
+                "host {host:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_names_and_ip_literals_are_accepted() {
+        for host in ["localhost", "mumble.example.org", "192.0.2.10", "2001:db8::1"] {
+            assert_eq!(BotConfig::new(host, 64738, "alice").validate(), Ok(()), "host {host:?}");
+        }
+    }
+
+    #[test]
+    fn zero_port_is_refused() {
+        assert_eq!(
+            BotConfig::new("example.org", 0, "alice").validate(),
+            Err(ConfigError::InvalidPort)
+        );
+    }
+
+    #[test]
+    fn superuser_is_refused_in_any_case_and_with_padding() {
+        for name in ["SuperUser", "superuser", "SUPERUSER", " SuperUser ", "sUpErUsEr"] {
+            assert_eq!(
+                BotConfig::new("example.org", 64738, name).validate(),
+                Err(ConfigError::SuperUserUsername),
+                "name {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_that_merely_contain_superuser_are_accepted() {
+        for name in ["SuperUser2", "the-SuperUser", "Super User"] {
+            assert_eq!(
+                BotConfig::new("example.org", 64738, name).validate(),
+                Ok(()),
+                "name {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_username_is_refused() {
+        for name in ["", "   "] {
+            assert_eq!(
+                BotConfig::new("example.org", 64738, name).validate(),
+                Err(ConfigError::EmptyUsername)
+            );
+        }
+    }
+
+    #[test]
+    fn zero_timeouts_are_refused() {
+        let mut config = valid();
+        config.timeouts.connect = Duration::ZERO;
+        assert_eq!(config.validate(), Err(ConfigError::InvalidTimeout("timeouts.connect")));
+
+        let mut config = valid();
+        config.timeouts.ping_interval = Duration::ZERO;
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::InvalidTimeout("timeouts.ping_interval"))
+        );
+
+        let mut config = valid();
+        config.timeouts.max_in_flight_pings = 0;
+        config.timeouts.shutdown_drain = Duration::ZERO;
+        assert_eq!(
+            config.validate(),
+            Ok(()),
+            "0 pings disables the check and a zero drain is allowed"
+        );
+    }
+
+    #[test]
+    fn inconsistent_reconnect_delays_are_refused() {
+        let mut config = valid();
+        config.reconnect.initial_delay = Duration::ZERO;
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::InvalidTimeout("reconnect.initial_delay"))
+        );
+
+        let mut config = valid();
+        config.reconnect.initial_delay = Duration::from_secs(10);
+        config.reconnect.max_delay = Duration::from_secs(5);
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::InvalidTimeout("reconnect.max_delay"))
+        );
+
+        let mut config = valid();
+        config.reconnect.initial_delay = Duration::from_secs(5);
+        config.reconnect.max_delay = Duration::from_secs(5);
+        assert_eq!(config.validate(), Ok(()));
+    }
+
+    #[test]
+    fn zero_limits_are_refused_by_name() {
+        type Setter = fn(&mut ResourceLimits);
+        let cases: [(&str, Setter); 7] = [
+            ("limits.max_users", |l| l.max_users = 0),
+            ("limits.max_channels", |l| l.max_channels = 0),
+            ("limits.event_capacity", |l| l.event_capacity = 0),
+            ("limits.request_queue", |l| l.request_queue = 0),
+            ("limits.lane_capacity", |l| l.lane_capacity = 0),
+            ("limits.max_in_flight", |l| l.max_in_flight = 0),
+            ("limits.inbound_bytes", |l| l.inbound_bytes = 0),
+        ];
+        for (name, set) in cases {
+            let mut config = valid();
+            set(&mut config.limits);
+            assert_eq!(config.validate(), Err(ConfigError::InvalidLimit(name)));
+        }
+    }
+
+    #[test]
+    fn zero_blob_cache_is_allowed() {
+        let mut config = valid();
+        config.limits.blob_cache_bytes = 0;
+        assert_eq!(config.validate(), Ok(()));
+    }
+
+    #[test]
+    fn rate_limit_values_are_checked_only_when_enabled() {
+        let mut config = valid();
+        config.rate_limit.messages_per_second = 0;
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::InvalidLimit("rate_limit.messages_per_second"))
+        );
+
+        let mut config = valid();
+        config.rate_limit.burst = 0;
+        assert_eq!(config.validate(), Err(ConfigError::InvalidLimit("rate_limit.burst")));
+
+        config.rate_limit.enabled = false;
+        assert_eq!(config.validate(), Ok(()));
+    }
+
+    #[test]
+    fn zero_voice_bandwidth_is_refused() {
+        let mut config = valid();
+        config.voice.bandwidth = 0;
+        assert_eq!(config.validate(), Err(ConfigError::InvalidLimit("voice.bandwidth")));
+    }
+
+    #[test]
+    fn debug_never_prints_secrets() {
+        let config = valid()
+            .with_password("hunter2")
+            .with_access_tokens(vec![Secret::from("token-abc")]);
+        let text = format!("{config:?}");
+        assert!(!text.contains("hunter2") && !text.contains("token-abc"), "{text}");
+        assert!(text.contains("password: Some(\"<redacted>\")"), "{text}");
+        assert!(text.contains("<1 redacted>"), "{text}");
+        assert!(text.contains("alice"));
+        let pretty = format!("{config:#?}");
+        assert!(!pretty.contains("hunter2") && !pretty.contains("token-abc"));
+    }
+
+    #[test]
+    fn debug_of_identity_is_redacted() {
+        let identity = Identity::from_pem(include_bytes!("../tests/fixtures/identity_pkcs1.pem")).unwrap();
+        let text = format!("{:?}", valid().with_identity(identity));
+        assert!(text.contains("Identity(<redacted>)"), "{text}");
+    }
+
+    #[test]
+    fn error_messages_name_the_problem_without_secrets() {
+        assert_eq!(
+            ConfigError::InvalidLimit("limits.max_users").to_string(),
+            "invalid limit `limits.max_users`"
+        );
+        assert!(ConfigError::SuperUserUsername.to_string().contains("SuperUser"));
+        assert!(ConfigError::NoRuntime.to_string().contains("runtime"));
+    }
+}
