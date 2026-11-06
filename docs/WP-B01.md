@@ -50,3 +50,42 @@ Plan: `docs/plans/WP-B01-librumble-bot.md` in the `near` repository (revision 5,
 - The module carries `#![allow(dead_code, unused_imports, reason = ...)]` until the actor (B8) uses it; remove it then.
 - Tests: 36 in `state::apply::tests` (the plan's State list plus attribution, caps at the limit, link deltas,
   ordering of removal changes, snapshot sharing). `cargo test -p mumble-bot`: whole crate green.
+
+## B4: pure helpers and the connection budget
+
+- `ratelimit.rs`: `BucketBound` (§2.4.1) with `new`, `available`, `next_available`, `begin_group`, `on_pong`; the proof
+  is in the module docs. `Lanes` is not part of B4 (B10).
+- `limiter_never_overflows_murmur_bucket`: a test-only copy of Murmur's `LeakyBucket` (milliseconds,
+  `ServerUser.cpp:166-228`) is fed by arrival times (send time plus a random one-way delay, TCP order kept) and pongs
+  (arrival plus a random return delay). 4 parameter pairs (1,5), (1,1), (2,10), (4,15) x 3 demand patterns
+  (saturating, bursts of 1-30 at random intervals, spacing of 999/1000/1001 ms) x 1 000 seeds x 300 messages, with
+  five network profiles (jitter 0/5/40 ms, spikes of 400 ms on 20 % and 30 % of packets, jitter 200 ms), a
+  deterministic xorshift generator, an event-driven clock (takes about 1.3 s). Zero drops are asserted. Fail-before
+  (mutations of `BucketBound`, each run against this test): anchoring on send time with no group wait gave 67 drops
+  (rate 1, burst 5, seed 1); rounding the drain up gave 19 drops (seed 0); halving the drain failed the throughput
+  floor (0.49 msg/s).
+- Deviation from the plan's wording of the throughput check ("at least 0.8 x rate at RTT <= 100 ms"): the anchor is
+  the pong, so the saturated period is `1/rate + RTT`, and for rate 4 at an RTT of 70 ms that is 3.1 msg/s, below
+  0.8 x 4. The test asserts 0.8 x rate when `rate x RTT <= 0.25` and 0.8 x `rate / (1 + rate x RTT)` otherwise (on
+  the runs without spikes and with at most 5 ms of jitter). The limiter itself follows §2.4.1 unchanged.
+- `budget.rs`: `ConnectionBudget` (`new`, `process_default` over a `OnceLock`, `unlimited`, async `reserve`), tokio
+  `Instant` so paused-time tests work; a sliding window per lower-cased host; `max_attempts` 0 is read as 1; a
+  cancelled `reserve` records nothing. `BotConfig::connection_budget` (default `process_default()`),
+  `with_connection_budget` and the `Debug` line were added to `config.rs` for this.
+- `backoff.rs`: `Backoff` (`next_delay`, `max_delay` for configuration rejects without advancing the sequence,
+  `connection_ended(uptime)` resetting at `reset_after`, `reset`), equal jitter in `[d/2, d]` from a per-bot
+  `RandomState` hasher.
+- `stats.rs`: public `BotStats`, `OutcomeCounts` (applied / denied / no_effect / failed; the plan's "by kind" is kept
+  independent of `CommandKind`, which is B5's), `RttSummary`; crate-private `StatsAtomics` (relaxed atomics, `f32` as
+  bits, `fetch_max` high-water mark) and `Welford` (population variance, as Mumble's `Ping` message reports).
+  `repaired_decodes` is added by B13.
+- `voice/bitrate.rs`: `opus_bitrate`, `plan_bitrate` (fails with `BandwidthTooLow { available, needed }` below
+  overhead + 8 kb/s: 22 800 b/s on UDP, 27 600 b/s tunnelled at 20 ms), `overhead`, `needed_bandwidth`,
+  `VoiceTransport`; ceiling from librumble's `MAX_OPUS_PAYLOAD` (384 kb/s at 20 ms). `voice/gain.rs`: public `Gain`
+  (`new`, `UNITY`, `SILENT`, `get`) and the saturating `apply` with `audioop.mul` semantics; `voice/mod.rs` gained
+  `pub use gain::Gain;` (the only edit outside B4's file list, needed so `Gain` is reachable). `voice/pacer.rs`:
+  `Pacer` (absolute 20 ms deadlines, resync after more than 100 ms of lateness reporting the missed ticks) and
+  `FrameCounter` (steps of two, advances over missed ticks, saturating).
+- The private modules carry `#![allow(dead_code, reason = ...)]` until the actor and voice task use them.
+- Tests: ratelimit 11, budget 9, backoff 9, stats 7, bitrate 8, gain 6, pacer 9 plus one config test.
+  `cargo test -p mumble-bot`: whole crate green (136 unit, 2 integration).

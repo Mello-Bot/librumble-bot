@@ -8,3 +8,5 @@ mod playback;
 mod receive;
 mod source;
 mod udp;
+
+pub use gain::Gain;

@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::pki_types::ServerName;
@@ -13,6 +14,7 @@ use thiserror::Error;
 
 pub use mumble_client::tcp::FrameLimit;
 
+use crate::budget::ConnectionBudget;
 use crate::identity::Identity;
 use crate::secret::Secret;
 
@@ -300,6 +302,9 @@ pub struct BotConfig {
     pub timeouts: Timeouts,
     /// Memory and queue bounds.
     pub limits: ResourceLimits,
+    /// The budget every connection attempt of this bot is charged to; the default is the process-wide budget, shared
+    /// with every other bot that uses it.
+    pub connection_budget: Arc<ConnectionBudget>,
     /// Directory of the on-disk blob cache; `None` keeps blobs in memory only.
     pub blob_dir: Option<PathBuf>,
 }
@@ -321,6 +326,7 @@ impl BotConfig {
             rate_limit: RateLimitConfig::default(),
             timeouts: Timeouts::default(),
             limits: ResourceLimits::default(),
+            connection_budget: ConnectionBudget::process_default(),
             blob_dir: None,
         }
     }
@@ -395,6 +401,13 @@ impl BotConfig {
         self
     }
 
+    /// Sets the connection-attempt budget.
+    #[must_use]
+    pub fn with_connection_budget(mut self, budget: Arc<ConnectionBudget>) -> Self {
+        self.connection_budget = budget;
+        self
+    }
+
     /// Sets the directory of the on-disk blob cache.
     #[must_use]
     pub fn with_blob_dir(mut self, dir: impl Into<PathBuf>) -> Self {
@@ -448,6 +461,7 @@ impl fmt::Debug for BotConfig {
             .field("rate_limit", &self.rate_limit)
             .field("timeouts", &self.timeouts)
             .field("limits", &self.limits)
+            .field("connection_budget", &self.connection_budget)
             .field("blob_dir", &self.blob_dir)
             .finish()
     }
@@ -557,6 +571,22 @@ mod tests {
             (256, 256, 32)
         );
         assert_eq!(limits.inbound_bytes, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn connection_budget_defaults_to_the_process_budget_and_can_be_replaced() {
+        let config = valid();
+        assert!(Arc::ptr_eq(
+            &config.connection_budget,
+            &ConnectionBudget::process_default()
+        ));
+        let own = ConnectionBudget::new(2, Duration::from_secs(10));
+        let config = config.with_connection_budget(Arc::clone(&own));
+        assert!(Arc::ptr_eq(&config.connection_budget, &own));
+        assert!(!Arc::ptr_eq(
+            &config.clone().connection_budget,
+            &ConnectionBudget::process_default()
+        ));
     }
 
     #[test]
