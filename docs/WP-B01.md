@@ -740,3 +740,41 @@ Sources: `mumble@08ac9b7:src/murmur/` (the planner's copy) plus, fetched for thi
   `unlimited_image_length_gives_protocol_max`; `with_frame_limit(PROTOCOL_MAX)` in the handshake fails
   `frame_limit_floor_before_server_config`. Fake: with the raw path disabled the new self-test fails (repaired 0, expected 1).
 - Not done: the Opus bitrate ceiling (`MAX_OPUS_PAYLOAD * 8 / frame duration`) belongs to B14 (voice).
+
+## B14 - voice I (tunnel)
+
+- Resumed after a container restart: the uncommitted work of the first run was reviewed against plan rev. 6 §3.8, found complete
+  and building, and committed in two steps (`a40d0a9` feat, `75fc978` test) after the gate and the mutation checks below.
+- Built (`voice/`): `task.rs` the voice task of a connection (single owner of the `VoiceSession`; select loop over the actor's
+  commands, the playback's stop signal, the first frame of a new playback and the next deadline); `source.rs` the source task
+  (one 20 ms frame per `read`, 8 pool buffers circulating over two bounded channels, zero padding of a partial last frame, an odd
+  trailing byte dropped); `playback.rs` (`Playback`, `PlaybackEnd`, `EndGuard` so that a task that dies reports `Disconnected`);
+  `pacer.rs` and `gain.rs` wired in; `bitrate.rs` (`plan_bitrate` with `BandwidthTooLow`, ceiling `MAX_OPUS_PAYLOAD * 8 / 20 ms`);
+  `mod.rs` (`PlayError`, `VoiceUnavailable`, `VoiceCommand`, `VoiceToActor`, `VoiceLink`, `start`). The Opus encoder is CBR.
+- Wiring: `Bot::play` and `Bot::set_bandwidth` (new `Request` variants); the actor builds the voice of each connection from
+  `HandshakeOutcome` (the last handshake `ServerConfig` overrides the bandwidth of `ServerSync`), forwards `CryptSetup` and
+  `ServerConfig.max_bandwidth`, sends the voice task's `CryptSetup` replies on the control lane, and on shutdown asks the voice
+  task to end the playback and waits up to `shutdown_drain` before the writer closes. `set_bandwidth` is stored in the actor, so
+  it also applies to later connections. The writer sends what the voice lane holds before closing, so that a terminator queued
+  just before a shutdown is not lost (`WriterJob::CryptSetup`, `VoiceJob::Tunnel(Bytes)`).
+- Behaviour choices inside the plan: a playback starts its schedule at the first frame the source delivers (a slow reader is not
+  counted as underruns); `Replaced` sends no terminator (the talk spurt continues), every other end after audio does;
+  frame numbers keep counting across playbacks of one connection and restart on the next connection; a dropped `play` future
+  plays nothing.
+- Tests: 68 unit tests with `voice` in the name (task, source, playback, pacer, gain, bitrate, writer), paused time throughout;
+  `tests/voice.rs` 12 (the two scenarios and ten fake-only tests); `scenarios/voice.rs` holds the scenarios and a raw
+  `Listener` (a librumble connection that never opens UDP, so the server tunnels voice to it); the two scenarios are registered
+  `#[ignore]` in `conformance.rs` for CR2 (`Backend::raw_connection`, `on_murmur_unrecorded!`: they record no transcript, since a
+  listener's join would be part of the other bots' transcripts).
+- Fail-before (scratch copy, own target directory, deleted afterwards): terminator flag never set fails 9 `voice::task` tests;
+  tunnel overhead 0 fails 7 `voice` tests; `Replaced` sending a terminator fails `second_play_replaces_first`; underrun after 6 ticks
+  fails `underrun_sends_one_terminator_then_resumes`; the writer not draining the voice lane fails
+  `close_writes_what_the_voice_lane_holds_first`; not closing the voice before the writer fails
+  `shutdown_ends_playback_after_a_terminator_the_server_receives`.
+- Gate: fmt, clippy `-p mumble-bot -p mumble-bot-fake --all-targets -- -D warnings`, rustdoc `-D warnings`, whole `cargo test -p mumble-bot`
+  (313 unit, 32 ignored conformance, 4 + 2 + 52 + 25 + 29 + 32 + 12 integration/transcripts) and `cargo test -p mumble-bot-fake` (185) green.
+  `Cargo.lock` unchanged.
+- Not in B14 (by the plan): UDP rows (B15), `tunnel_packets_from_others_are_not_decrypted` and raw receive (B15/B16), crypt counters
+  and the resync request (B15). The tunnel's incoming packets are not read yet.
+- Findings: the blob-store unit tests leave `mumble-bot-blob-*` and `mumble-bot-it-*` directories in `std::env::temp_dir()` (older
+  than B14; not touched here). Not verified on Murmur: the two voice scenarios (CR2).
