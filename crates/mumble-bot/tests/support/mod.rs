@@ -25,6 +25,8 @@ struct Inner {
     attempts: usize,
     /// The first attempts take this long to complete their TCP connect: (how many are left, delay).
     slow: Option<(usize, Duration)>,
+    /// The UDP address the transports report; `None` means a transport without a UDP path.
+    udp_peer: Option<std::net::SocketAddr>,
 }
 
 /// Connects bots to a [`FakeServer`] over in-memory streams.
@@ -57,6 +59,11 @@ impl FakeConnector {
     /// server counts such an attempt when the connect completes.
     pub(crate) fn delay_next_connects(&self, count: usize, delay: Duration) {
         self.inner().slow = Some((count, delay));
+    }
+
+    /// Makes the transports of the next connections report `peer` as the address UDP voice goes to.
+    pub(crate) fn set_udp_peer(&self, peer: Option<std::net::SocketAddr>) {
+        self.inner().udp_peer = peer;
     }
 
     /// Every connection made, with the time it was made, in order.
@@ -105,7 +112,7 @@ impl Connector for FakeConnector {
             self.inner().conns.push((id, Instant::now()));
             Ok(Transport {
                 stream: Box::new(stream),
-                udp_peer: None,
+                udp_peer: self.inner().udp_peer,
             })
         })
     }

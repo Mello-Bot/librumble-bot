@@ -138,6 +138,36 @@ pub(crate) async fn tunnel_voice_is_relayed<B: Backend>(backend: &B) {
     assert_eq!(playback.frames_sent(), 25);
 }
 
+/// Like [`tunnel_voice_is_relayed`], with the speaker's voice over UDP. A listener without a UDP path has the server
+/// tunnel the voice to it, which shows that the server accepted the speaker's datagrams. Only a backend that has a
+/// UDP path to the bot can run it (the fake server has none).
+pub(crate) async fn udp_voice_is_relayed<B: Backend>(backend: &B) {
+    let speaker = backend.bot(Role::Target).await;
+    let listener = Listener::join(backend, &unique("listener")).await;
+    // A pong proves that the datagrams reach the server and are accepted, and that the bot is on UDP.
+    for _ in 0..200 {
+        if speaker.bot.stats().udp_rtt.samples > 0 {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(speaker.bot.stats().udp_rtt.samples > 0, "no UDP pong within 10 s");
+    let mut playback = speaker
+        .bot
+        .play(Cursor::new(tone_pcm(25, 2, 8000.0)), Gain::UNITY)
+        .await
+        .expect("playback starts");
+    assert!(matches!(playback.finished().await, PlaybackEnd::SourceEnded));
+    let heard = listener.until_terminator().await;
+
+    assert_eq!(heard.len(), 26, "25 frames and the terminator");
+    let numbers: Vec<u64> = heard.iter().map(|h| h.audio.frame_number).collect();
+    let expected: Vec<u64> = (0..26).map(|n| n * 2).collect();
+    assert_eq!(numbers, expected, "increasing in steps of two, from zero");
+    assert!(heard[25].audio.is_terminator, "the terminator closes the talk spurt");
+    assert!(heard.iter().all(|h| h.audio.sender_session == speaker.session.0));
+}
+
 /// `stop()` ends a playback that has more to say with a terminator, and nothing follows it.
 pub(crate) async fn stopped_playback_ends_with_a_terminator<B: Backend>(backend: &B) {
     let speaker = backend.bot(Role::Target).await;

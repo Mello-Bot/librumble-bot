@@ -262,7 +262,7 @@ async fn invalid_utf8_text_does_not_disconnect() {
 
 on_murmur!(blob: user_comment_is_read_inline_fetched_and_empty);
 
-/// Voice relayed through the TCP tunnel to a raw listener. A bot's transcript holds no voice, and the listener's
+/// Voice relayed through the TCP tunnel to a raw listener (the speaker's own voice goes over UDP in `udp_voice_is_relayed`). A bot's transcript holds no voice, and the listener's
 /// join would be part of the other bots' transcripts, so these scenarios assert and record nothing else.
 macro_rules! on_murmur_unrecorded {
     ($module:ident: $($name:ident),* $(,)?) => {
@@ -277,7 +277,11 @@ macro_rules! on_murmur_unrecorded {
     };
 }
 
-on_murmur_unrecorded!(voice: tunnel_voice_is_relayed, stopped_playback_ends_with_a_terminator);
+on_murmur_unrecorded!(
+    voice: tunnel_voice_is_relayed,
+    stopped_playback_ends_with_a_terminator,
+    udp_voice_is_relayed
+);
 
 /// The bots of every scenario connect from one address, so a ban removes the whole test host from the server. A raw
 /// `SuperUser` connection made before the scenario lifts it afterwards (an existing connection is not affected by a ban).
