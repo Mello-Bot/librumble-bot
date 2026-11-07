@@ -562,3 +562,79 @@ Sources: `mumble@08ac9b7:src/murmur/` (the planner's copy) plus, fetched for thi
     (never `SuperUser`), but the transcripts of CR1 will show it.
   - `ChanACL`'s `Cached` bit and the form of the description hash are still unverified (CR1).
 - Not done: nothing of the B11 row. `VoiceTarget` and the whisper contexts are left out on purpose (the bot does not whisper).
+
+## B11 follow-up: fixes to the fake found while building B12
+
+- `model::valid_user_name` anchors the pattern like the channel model (`Server.cpp:494-497`, `:628-631`,
+  `QRegularExpression::anchoredPattern`): every character has to be allowed and the name is not empty.
+- `perm::DEFAULT_GRANT` includes `Listen` (`ACL.cpp`, `defaultPermissions`: `Traverse | Enter | Speak | Whisper |
+  TextMessage | Listen`), so the default `ServerSync.permissions` is `0xb30e`-style `0xb0e`.
+- `SuperUser`: `effectivePermissions` is `All & ~(Speak | Whisper)` (`ACL.cpp`), now `perm::SUPERUSER`, used by the
+  oracle (`hasPermission`, `PermissionQuery` computation). The finding was **half right**: `ServerSync.permissions`
+  of `SuperUser` stays `All`, because `Messages.cpp:581-583` sets `ChanACL::All` explicitly there, so the fake was
+  correct on that line (a comment says so). Sources fetched at `mumble@08ac9b7` (`ACL.cpp`, `ACL.h`, `Messages.cpp`).
+- Fail-before: with the three fixes taken out, 5 tests are red (`user_names_follow_the_default_pattern`,
+  `all_is_the_union_of_every_bit`, `superuser_holds_everything_but_speak_and_whisper`,
+  `handshake_sends_the_burst_in_murmur_order`, `superuser_does_not_hold_speak`); 179 green with them.
+
+## B12: channel, text and blob commands
+
+- `Bot` methods: `create_channel`, `rename_channel`, `set_channel_description`, `move_channel`,
+  `set_channel_max_users`, `remove_channel`, `send_text`, `user_comment`, `user_texture`, `channel_description`. The
+  matchers, wires, lanes and diagnoses of the plan's table were already in `command.rs`/`correlate.rs` (B5, B10); B12
+  removed their dead-code attributes and added the blob routing and the methods. `BotStats::blob_writes_dropped` is new.
+- `blob.rs`: `BlobCache` (`HashMap` plus a `VecDeque` of `(hash, tick)` pairs with lazy deletion, compacted when stale
+  pairs exceed twice the entries plus 16; an insert larger than the capacity is not stored; capacity 0 disables).
+- `blob_store.rs`: the store task owns the file operations. Layout `<dir>/<host>_<port>` (lower-cased, characters
+  outside `[a-z0-9._-]` replaced by `_`) `/<hh>/<hash-hex>`; writes go to `<hex>.tmp-<pid>-<n>` and are renamed; a
+  read that fails (including a directory in the file's place, or a file over 16 MiB) is a miss; queue of 64 with
+  `try_send`, a refused write is counted, a refused read is a miss. tokio gained its `fs` feature for it.
+- Blob routing (`actor/commands.rs`): inline and empty fields and memory hits are answered in `accept` without a lane;
+  with a store the command is parked (`Lanes::parked`, bounded by `lane_capacity`, part of `Lanes::is_empty` and
+  `fail_all`, so the shutdown drain waits for it and a teardown fails it with `ConnectionLost { written: false }`);
+  the read result (`blob_read`) answers it, or queues the `RequestBlob` on the unlimited lane on a miss. A cancelled
+  caller is dropped at that point. `keep_blobs` in `handle_inbound` puts every `Change::BlobReply` in the memory cache
+  and queues the disk write.
+- Deviations from the plan:
+  - **Read results travel on a channel of their own** (`Live::blob_results`, one per connection; each read request
+    carries a sender clone) instead of `Inbound::BlobRead`: the store belongs to the bot and outlives connections,
+    while `Inbound` is per connection and its closing is the "tasks ended" signal.
+  - `send_text(TextTarget::CurrentChannel, ..)` resolves the channel from the bot's latest published snapshot in the
+    `Bot` method, not in the actor at accept time (the plan's `resolve` is called there). A move that is still in
+    flight is not seen; a snapshot without the own user gives `NotConnected`.
+  - Texts count as `Applied` (`NotRefused`), `Denied` or `NoEffect` (`TargetGone`) in `BotStats::commands`.
+  - A blob read that returns after the target left answers `NoEffect(TargetGone)` (the plan only names the window case).
+  - The fake backend's privileged bots log in to registered accounts (`admin0`..`admin15`, a shared password):
+    `Messages.cpp:1394-1413` refuses a channel creation by a user without registration or certificate with
+    `MissingCertificate`, which the fake models, and `conformance.rs` already used a registered admin.
+- Tests: unit +20 (`blob` 5, `blob_store` 8, `actor::commands` 8 blob tests minus none, stats), scenario files
+  `scenarios/{channel,text,blob}.rs` (11 + 4 + 1 scenarios, all also registered in `conformance.rs`, ignored),
+  `tests/channel_commands.rs` 17 (11 scenarios, 6 fake-only), `tests/text_and_blobs.rs` 24 (5 scenarios, 19
+  fake-only). Plan names covered: `over_limit_text_is_rejected_locally`, `empty_text_is_invalid_argument`,
+  `text_to_current_channel_resolves_own_channel`, `inline_comment_needs_no_request`, `cached_blob_needs_no_request`,
+  `blob_cache_evicts_lru_by_bytes`, `blob_on_disk_is_not_requested_after_restart`, `blob_reply_is_written_atomically`,
+  `unreadable_blob_file_is_a_miss`, `blob_dir_is_per_server`, `blob_store_full_drops_write_and_counts`,
+  `no_blob_dir_keeps_memory_only`, `w7_concurrent_create_same_name_denies_the_second` (both orders),
+  `w8_text_denial_is_reported`, `text_rate_limited_drop_is_indistinguishable` (a fake whose bucket is smaller than the
+  bot's configuration instead of a scripted run), `text_to_departed_session_is_target_gone`,
+  `w9_blob_of_departed_user_is_target_gone`, `w9_empty_blob_is_empty`, `rename_to_same_name_is_denied_channel_name`,
+  `read_only_server_gives_unexplained_for_channel_commands`, `text_burst_of_20_all_delivered`,
+  `temporary_channel_create_moves_the_creator_in`; the matcher-level names (m-12 included) were already unit tests.
+- Commands and results: `cargo test -p mumble-bot` whole crate, three runs, no flake (268 unit, 17 + 27 ignored
+  conformance + 4 + 2 + 45 + 24 + 32 integration); `cargo test -p mumble-bot-fake` 179; clippy
+  `-p mumble-bot -p mumble-bot-fake --all-targets -D warnings`, `cargo fmt --check` and
+  `RUSTDOCFLAGS='-D warnings' cargo doc -p mumble-bot --no-deps` clean.
+- Fail-before (16 mutations on a scratch copy with its own `CARGO_TARGET_DIR`, whole crate with `--no-fail-fast`; all
+  caught): inline answered by the server (1), replies not cached in memory (3), LRU `get` not touching (2), disk route
+  never taken (3), server directory shared (3), temporary file left behind (1), parked missing from `is_empty` (2),
+  cancelled parked command still queued (1), dropped write not counted (1), creation not limited (2), text not limited
+  (2), current channel read as the root (2), disk miss not sent to the server (1), parked not failed at teardown (1),
+  reply not written to disk (2), disk hit not cached in memory (1).
+- Not done, and why:
+  - **Atomicity of the write is only tested through its observable side** (no temporary file left, concurrent writers
+    of one hash leave one complete file): a write straight to the final name instead of the rename passes every test,
+    because a reader cannot be forced into the window of a half-written file.
+  - `other_client_remove_in_window_reports_applied` (m-12) stays a unit test of `correlate`: `act_as` cannot send
+    channel messages, so no interleaving of two channel removals can be produced on the fake.
+  - `invalid_utf8_text_does_not_disconnect` waits for B13, as in the plan.
+  - Transcripts and the conformance run are CR1's.
