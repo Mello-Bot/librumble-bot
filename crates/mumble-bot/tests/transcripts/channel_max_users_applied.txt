@@ -1,0 +1,9 @@
+## admin1
+ChannelState channel=limited parent=Lobby name="limited" temporary=false
+-- barrier
+ChannelState channel=limited max_users=4
+-- barrier
+ChannelState channel=limited max_users=0
+-- barrier
+ChannelRemove channel=limited
+-- barrier

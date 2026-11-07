@@ -29,7 +29,17 @@ CARGO_BUILD_JOBS=2 cargo test -p mumble-bot                  # whole crate: befo
 CARGO_BUILD_JOBS=2 cargo clippy -p <crate> --all-targets -- -D warnings
 cargo fmt --check
 cargo deny check                                              # whenever Cargo.lock changes
+RUSTDOCFLAGS='-D warnings' cargo doc --no-deps                # rustdoc without warnings
+
+# Manual, owner only: never from an implementer or a test run.
+MUMBLE_TEST_HOST=... MUMBLE_TEST_PASSWORD=... cargo run -p mumble-bot --example live_check   # read-only live check
+# Murmur conformance (needs docker and a disposable container, see README.md "Conformance tests against Murmur"):
+cargo run -p mumble-bot --example conformance_setup           # once per fresh container
+CARGO_BUILD_JOBS=2 cargo test -p mumble-bot --test conformance -- --ignored --test-threads=1 --skip reconnect_storm_without_a_budget_is_banned
+# The ban control test runs last and alone; restart the container between test processes.
 ```
+
+The code snippets of `README.md` are compiled as doc tests of `mumble-bot`; keep them compiling when the API changes.
 
 Never run tests of the whole workspace from an implementer, and never change the toolchain (`rustup`) on the shared
 machine.

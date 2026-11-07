@@ -1,0 +1,43 @@
+## admin1
+UserState session=target1 name="target1" channel=root
+-- barrier
+-- barrier
+-- barrier
+-- barrier
+-- barrier
+-- barrier
+-- barrier
+-- barrier
+-- barrier
+-- barrier
+-- barrier
+-- barrier
+-- barrier
+-- barrier
+-- barrier
+-- barrier
+-- barrier
+-- barrier
+-- barrier
+-- barrier
+## target1
+TextMessage actor=admin1 session=[target1] message="burst 0"
+TextMessage actor=admin1 session=[target1] message="burst 1"
+TextMessage actor=admin1 session=[target1] message="burst 2"
+TextMessage actor=admin1 session=[target1] message="burst 3"
+TextMessage actor=admin1 session=[target1] message="burst 4"
+TextMessage actor=admin1 session=[target1] message="burst 5"
+TextMessage actor=admin1 session=[target1] message="burst 6"
+TextMessage actor=admin1 session=[target1] message="burst 7"
+TextMessage actor=admin1 session=[target1] message="burst 8"
+TextMessage actor=admin1 session=[target1] message="burst 9"
+TextMessage actor=admin1 session=[target1] message="burst 10"
+TextMessage actor=admin1 session=[target1] message="burst 11"
+TextMessage actor=admin1 session=[target1] message="burst 12"
+TextMessage actor=admin1 session=[target1] message="burst 13"
+TextMessage actor=admin1 session=[target1] message="burst 14"
+TextMessage actor=admin1 session=[target1] message="burst 15"
+TextMessage actor=admin1 session=[target1] message="burst 16"
+TextMessage actor=admin1 session=[target1] message="burst 17"
+TextMessage actor=admin1 session=[target1] message="burst 18"
+TextMessage actor=admin1 session=[target1] message="burst 19"

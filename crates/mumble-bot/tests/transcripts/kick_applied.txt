@@ -1,0 +1,7 @@
+## admin1
+UserState session=target1 name="target1" channel=root
+UserRemove session=target1 actor=admin1 reason="because"
+-- barrier
+UserRemove session=target1
+## target1
+UserRemove session=target1 actor=admin1 reason="because"

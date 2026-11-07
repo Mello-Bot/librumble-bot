@@ -1,0 +1,1713 @@
+//! The voice task: paces the frames of the playback in progress and sends them over UDP or through the TCP tunnel.
+//!
+//! The task owns the [`VoiceSession`] (single owner, no lock). Its select loop waits for a command of the actor, a
+//! stop request, the first frame of a new playback, the next 20 ms deadline and, last, a datagram from the server;
+//! every arm is cancel-safe. The two arms for incoming voice come last, the datagram first (its pongs decide the
+//! transport), so that a flood of incoming voice never delays the pacing.
+//!
+//! Which transport carries voice is decided by [`UdpPolicy`] from the UDP pings the task sends with every ping tick
+//! of the actor and the pongs it receives. Every datagram is decrypted, so that the crypt state stays in step with
+//! the server and the counters of the TCP pings are accurate; a datagram that does not decrypt may ask the server,
+//! through the actor, to resynchronise ([`ResyncRule`]). Tunnelled packets are never decrypted: the tunnel is
+//! inside TLS and carries the plain packet (ADR-0015), so decrypting one would fail and skew the crypt counters.
+//! With raw receive on, the audio of both paths goes to the [`RawSink`].
+//!
+//! A playback starts when the source has delivered its first frame, so a slow reader does not count as underruns.
+//! From then on one frame is due every 20 ms ([`Pacer`]): a ready frame is amplified, encoded and sent; a tick
+//! without a frame advances the frame number and counts as an underrun, and the fifth in a row sends one
+//! terminator. The end of the source, a stop and a shutdown send a terminator too, so other clients stop showing the
+//! bot as talking. No buffer is allocated per frame: PCM buffers circulate through the source's pool and the tunnel
+//! packet is encoded into a reused [`BytesMut`].
+
+use std::future::pending;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use mumble_client::codec::Bitrate;
+use mumble_client::ping::PingStats;
+use mumble_client::voice::{
+    CryptSetupUpdate, MAX_UDP_PACKET_SIZE, RawVoiceEvent, VoiceSession, VoiceSessionError, build_decrypt_iv_reply,
+    build_resync_request,
+};
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant, sleep_until};
+use tracing::{debug, info, warn};
+
+use super::bitrate::{BandwidthTooLow, VoiceTransport, plan_bitrate};
+use super::datagram::DatagramPath;
+use super::pacer::{FrameCounter, Pacer};
+use super::playback::{EndGuard, Playback, PlaybackEnd, PlaybackShared};
+use super::receive::RawSink;
+use super::source::{self, FRAME_SAMPLES, Source, SourceItem};
+use super::udp::{ResyncRule, UdpPolicy};
+use super::{PlayError, PlayRequest, VoiceCommand, VoiceToActor, VoiceUnavailable};
+use crate::io::VoiceJob;
+use crate::stats::{CryptCounters, StatsAtomics, Welford};
+
+/// Consecutive ticks without a frame (100 ms) after which one terminator is sent.
+const UNDERRUN_TICKS: u32 = 5;
+
+/// The unit of the frame number and of the bitrate overhead: 10 ms. Frames are two units long.
+const FRAME_10MS: u32 = 2;
+
+/// The audio target of voice meant for the channel: normal talking.
+const TARGET_NORMAL: u32 = 0;
+
+/// How long the UDP receive pauses after an error that repeats. Errors of a connected UDP socket are one-shot reports
+/// of ICMP messages (host or administratively prohibited, unreachable) and the socket keeps working, so the first
+/// error is retried at once and datagrams queued meanwhile are not left to overflow the socket buffer; the pause only
+/// keeps an error that never clears from spinning.
+const RECV_ERROR_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Room for the longest datagram the server sends; a longer one is cut and fails to decrypt.
+const DATAGRAM_BUFFER: usize = 2 * MAX_UDP_PACKET_SIZE;
+
+/// The UDP side of a connection's voice.
+pub(super) struct UdpParts {
+    pub(super) path: DatagramPath,
+    /// Whether UDP was found broken at the end of an earlier connection; the task keeps it up to date.
+    pub(super) known_broken: Arc<AtomicBool>,
+}
+
+/// The raw receive side of a connection's voice.
+pub(super) struct RawParts {
+    pub(super) sink: RawSink,
+    /// The packets the actor read from the TCP tunnel.
+    pub(super) tunnel: mpsc::Receiver<Bytes>,
+}
+
+/// What the voice task is built from.
+pub(super) struct TaskParts {
+    pub(super) session: VoiceSession,
+    pub(super) commands: mpsc::Receiver<VoiceCommand>,
+    pub(super) to_actor: mpsc::Sender<VoiceToActor>,
+    pub(super) lane: mpsc::Sender<VoiceJob>,
+    pub(super) stats: Arc<StatsAtomics>,
+    pub(super) crypt: Arc<CryptCounters>,
+    /// `None` in tunnel-only mode, without a peer address, or when the socket could not be set up.
+    pub(super) udp: Option<UdpParts>,
+    /// `None` unless the bot receives raw voice.
+    pub(super) raw: Option<RawParts>,
+    pub(super) channels: usize,
+    pub(super) requested_bandwidth: u32,
+    pub(super) server_bandwidth: Option<u32>,
+}
+
+/// The datagram path of a connection with the policy and bookkeeping that go with it.
+struct UdpState {
+    path: DatagramPath,
+    policy: UdpPolicy,
+    resync: ResyncRule,
+    known_broken: Arc<AtomicBool>,
+    /// The receive buffer, reused for every datagram.
+    rx: Vec<u8>,
+    /// Round trips of the UDP pings of this connection.
+    rtt: Welford,
+    /// Whether the last receive failed: a second failure in a row sets `retry_at`.
+    errored: bool,
+    /// Set when the socket reported an error right after another one: the next receive waits until then, so that
+    /// an error that persists costs one attempt per [`RECV_ERROR_BACKOFF`] instead of a busy loop.
+    retry_at: Option<Instant>,
+}
+
+impl UdpState {
+    /// Waits out the back-off after an error, then for the next datagram. Cancel-safe.
+    async fn recv(&mut self) -> io::Result<usize> {
+        if let Some(until) = self.retry_at {
+            sleep_until(until).await;
+            // Cleared only after the sleep, so that a cancellation during it keeps the pause.
+            self.retry_at = None;
+        }
+        self.path.recv(&mut self.rx).await
+    }
+}
+
+/// The voice task of one connection; see the module documentation.
+pub(crate) struct VoiceTask {
+    session: VoiceSession,
+    commands: mpsc::Receiver<VoiceCommand>,
+    to_actor: mpsc::Sender<VoiceToActor>,
+    lane: mpsc::Sender<VoiceJob>,
+    stats: Arc<StatsAtomics>,
+    crypt: Arc<CryptCounters>,
+    udp: Option<UdpState>,
+    raw: Option<RawParts>,
+    channels: usize,
+    requested: u32,
+    server_max: Option<u32>,
+    transport: VoiceTransport,
+    /// The Opus bitrate for the bandwidth in force, or why there is none.
+    plan: Result<i32, BandwidthTooLow>,
+    /// The bitrate the encoder was last given.
+    applied: Option<i32>,
+    frames: FrameCounter,
+    /// The tunnel packet being encoded; split off and frozen for each frame.
+    out: BytesMut,
+    /// One frame of silence, the payload of terminators.
+    silence: Vec<i16>,
+    active: Option<Active>,
+}
+
+/// The playback in progress.
+struct Active {
+    shared: Arc<PlaybackShared>,
+    end: EndGuard,
+    source: Source,
+    /// An item taken from the source while priming, consumed by the first tick.
+    head: Option<SourceItem>,
+    /// `None` until the source delivered its first frame.
+    pacer: Option<Pacer>,
+    empty_ticks: u32,
+}
+
+/// What woke the voice task.
+enum Wake {
+    Command(Option<VoiceCommand>),
+    Stop,
+    Primed(Option<SourceItem>),
+    Tick,
+    /// A datagram of `len` bytes is in the receive buffer, or the socket failed.
+    Datagram(io::Result<usize>),
+    /// A packet from the TCP tunnel (`None`: the actor dropped its end).
+    Tunnel(Option<Bytes>),
+}
+
+/// What a tick decided.
+enum Step {
+    Continue,
+    End(PlaybackEnd),
+}
+
+/// How the sending of one frame ended.
+enum Sent {
+    Queued,
+    /// The writer's voice lane was full; the frame is dropped and counted.
+    Dropped,
+    /// The writer is gone: the connection is ending.
+    Gone,
+    Failed(io::Error),
+}
+
+impl VoiceTask {
+    pub(super) fn new(parts: TaskParts) -> Self {
+        let TaskParts {
+            session,
+            commands,
+            to_actor,
+            lane,
+            stats,
+            crypt,
+            udp,
+            raw,
+            channels,
+            requested_bandwidth,
+            server_bandwidth,
+        } = parts;
+        let now = Instant::now();
+        let udp = udp.map(|parts| {
+            let known_broken = parts.known_broken.load(Ordering::Relaxed);
+            UdpState {
+                policy: UdpPolicy::new(now, known_broken),
+                resync: ResyncRule::new(now),
+                path: parts.path,
+                known_broken: parts.known_broken,
+                rx: vec![0; DATAGRAM_BUFFER],
+                rtt: Welford::default(),
+                errored: false,
+                retry_at: None,
+            }
+        });
+        let transport = udp
+            .as_ref()
+            .map_or(VoiceTransport::Tunnel, |udp| udp.policy.transport());
+        // The previous connection's round trips do not describe this one.
+        stats.set_udp_rtt(&Welford::default());
+        let mut task = Self {
+            session,
+            commands,
+            to_actor,
+            lane,
+            stats,
+            crypt,
+            udp,
+            raw,
+            channels,
+            requested: requested_bandwidth,
+            server_max: server_bandwidth,
+            transport,
+            plan: Ok(0),
+            applied: None,
+            frames: FrameCounter::new(),
+            out: BytesMut::with_capacity(16 * MAX_UDP_PACKET_SIZE),
+            silence: vec![0; FRAME_SAMPLES * channels],
+            active: None,
+        };
+        task.replan();
+        task
+    }
+
+    /// Runs until the actor closes the voice or drops its end.
+    pub(crate) async fn run(mut self) {
+        // The first UDP ping lets the server learn the bot's address and the policy start its measurements.
+        self.ping_tick();
+        loop {
+            let wake = self.wait().await;
+            match wake {
+                Wake::Command(Some(command)) => {
+                    if self.command(command) {
+                        return;
+                    }
+                }
+                // The actor is gone: its connection tasks are being aborted. Its end of the tunnel closes with it.
+                Wake::Command(None) | Wake::Tunnel(None) => return,
+                Wake::Stop => self.stop(),
+                Wake::Primed(item) => self.prime(item),
+                Wake::Tick => self.tick(),
+                Wake::Datagram(received) => self.datagram(received),
+                Wake::Tunnel(Some(packet)) => self.tunnel(&packet),
+            }
+        }
+    }
+
+    async fn wait(&mut self) -> Wake {
+        let (deadline, priming, shared) = match &self.active {
+            Some(active) => (
+                active.pacer.as_ref().map(Pacer::next_deadline),
+                active.pacer.is_none(),
+                Some(Arc::clone(&active.shared)),
+            ),
+            None => (None, false, None),
+        };
+        let Self {
+            commands,
+            active,
+            udp,
+            raw,
+            ..
+        } = self;
+        tokio::select! {
+            biased;
+            command = commands.recv() => Wake::Command(command),
+            () = async {
+                match &shared {
+                    Some(shared) => shared.stop_signal().await,
+                    None => pending().await,
+                }
+            } => Wake::Stop,
+            item = async {
+                match active.as_mut() {
+                    Some(active) if priming => active.source.filled.recv().await,
+                    _ => pending().await,
+                }
+            } => Wake::Primed(item),
+            () = async {
+                match deadline {
+                    Some(deadline) => sleep_until(deadline).await,
+                    None => pending().await,
+                }
+            } => Wake::Tick,
+            received = async {
+                match udp.as_mut() {
+                    Some(udp) => udp.recv().await,
+                    _ => pending().await,
+                }
+            } => Wake::Datagram(received),
+            packet = async {
+                match raw.as_mut() {
+                    Some(raw) => raw.tunnel.recv().await,
+                    None => pending().await,
+                }
+            } => Wake::Tunnel(packet),
+        }
+    }
+
+    /// Handles a command; returns `true` when the task must end.
+    fn command(&mut self, command: VoiceCommand) -> bool {
+        match command {
+            VoiceCommand::Play(request) => self.play(*request),
+            VoiceCommand::ServerBandwidth(max) => {
+                self.server_max = max;
+                self.replan();
+            }
+            VoiceCommand::Bandwidth(requested) => {
+                self.requested = requested;
+                self.replan();
+            }
+            VoiceCommand::CryptSetup(message) => self.crypt_setup(&message),
+            VoiceCommand::PingTick => self.ping_tick(),
+            VoiceCommand::Close { done } => {
+                self.close();
+                // The actor may have stopped waiting.
+                let _ = done.send(());
+                return true;
+            }
+        }
+        false
+    }
+
+    // ---- bandwidth ------------------------------------------------------------------------------------------
+
+    /// Recomputes the bitrate from the bandwidth in force and applies it. A bandwidth below what voice needs ends
+    /// the playback in progress.
+    fn replan(&mut self) {
+        self.plan = plan_bitrate(self.requested, self.server_max, self.transport, FRAME_10MS);
+        match self.plan {
+            Ok(rate) => {
+                if self.applied != Some(rate) {
+                    match self.session.set_encoder_bitrate(Bitrate::Bits(rate)) {
+                        Ok(()) => self.applied = Some(rate),
+                        Err(error) => warn!(?error, rate, "the Opus bitrate was not applied"),
+                    }
+                }
+            }
+            Err(low) => {
+                debug!(
+                    available = low.available,
+                    needed = low.needed,
+                    "bandwidth too low for voice"
+                );
+                if let Some(active) = self.active.take() {
+                    self.finish(&active, PlaybackEnd::BandwidthTooLow, true);
+                }
+            }
+        }
+    }
+
+    // ---- crypto ---------------------------------------------------------------------------------------------
+
+    fn crypt_setup(&mut self, message: &mumble_client::mumble_proto::tcp::CryptSetup) {
+        match self.session.apply_crypt_setup_update(message) {
+            // The server asked for the decrypt IV: the reply goes out on the control lane, whose only producer is
+            // the actor.
+            Ok(CryptSetupUpdate::UnexpectedShape) => {
+                let reply = build_decrypt_iv_reply(self.session.crypt_state());
+                if self
+                    .to_actor
+                    .try_send(VoiceToActor::SendCryptSetup(Box::new(reply)))
+                    .is_err()
+                {
+                    warn!("the decrypt IV reply was not queued");
+                }
+            }
+            Ok(_) => {}
+            Err(error) => warn!(?error, "a CryptSetup of the server was not applied"),
+        }
+        self.publish_crypt();
+    }
+
+    /// Publishes the crypt counters for the TCP pings.
+    fn publish_crypt(&self) {
+        let crypt = self.session.crypt_state();
+        self.crypt.store(PingStats {
+            good: crypt.good(),
+            late: crypt.late(),
+            lost: crypt.lost(),
+            resync: crypt.resync(),
+        });
+    }
+
+    // ---- transport ------------------------------------------------------------------------------------------
+
+    /// One tick of the actor's keep-alive clock: applies the loss rule and sends one UDP ping, whichever transport
+    /// voice is on.
+    fn ping_tick(&mut self) {
+        let Some(udp) = self.udp.as_mut() else {
+            return;
+        };
+        let plan = udp.policy.tick(Instant::now());
+        if let Some(to) = plan.switch {
+            self.switched(to);
+        }
+        match self.session.encode_ping(plan.timestamp) {
+            Ok(datagram) => {
+                if let Some(udp) = &self.udp
+                    && let Err(error) = udp.path.try_send(&datagram)
+                {
+                    debug!(%error, "a UDP ping was not sent");
+                }
+            }
+            Err(error) => warn!(?error, "a UDP ping could not be encoded"),
+        }
+    }
+
+    /// Voice moves to `to`: remembers whether UDP is broken and recomputes the bitrate for the new overhead.
+    fn switched(&mut self, to: VoiceTransport) {
+        self.transport = to;
+        if let Some(udp) = &self.udp {
+            udp.known_broken.store(to == VoiceTransport::Tunnel, Ordering::Relaxed);
+        }
+        match to {
+            VoiceTransport::Tunnel => info!("no UDP pong for too long: voice goes through the TCP tunnel"),
+            VoiceTransport::Udp => info!("UDP pongs are back: voice goes over UDP"),
+        }
+        self.replan();
+    }
+
+    /// Handles the result of waiting for a datagram.
+    fn datagram(&mut self, received: io::Result<usize>) {
+        let len = match received {
+            Ok(len) => {
+                if let Some(udp) = self.udp.as_mut() {
+                    udp.errored = false;
+                }
+                len
+            }
+            // A one-shot report of an ICMP message about an earlier datagram (a refusal, a prohibition by a firewall,
+            // an unreachable host). The socket keeps working: the policy finds out about a path that is really
+            // gone by the missing pongs. Receiving goes on at once; only an error that follows an error, with no
+            // datagram in between, waits for the back-off.
+            Err(error) => {
+                debug!(%error, "the UDP socket reported an error; receiving goes on");
+                if let Some(udp) = self.udp.as_mut() {
+                    if udp.errored {
+                        udp.retry_at = Some(Instant::now() + RECV_ERROR_BACKOFF);
+                    }
+                    udp.errored = true;
+                }
+                return;
+            }
+        };
+        let now = Instant::now();
+        let Some(udp) = self.udp.as_mut() else {
+            return;
+        };
+        let mut pong = None;
+        match self.session.decode_packet_raw(&udp.rx[..len]) {
+            Ok(event) => {
+                udp.resync.on_good(now);
+                if let RawVoiceEvent::Ping { timestamp } = event {
+                    pong = Some(udp.policy.on_pong(timestamp, now));
+                } else if let Some(raw) = &self.raw {
+                    raw.sink.deliver(event);
+                }
+            }
+            Err(VoiceSessionError::Decrypt(_)) => {
+                if udp.resync.on_failure(now) {
+                    debug!("datagrams do not decrypt: asking the server to resynchronise");
+                    let request = Box::new(build_resync_request());
+                    if self.to_actor.try_send(VoiceToActor::SendCryptSetup(request)).is_err() {
+                        warn!("the resync request was not queued");
+                    }
+                }
+            }
+            // The datagram decrypted but is not a message the bot uses.
+            Err(_) => udp.resync.on_good(now),
+        }
+        self.publish_crypt();
+        let Some(pong) = pong else {
+            return;
+        };
+        if let Some(rtt) = pong.rtt
+            && let Some(udp) = self.udp.as_mut()
+        {
+            udp.rtt.push(rtt.as_secs_f64() * 1000.0);
+            self.stats.set_udp_rtt(&udp.rtt);
+        }
+        if let Some(to) = pong.switch {
+            self.switched(to);
+        }
+    }
+
+    /// Handles a packet from the TCP tunnel: plaintext, so it is parsed and never decrypted, which leaves the crypt
+    /// state and its counters alone. Only audio is of use; a tunnelled ping is ignored, as the official client does.
+    fn tunnel(&mut self, packet: &Bytes) {
+        let Some(raw) = &self.raw else {
+            return;
+        };
+        match self.session.decode_tunnel_packet_raw(packet) {
+            Ok(event) => {
+                raw.sink.deliver(event);
+            }
+            Err(error) => debug!(?error, len = packet.len(), "a tunnelled voice packet was not usable"),
+        }
+    }
+
+    // ---- playback -------------------------------------------------------------------------------------------
+
+    fn play(&mut self, request: PlayRequest) {
+        let PlayRequest { source, gain, reply } = request;
+        if let Err(low) = self.plan {
+            let reason = VoiceUnavailable::BandwidthTooLow {
+                available: low.available,
+                needed: low.needed,
+            };
+            // The caller may have stopped waiting.
+            let _ = reply.send(Err(PlayError::VoiceUnavailable(reason)));
+            return;
+        }
+        let shared = Arc::new(PlaybackShared::new(gain));
+        let (end_tx, end_rx) = watch::channel(None);
+        // The reply goes first: a caller that dropped the future leaves the playback in progress untouched, so the
+        // command has either its whole effect or none.
+        if reply.send(Ok(Playback::new(Arc::clone(&shared), end_rx))).is_err() {
+            return;
+        }
+        if let Some(previous) = self.active.take() {
+            // The new playback continues the same talk spurt: no terminator in between.
+            self.finish(&previous, PlaybackEnd::Replaced, false);
+        }
+        let source = source::spawn(source, self.channels);
+        self.active = Some(Active {
+            shared,
+            end: EndGuard::new(end_tx),
+            source,
+            head: None,
+            pacer: None,
+            empty_ticks: 0,
+        });
+    }
+
+    /// The source delivered its first item: the schedule starts now.
+    fn prime(&mut self, item: Option<SourceItem>) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        active.head = Some(item.unwrap_or_else(|| {
+            SourceItem::End(Some(Arc::new(io::Error::other("the source task ended unexpectedly"))))
+        }));
+        active.pacer = Some(Pacer::new(Instant::now()));
+    }
+
+    fn stop(&mut self) {
+        if let Some(active) = self.active.take() {
+            self.finish(&active, PlaybackEnd::Stopped, true);
+        }
+    }
+
+    fn close(&mut self) {
+        if let Some(active) = self.active.take() {
+            self.finish(&active, PlaybackEnd::Shutdown, true);
+        }
+    }
+
+    /// Ends `active` with `end`, after a terminator when audio was sent and `terminator` is set.
+    fn finish(&mut self, active: &Active, end: PlaybackEnd, terminator: bool) {
+        if terminator && active.pacer.is_some() {
+            self.terminate();
+        }
+        active.end.finish(end);
+    }
+
+    /// One tick of the playback in progress.
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let Some(mut active) = self.active.take() else {
+            return;
+        };
+        match self.step(&mut active, now) {
+            Step::Continue => self.active = Some(active),
+            Step::End(end) => active.end.finish(end),
+        }
+    }
+
+    fn step(&mut self, active: &mut Active, now: Instant) -> Step {
+        let item = match active.head.take() {
+            Some(item) => Ok(item),
+            None => active.source.filled.try_recv(),
+        };
+        match item {
+            Ok(SourceItem::Frame(mut samples)) => {
+                active.empty_ticks = 0;
+                active.shared.gain().apply(&mut samples);
+                let sent = self.send(&samples, false);
+                // The pool has room for every buffer; a failure only means the source is gone.
+                let _ = active.source.recycle.try_send(samples);
+                match sent {
+                    Sent::Queued => {
+                        active.shared.add_frame_sent();
+                        self.stats.add_voice_frames_sent(1);
+                    }
+                    Sent::Dropped => self.stats.add_voice_frames_dropped(1),
+                    Sent::Gone => return Step::End(PlaybackEnd::Disconnected),
+                    Sent::Failed(error) => return Step::End(PlaybackEnd::SourceError(Arc::new(error))),
+                }
+            }
+            Ok(SourceItem::End(error)) => {
+                self.terminate();
+                return Step::End(error.map_or(PlaybackEnd::SourceEnded, PlaybackEnd::SourceError));
+            }
+            Err(mpsc::error::TryRecvError::Empty) => {
+                self.stats.add_voice_underrun();
+                active.empty_ticks = active.empty_ticks.saturating_add(1);
+                if active.empty_ticks == UNDERRUN_TICKS {
+                    self.terminate();
+                } else {
+                    self.frames.skip(1);
+                }
+            }
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                let error = io::Error::other("the source task ended unexpectedly");
+                return Step::End(PlaybackEnd::SourceError(Arc::new(error)));
+            }
+        }
+        if let Some(pacer) = active.pacer.as_mut() {
+            let missed = pacer.complete(now);
+            if missed > 0 {
+                debug!(
+                    missed,
+                    total = pacer.skipped_ticks(),
+                    "the voice task woke late; the schedule restarts"
+                );
+                self.frames.skip(missed);
+            }
+        }
+        Step::Continue
+    }
+
+    // ---- sending --------------------------------------------------------------------------------------------
+
+    /// Sends one terminator: a frame of encoded silence that ends the talk spurt.
+    fn terminate(&mut self) {
+        let silence = std::mem::take(&mut self.silence);
+        let sent = self.send(&silence, true);
+        self.silence = silence;
+        if let Sent::Failed(error) = sent {
+            warn!(%error, "the terminator was not encoded");
+        }
+    }
+
+    /// Encodes `pcm` and sends it over the transport voice is on.
+    fn send(&mut self, pcm: &[i16], terminator: bool) -> Sent {
+        let number = self.frames.take();
+        if self.transport == VoiceTransport::Udp
+            && let Some(udp) = &self.udp
+        {
+            return match self.session.encode_audio_frame(pcm, TARGET_NORMAL, number, terminator) {
+                Ok(datagram) => match udp.path.try_send(&datagram) {
+                    Ok(()) => Sent::Queued,
+                    Err(error) => {
+                        debug!(%error, "a voice datagram was not sent");
+                        Sent::Dropped
+                    }
+                },
+                Err(error) => Sent::Failed(io::Error::other(format!("the frame could not be encoded: {error}"))),
+            };
+        }
+        // After the previous packet was split off, the buffer is reclaimed once the writer has dropped it, so a
+        // steady stream allocates only when the writer holds on to many packets.
+        self.out.reserve(MAX_UDP_PACKET_SIZE);
+        if let Err(error) =
+            self.session
+                .encode_tunnel_audio_frame_into(pcm, TARGET_NORMAL, number, terminator, &mut self.out)
+        {
+            self.out.clear();
+            return Sent::Failed(io::Error::other(format!("the frame could not be encoded: {error}")));
+        }
+        let packet = self.out.split().freeze();
+        match self.lane.try_send(VoiceJob::Tunnel(packet)) {
+            Ok(()) => Sent::Queued,
+            Err(mpsc::error::TrySendError::Full(_)) => Sent::Dropped,
+            Err(mpsc::error::TrySendError::Closed(_)) => Sent::Gone,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    use mumble_client::codec::{Decoder, packet_channels};
+    use mumble_client::mumble_proto::tcp::CryptSetup;
+    use mumble_client::mumble_proto::udp::Audio;
+    use mumble_client::udp::{self, UdpMessage};
+    use tokio::io::{AsyncRead, AsyncWriteExt, DuplexStream, ReadBuf};
+    use tokio::task::JoinHandle;
+    use tokio::time::{advance, sleep, timeout};
+
+    use super::*;
+    use crate::config::AudioChannels;
+    use crate::voice::{ConnectionVoice, Gain, VoiceLink, start};
+
+    /// What the voice task put on the lane, with the virtual time of each packet.
+    type Heard = Arc<Mutex<Vec<(Instant, Audio)>>>;
+
+    struct Rig {
+        commands: mpsc::Sender<VoiceCommand>,
+        from_task: mpsc::Receiver<VoiceToActor>,
+        heard: Heard,
+        stats: Arc<StatsAtomics>,
+        task: JoinHandle<()>,
+        collector: JoinHandle<()>,
+        channels: usize,
+    }
+
+    fn crypt_setup() -> CryptSetup {
+        CryptSetup {
+            key: Some(vec![1; 16]),
+            client_nonce: Some(vec![2; 16]),
+            server_nonce: Some(vec![3; 16]),
+        }
+    }
+
+    /// A voice task over an in-memory lane that a collector drains, unless `lane_capacity` says to leave it.
+    fn rig_with(channels: AudioChannels, requested: u32, server: Option<u32>, lane_capacity: Option<usize>) -> Rig {
+        let stats = Arc::new(StatsAtomics::default());
+        let (lane, mut lane_rx) = mpsc::channel(lane_capacity.unwrap_or(64));
+        let setup = crypt_setup();
+        let (link, task) = start(
+            channels,
+            ConnectionVoice {
+                requested_bandwidth: requested,
+                server_bandwidth: server,
+                crypt_setup: Some(&setup),
+                server_version: None,
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
+                raw: None,
+            },
+            lane,
+            Arc::clone(&stats),
+            Arc::default(),
+        );
+        let VoiceLink::Running {
+            commands, from_task, ..
+        } = link
+        else {
+            panic!("voice is unavailable");
+        };
+        let heard: Heard = Arc::default();
+        let sink = Arc::clone(&heard);
+        let collector = if lane_capacity.is_some() {
+            // Keeps the lane's receiver alive without reading it.
+            tokio::spawn(async move {
+                let _held = lane_rx;
+                pending::<()>().await;
+            })
+        } else {
+            tokio::spawn(async move {
+                while let Some(VoiceJob::Tunnel(packet)) = lane_rx.recv().await {
+                    let Ok(UdpMessage::Audio(audio)) = udp::decode(&packet) else {
+                        panic!("not a plaintext audio packet");
+                    };
+                    sink.lock().unwrap().push((Instant::now(), audio));
+                }
+            })
+        };
+        Rig {
+            commands,
+            from_task,
+            heard,
+            stats,
+            task: tokio::spawn(task.expect("a voice task").run()),
+            collector,
+            channels: match channels {
+                AudioChannels::Mono => 1,
+                AudioChannels::Stereo => 2,
+            },
+        }
+    }
+
+    fn rig() -> Rig {
+        rig_with(AudioChannels::Mono, 72_000, None, None)
+    }
+
+    impl Rig {
+        async fn play(&self, source: impl AsyncRead + Send + Unpin + 'static, gain: Gain) -> Playback {
+            self.try_play(source, gain).await.expect("playback starts")
+        }
+
+        async fn try_play(
+            &self,
+            source: impl AsyncRead + Send + Unpin + 'static,
+            gain: Gain,
+        ) -> Result<Playback, PlayError> {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let request = PlayRequest {
+                source: Box::new(source),
+                gain,
+                reply,
+            };
+            self.commands.send(VoiceCommand::Play(Box::new(request))).await.unwrap();
+            answer.await.unwrap()
+        }
+
+        fn audio(&self) -> Vec<Audio> {
+            self.heard
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, audio)| audio.clone())
+                .collect()
+        }
+
+        fn times(&self) -> Vec<Instant> {
+            self.heard.lock().unwrap().iter().map(|(at, _)| *at).collect()
+        }
+
+        /// The numbers of the frames heard, terminators included.
+        fn numbers(&self) -> Vec<u64> {
+            self.audio().iter().map(|audio| audio.frame_number).collect()
+        }
+
+        /// The terminator flags of the frames heard, as a string of `a` (audio) and `T` (terminator).
+        fn shape(&self) -> String {
+            self.audio()
+                .iter()
+                .map(|audio| if audio.is_terminator { 'T' } else { 'a' })
+                .collect()
+        }
+
+        async fn stop(self) {
+            drop(self.commands);
+            timeout(Duration::from_secs(5), self.task).await.unwrap().unwrap();
+            self.collector.abort();
+        }
+    }
+
+    /// `frames` frames of a tone, `channels` interleaved; the right channel is a different tone.
+    fn tone(frames: usize, channels: usize, amplitude: f64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for n in 0..frames * FRAME_SAMPLES {
+            for channel in 0..channels {
+                let hz = if channel == 0 { 440.0 } else { 660.0 };
+                #[expect(clippy::cast_precision_loss, reason = "test sample indexes are small")]
+                let phase = (n as f64) * hz * std::f64::consts::TAU / 48_000.0;
+                #[expect(clippy::cast_possible_truncation, reason = "the amplitude is below the i16 range")]
+                let sample = (phase.sin() * amplitude) as i16;
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    fn decode(channels: u8, packets: &[Audio]) -> Vec<Vec<i16>> {
+        let mut decoder = Decoder::new(channels, 48_000).unwrap();
+        packets
+            .iter()
+            .map(|audio| {
+                let mut out = vec![0_i16; FRAME_SAMPLES * usize::from(channels)];
+                let samples = decoder.decode_i16(&audio.opus_data, &mut out, false).unwrap();
+                out.truncate(samples * usize::from(channels));
+                out
+            })
+            .collect()
+    }
+
+    fn rms(samples: &[i16]) -> f64 {
+        let sum: f64 = samples.iter().map(|&s| f64::from(s).powi(2)).sum();
+        #[expect(clippy::cast_precision_loss, reason = "test sample counts are small")]
+        let len = samples.len().max(1) as f64;
+        (sum / len).sqrt()
+    }
+
+    async fn ended(playback: &mut Playback) -> PlaybackEnd {
+        timeout(Duration::from_mins(5), playback.finished())
+            .await
+            .expect("the playback ends")
+    }
+
+    /// A source that never ends and is fed by the test.
+    fn live_source() -> (DuplexStream, DuplexStream) {
+        // The pipe holds more than any test writes, so a write never blocks.
+        tokio::io::duplex(1 << 20)
+    }
+
+    // ---- pacing and framing ---------------------------------------------------------------------------------
+
+    #[tokio::test(start_paused = true)]
+    async fn frames_follow_every_20ms_with_frame_numbers_in_steps_of_two() {
+        let rig = rig();
+        let start = Instant::now();
+        let mut playback = rig.play(Cursor::new(tone(50, 1, 8000.0)), Gain::UNITY).await;
+        assert!(matches!(ended(&mut playback).await, PlaybackEnd::SourceEnded));
+        // 50 audio frames and the terminator.
+        let expected: Vec<u64> = (0..=50).map(|n| n * 2).collect();
+        assert_eq!(rig.numbers(), expected);
+        assert_eq!(rig.shape(), format!("{}T", "a".repeat(50)));
+        let times = rig.times();
+        assert_eq!(
+            times[0], start,
+            "the first frame goes out as soon as the source delivered it"
+        );
+        for pair in times.windows(2) {
+            assert_eq!(pair[1] - pair[0], Duration::from_millis(20));
+        }
+        assert_eq!(playback.frames_sent(), 50, "terminators are not counted");
+        assert_eq!(playback.position(), Duration::from_secs(1));
+        let stats = rig.stats.snapshot();
+        assert_eq!((stats.voice_frames_sent, stats.voice_frames_dropped), (50, 0));
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn terminator_at_end_of_source_with_padding() {
+        let rig = rig();
+        // A frame and a half: the second frame is padded.
+        let mut bytes = tone(1, 1, 8000.0);
+        bytes.extend_from_slice(&tone(1, 1, 8000.0)[..FRAME_SAMPLES]);
+        let mut playback = rig.play(Cursor::new(bytes), Gain::UNITY).await;
+        assert!(matches!(ended(&mut playback).await, PlaybackEnd::SourceEnded));
+        assert_eq!(rig.shape(), "aaT");
+        assert_eq!(rig.numbers(), [0, 2, 4]);
+        assert_eq!(playback.frames_sent(), 2);
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_source_ends_without_audio() {
+        let rig = rig();
+        let mut playback = rig.play(Cursor::new(Vec::new()), Gain::UNITY).await;
+        assert!(matches!(ended(&mut playback).await, PlaybackEnd::SourceEnded));
+        assert_eq!(
+            rig.shape(),
+            "T",
+            "only the terminator: nothing was said, and the others are told so"
+        );
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_playback_waits_for_its_first_frame_without_counting_underruns() {
+        let rig = rig();
+        let (mut writer, reader) = live_source();
+        let mut playback = rig.play(reader, Gain::UNITY).await;
+        sleep(Duration::from_secs(2)).await;
+        assert!(rig.audio().is_empty());
+        assert_eq!(rig.stats.snapshot().voice_underruns, 0);
+        let written_at = Instant::now();
+        writer.write_all(&tone(2, 1, 8000.0)).await.unwrap();
+        drop(writer);
+        assert!(matches!(ended(&mut playback).await, PlaybackEnd::SourceEnded));
+        assert_eq!(rig.numbers(), [0, 2, 4], "the schedule starts with the first frame");
+        assert_eq!(rig.times()[0], written_at);
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn underrun_sends_one_terminator_then_resumes() {
+        let rig = rig();
+        let (mut writer, reader) = live_source();
+        let mut playback = rig.play(reader, Gain::UNITY).await;
+        writer.write_all(&tone(3, 1, 8000.0)).await.unwrap();
+        sleep(Duration::from_millis(500)).await;
+        // Three frames, then five empty ticks, then one terminator, however long the pause lasts.
+        assert_eq!(rig.shape(), "aaaT");
+        let underruns = rig.stats.snapshot().voice_underruns;
+        assert!(underruns >= 20, "every empty tick counts: {underruns}");
+        writer.write_all(&tone(2, 1, 8000.0)).await.unwrap();
+        drop(writer);
+        assert!(matches!(ended(&mut playback).await, PlaybackEnd::SourceEnded));
+        assert_eq!(rig.shape(), "aaaTaaT");
+        let numbers = rig.numbers();
+        assert!(
+            numbers.windows(2).all(|pair| pair[0] < pair[1]),
+            "monotonic: {numbers:?}"
+        );
+        // The pause shows as a gap that receivers can see: ticks 4 to 8 are numbers 6 to 14, the terminator is 14.
+        assert_eq!(&numbers[..4], [0, 2, 4, 14]);
+        assert!(
+            numbers[4] >= 14 + 2 * 15,
+            "the quiet ticks advance the numbers: {numbers:?}"
+        );
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_sends_terminator_and_ends_stopped() {
+        let rig = rig();
+        let (mut writer, reader) = live_source();
+        let mut playback = rig.play(reader, Gain::UNITY).await;
+        writer.write_all(&tone(10, 1, 8000.0)).await.unwrap();
+        sleep(Duration::from_millis(70)).await;
+        playback.stop();
+        assert!(matches!(ended(&mut playback).await, PlaybackEnd::Stopped));
+        let shape = rig.shape();
+        assert!(shape.ends_with("aT") && shape.matches('T').count() == 1, "{shape}");
+        // Nothing follows, although the source still has frames.
+        let heard = rig.audio().len();
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(rig.audio().len(), heard);
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_before_the_first_frame_ends_without_a_terminator() {
+        let rig = rig();
+        let (_writer, reader) = live_source();
+        let mut playback = rig.play(reader, Gain::UNITY).await;
+        playback.stop();
+        assert!(matches!(ended(&mut playback).await, PlaybackEnd::Stopped));
+        assert!(rig.audio().is_empty());
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn second_play_replaces_first() {
+        let rig = rig();
+        let (mut first_writer, first_reader) = live_source();
+        let mut first = rig.play(first_reader, Gain::UNITY).await;
+        first_writer.write_all(&tone(100, 1, 8000.0)).await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        let before = rig.audio().len();
+        assert!(before >= 5);
+        let mut second = rig.play(Cursor::new(tone(5, 1, 8000.0)), Gain::UNITY).await;
+        assert!(matches!(ended(&mut first).await, PlaybackEnd::Replaced));
+        assert!(matches!(ended(&mut second).await, PlaybackEnd::SourceEnded));
+        let shape = rig.shape();
+        assert_eq!(
+            shape.matches('T').count(),
+            1,
+            "the replaced playback sends no terminator: {shape}"
+        );
+        assert!(shape.ends_with("aaaaaT"));
+        // The frame numbers of the connection go on.
+        let numbers = rig.numbers();
+        assert!(numbers.windows(2).all(|pair| pair[0] < pair[1]), "{numbers:?}");
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn frame_numbers_are_monotonic_across_playbacks_of_a_connection() {
+        let rig = rig();
+        let mut one = rig.play(Cursor::new(tone(3, 1, 8000.0)), Gain::UNITY).await;
+        ended(&mut one).await;
+        sleep(Duration::from_secs(5)).await;
+        let mut two = rig.play(Cursor::new(tone(3, 1, 8000.0)), Gain::UNITY).await;
+        ended(&mut two).await;
+        assert_eq!(rig.numbers(), [0, 2, 4, 6, 8, 10, 12, 14]);
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pacer_resyncs_after_100ms_stall() {
+        let rig = rig();
+        let mut playback = rig.play(Cursor::new(tone(30, 1, 8000.0)), Gain::UNITY).await;
+        // The first frame goes out at once; the clock then jumps 150 ms, 130 ms past the next deadline.
+        sleep(Duration::from_millis(5)).await;
+        advance(Duration::from_millis(145)).await;
+        ended(&mut playback).await;
+        let numbers = rig.numbers();
+        // Frame 1 is late by 130 ms: six whole ticks were missed, so the numbers jump by twelve.
+        assert_eq!(&numbers[..3], [0, 2, 16]);
+        assert!(numbers.windows(2).all(|pair| pair[0] < pair[1]));
+        // After the resynchronisation the 20 ms cadence holds.
+        let times = rig.times();
+        for pair in times[2..].windows(2) {
+            assert_eq!(pair[1] - pair[0], Duration::from_millis(20));
+        }
+        rig.stop().await;
+    }
+
+    // ---- ends of a playback ---------------------------------------------------------------------------------
+
+    /// Yields `data`, then fails.
+    struct Failing(Cursor<Vec<u8>>);
+
+    impl AsyncRead for Failing {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            let before = buf.filled().len();
+            let result = Pin::new(&mut self.0).poll_read(cx, buf);
+            if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() == before {
+                return Poll::Ready(Err(io::Error::other("the pipe broke")));
+            }
+            result
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_source_ends_after_the_frames_it_delivered() {
+        let rig = rig();
+        let mut playback = rig.play(Failing(Cursor::new(tone(3, 1, 8000.0))), Gain::UNITY).await;
+        match ended(&mut playback).await {
+            PlaybackEnd::SourceError(error) => assert_eq!(error.to_string(), "the pipe broke"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            rig.shape(),
+            "aaaT",
+            "the delivered audio is played and a terminator closes it"
+        );
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_ends_playback_with_shutdown_after_a_terminator() {
+        let rig = rig();
+        let (mut writer, reader) = live_source();
+        let mut playback = rig.play(reader, Gain::UNITY).await;
+        writer.write_all(&tone(10, 1, 8000.0)).await.unwrap();
+        sleep(Duration::from_millis(50)).await;
+        let (done, acknowledged) = tokio::sync::oneshot::channel();
+        rig.commands.send(VoiceCommand::Close { done }).await.unwrap();
+        acknowledged.await.unwrap();
+        assert!(matches!(ended(&mut playback).await, PlaybackEnd::Shutdown));
+        let shape = rig.shape();
+        assert!(shape.ends_with("aT"), "{shape}");
+        timeout(Duration::from_secs(5), rig.task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_command_channel_still_takes_a_crypt_setup_and_close() {
+        let setup = crypt_setup();
+        let (lane, _lane_rx) = mpsc::channel(4);
+        let (link, task) = start(
+            AudioChannels::Mono,
+            ConnectionVoice {
+                requested_bandwidth: 72_000,
+                server_bandwidth: None,
+                crypt_setup: Some(&setup),
+                server_version: None,
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
+                raw: None,
+            },
+            lane,
+            Arc::default(),
+            Arc::default(),
+        );
+        // The task is never run, so nothing drains the channel.
+        let mut task = task.expect("a voice task");
+        for _ in 0..40 {
+            link.notify(VoiceCommand::PingTick);
+        }
+        link.notify_control(VoiceCommand::CryptSetup(Box::new(setup.clone())));
+        link.close(Instant::now() + Duration::from_secs(1)).await;
+        let mut kinds = Vec::new();
+        while let Ok(command) = task.commands.try_recv() {
+            kinds.push(match command {
+                VoiceCommand::PingTick => "tick",
+                VoiceCommand::CryptSetup(_) => "crypt",
+                VoiceCommand::Close { .. } => "close",
+                other => panic!("{other:?}"),
+            });
+        }
+        assert_eq!(
+            kinds.iter().filter(|kind| **kind == "tick").count(),
+            14,
+            "the hot path leaves the reserve free"
+        );
+        assert_eq!(&kinds[14..], ["crypt", "close"], "{kinds:?}");
+    }
+
+    /// A link whose task never runs, with its command channel full: 14 ticks and two crypt setups.
+    fn full_link() -> (VoiceLink, VoiceTask) {
+        let setup = crypt_setup();
+        let (lane, _lane_rx) = mpsc::channel(4);
+        let (link, task) = start(
+            AudioChannels::Mono,
+            ConnectionVoice {
+                requested_bandwidth: 72_000,
+                server_bandwidth: None,
+                crypt_setup: Some(&setup),
+                server_version: None,
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
+                raw: None,
+            },
+            lane,
+            Arc::default(),
+            Arc::default(),
+        );
+        for _ in 0..40 {
+            link.notify(VoiceCommand::PingTick);
+        }
+        for _ in 0..4 {
+            link.notify_control(VoiceCommand::CryptSetup(Box::new(setup.clone())));
+        }
+        (link, task.expect("a voice task"))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_waits_for_a_slot_of_a_completely_full_channel() {
+        let (link, mut task) = full_link();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        // A slot frees up halfway to the deadline.
+        let freeing = async {
+            sleep(Duration::from_millis(500)).await;
+            assert!(task.commands.try_recv().is_ok());
+        };
+        tokio::join!(link.close(deadline), freeing);
+        let mut last = None;
+        while let Ok(command) = task.commands.try_recv() {
+            last = Some(command);
+        }
+        assert!(matches!(last, Some(VoiceCommand::Close { .. })), "{last:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_gives_up_at_the_deadline_when_no_slot_frees_up() {
+        let (link, mut task) = full_link();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        link.close(deadline).await;
+        assert_eq!(
+            Instant::now(),
+            deadline,
+            "the wait for a slot lasted until the deadline"
+        );
+        while let Ok(command) = task.commands.try_recv() {
+            assert!(
+                !matches!(command, VoiceCommand::Close { .. }),
+                "no close after the deadline"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_waits_until_the_deadline_it_is_given_and_no_longer() {
+        let setup = crypt_setup();
+        let (lane, _lane_rx) = mpsc::channel(4);
+        let (link, _task) = start(
+            AudioChannels::Mono,
+            ConnectionVoice {
+                requested_bandwidth: 72_000,
+                server_bandwidth: None,
+                crypt_setup: Some(&setup),
+                server_version: None,
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
+                raw: None,
+            },
+            lane,
+            Arc::default(),
+            Arc::default(),
+        );
+        // The task never runs, so the acknowledgement never comes.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        sleep(Duration::from_millis(1500)).await;
+        link.close(deadline).await;
+        assert_eq!(
+            Instant::now(),
+            deadline,
+            "the time already spent counts against the wait"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn aborting_the_task_reports_disconnected() {
+        let rig = rig();
+        let (_writer, reader) = live_source();
+        let mut playback = rig.play(reader, Gain::UNITY).await;
+        rig.task.abort();
+        assert!(matches!(ended(&mut playback).await, PlaybackEnd::Disconnected));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_lane_ends_the_playback_disconnected() {
+        let stats = Arc::new(StatsAtomics::default());
+        let (lane, lane_rx) = mpsc::channel(4);
+        let setup = crypt_setup();
+        let (link, task) = start(
+            AudioChannels::Mono,
+            ConnectionVoice {
+                requested_bandwidth: 72_000,
+                server_bandwidth: None,
+                crypt_setup: Some(&setup),
+                server_version: None,
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
+                raw: None,
+            },
+            lane,
+            stats,
+            Arc::default(),
+        );
+        let VoiceLink::Running { commands, .. } = link else {
+            panic!("voice is unavailable");
+        };
+        tokio::spawn(task.unwrap().run());
+        drop(lane_rx);
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let request = PlayRequest {
+            source: Box::new(Cursor::new(tone(5, 1, 8000.0))),
+            gain: Gain::UNITY,
+            reply,
+        };
+        commands.send(VoiceCommand::Play(Box::new(request))).await.unwrap();
+        let mut playback = answer.await.unwrap().unwrap();
+        assert!(matches!(ended(&mut playback).await, PlaybackEnd::Disconnected));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_lane_drops_frames_and_counts_them() {
+        // Nobody drains the lane of capacity two: the first two packets queue, the rest are dropped.
+        let rig = rig_with(AudioChannels::Mono, 72_000, None, Some(2));
+        let mut playback = rig.play(Cursor::new(tone(10, 1, 8000.0)), Gain::UNITY).await;
+        assert!(matches!(ended(&mut playback).await, PlaybackEnd::SourceEnded));
+        let stats = rig.stats.snapshot();
+        assert_eq!((stats.voice_frames_sent, stats.voice_frames_dropped), (2, 8));
+        assert_eq!(playback.frames_sent(), 2);
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_play_future_plays_nothing() {
+        let rig = rig();
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        drop(answer);
+        let request = PlayRequest {
+            source: Box::new(Cursor::new(tone(10, 1, 8000.0))),
+            gain: Gain::UNITY,
+            reply,
+        };
+        rig.commands.send(VoiceCommand::Play(Box::new(request))).await.unwrap();
+        sleep(Duration::from_secs(1)).await;
+        assert!(rig.audio().is_empty());
+        // The task is healthy and plays the next request.
+        let mut playback = rig.play(Cursor::new(tone(2, 1, 8000.0)), Gain::UNITY).await;
+        assert!(matches!(ended(&mut playback).await, PlaybackEnd::SourceEnded));
+        rig.stop().await;
+    }
+
+    // ---- gain and channels ----------------------------------------------------------------------------------
+
+    #[tokio::test(start_paused = true)]
+    async fn gain_reaches_the_encoder_and_can_change_live() {
+        let rig = rig();
+        let (mut writer, reader) = live_source();
+        let playback = rig.play(reader, Gain::SILENT).await;
+        writer.write_all(&tone(10, 1, 12_000.0)).await.unwrap();
+        sleep(Duration::from_millis(200)).await;
+        let silent = rig.audio().len();
+        assert!(silent >= 8);
+        playback.set_gain(Gain::UNITY);
+        writer.write_all(&tone(20, 1, 12_000.0)).await.unwrap();
+        sleep(Duration::from_millis(500)).await;
+        let decoded = decode(1, &rig.audio());
+        let before: Vec<i16> = decoded[..silent.min(10)].concat();
+        let after: Vec<i16> = decoded[silent + 2..].concat();
+        assert!(rms(&before) < 50.0, "silenced: {}", rms(&before));
+        assert!(rms(&after) > 4000.0, "audible: {}", rms(&after));
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mono_config_encodes_mono_opus() {
+        let rig = rig_with(AudioChannels::Mono, 72_000, None, None);
+        let mut playback = rig.play(Cursor::new(tone(3, 1, 8000.0)), Gain::UNITY).await;
+        ended(&mut playback).await;
+        for audio in rig.audio() {
+            assert_eq!(packet_channels(&audio.opus_data).unwrap(), 1);
+        }
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stereo_config_encodes_stereo_opus() {
+        let rig = rig_with(AudioChannels::Stereo, 72_000, None, None);
+        assert_eq!(rig.channels, 2);
+        let mut playback = rig.play(Cursor::new(tone(5, 2, 8000.0)), Gain::UNITY).await;
+        ended(&mut playback).await;
+        let audio = rig.audio();
+        assert_eq!(audio.len(), 6);
+        for packet in &audio[..5] {
+            assert_eq!(packet_channels(&packet.opus_data).unwrap(), 2);
+        }
+        // Two channels of 960 samples are one frame: the pacing is the same as for mono.
+        assert_eq!(playback.position(), Duration::from_millis(100));
+        rig.stop().await;
+    }
+
+    // ---- bandwidth ------------------------------------------------------------------------------------------
+
+    /// The size of the Opus payloads of the frames heard so far (terminators excluded), as a (min, max) pair.
+    fn payload_sizes(rig: &Rig) -> (usize, usize) {
+        let sizes: Vec<usize> = rig
+            .audio()
+            .iter()
+            .filter(|audio| !audio.is_terminator)
+            .map(|audio| audio.opus_data.len())
+            .collect();
+        (
+            sizes.iter().copied().min().unwrap_or(0),
+            sizes.iter().copied().max().unwrap_or(0),
+        )
+    }
+
+    /// A constant-bitrate packet is the bitrate times 20 ms in bytes, give or take the table of contents.
+    fn near(size: usize, bits_per_second: usize) -> bool {
+        let expected = bits_per_second / 400;
+        size.abs_diff(expected) <= 2
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bitrate_follows_server_max_and_transport() {
+        // 72 kb/s through the tunnel leaves 52.4 kb/s of Opus: 131 bytes a frame.
+        let rig = rig_with(AudioChannels::Mono, 72_000, None, None);
+        let mut playback = rig.play(Cursor::new(tone(10, 1, 8000.0)), Gain::UNITY).await;
+        ended(&mut playback).await;
+        let (min, max) = payload_sizes(&rig);
+        assert!(near(min, 52_400) && near(max, 52_400), "{min}..{max}");
+        rig.stop().await;
+
+        // The server's maximum is the lower bound of the request: 40 kb/s leaves 20.4 kb/s, 51 bytes.
+        let rig = rig_with(AudioChannels::Mono, 72_000, Some(40_000), None);
+        let mut playback = rig.play(Cursor::new(tone(10, 1, 8000.0)), Gain::UNITY).await;
+        ended(&mut playback).await;
+        let (min, max) = payload_sizes(&rig);
+        assert!(near(min, 20_400) && near(max, 20_400), "{min}..{max}");
+        rig.stop().await;
+
+        // A request below the server's maximum wins.
+        let rig = rig_with(AudioChannels::Mono, 40_000, Some(72_000), None);
+        let mut playback = rig.play(Cursor::new(tone(10, 1, 8000.0)), Gain::UNITY).await;
+        ended(&mut playback).await;
+        let (min, max) = payload_sizes(&rig);
+        assert!(near(min, 20_400) && near(max, 20_400), "{min}..{max}");
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_bitrate_ceiling_is_the_largest_payload() {
+        // A request of 10 Mb/s is capped at 384 kb/s, so no packet exceeds 960 bytes of Opus.
+        let rig = rig_with(AudioChannels::Stereo, 10_000_000, None, None);
+        let mut playback = rig.play(Cursor::new(tone(10, 2, 20_000.0)), Gain::UNITY).await;
+        ended(&mut playback).await;
+        let (_, max) = payload_sizes(&rig);
+        assert!((900..=960).contains(&max), "{max}");
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn too_low_bandwidth_is_voice_unavailable() {
+        // 27 599 b/s is one below what the tunnel needs.
+        let rig = rig_with(AudioChannels::Mono, 27_599, None, None);
+        let error = rig
+            .try_play(Cursor::new(tone(1, 1, 8000.0)), Gain::UNITY)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            PlayError::VoiceUnavailable(VoiceUnavailable::BandwidthTooLow {
+                available: 27_599,
+                needed: 27_600
+            })
+        );
+        // The server's maximum counts too.
+        let rig2 = rig_with(AudioChannels::Mono, 72_000, Some(20_000), None);
+        let error = rig2
+            .try_play(Cursor::new(tone(1, 1, 8000.0)), Gain::UNITY)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            PlayError::VoiceUnavailable(VoiceUnavailable::BandwidthTooLow {
+                available: 20_000,
+                needed: 27_600
+            })
+        );
+        // Exactly the minimum works, at the lowest bitrate.
+        let rig3 = rig_with(AudioChannels::Mono, 27_600, None, None);
+        let mut playback = rig3.play(Cursor::new(tone(5, 1, 8000.0)), Gain::UNITY).await;
+        ended(&mut playback).await;
+        let (min, max) = payload_sizes(&rig3);
+        assert!(near(min, 8_000) && near(max, 8_000), "{min}..{max}");
+        assert!(rig.audio().is_empty() && rig2.audio().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bandwidth_falling_too_low_ends_the_playback_and_raising_it_allows_the_next() {
+        let rig = rig();
+        let (mut writer, reader) = live_source();
+        let mut playback = rig.play(reader, Gain::UNITY).await;
+        writer.write_all(&tone(50, 1, 8000.0)).await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        rig.commands
+            .send(VoiceCommand::ServerBandwidth(Some(20_000)))
+            .await
+            .unwrap();
+        assert!(matches!(ended(&mut playback).await, PlaybackEnd::BandwidthTooLow));
+        let shape = rig.shape();
+        assert!(shape.ends_with("aT"), "{shape}");
+        let heard = rig.audio().len();
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(rig.audio().len(), heard, "nothing is sent below the minimum");
+        let error = rig
+            .try_play(Cursor::new(tone(1, 1, 8000.0)), Gain::UNITY)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            PlayError::VoiceUnavailable(VoiceUnavailable::BandwidthTooLow { available: 20_000, .. })
+        ));
+        rig.commands
+            .send(VoiceCommand::ServerBandwidth(Some(72_000)))
+            .await
+            .unwrap();
+        let mut playback = rig.play(Cursor::new(tone(2, 1, 8000.0)), Gain::UNITY).await;
+        assert!(matches!(ended(&mut playback).await, PlaybackEnd::SourceEnded));
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn set_bandwidth_changes_the_bitrate_of_a_running_playback() {
+        let rig = rig();
+        let (mut writer, reader) = live_source();
+        let _playback = rig.play(reader, Gain::UNITY).await;
+        writer.write_all(&tone(100, 1, 8000.0)).await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        let first = rig.audio().len();
+        rig.commands.send(VoiceCommand::Bandwidth(30_000)).await.unwrap();
+        sleep(Duration::from_millis(200)).await;
+        let audio = rig.audio();
+        // 30 kb/s leaves 10.4 kb/s of Opus in the tunnel: 26 bytes.
+        let before = audio[..first].iter().map(|a| a.opus_data.len()).max().unwrap();
+        let after = audio[first + 2..].iter().map(|a| a.opus_data.len()).max().unwrap();
+        assert!(near(before, 52_400), "{before}");
+        assert!(near(after, 10_400), "{after}");
+        rig.stop().await;
+    }
+
+    // ---- crypto ---------------------------------------------------------------------------------------------
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_crypt_setup_is_answered_with_the_decrypt_iv() {
+        let mut rig = rig();
+        rig.commands
+            .send(VoiceCommand::CryptSetup(Box::default()))
+            .await
+            .unwrap();
+        let VoiceToActor::SendCryptSetup(reply) = timeout(Duration::from_secs(1), rig.from_task.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reply.client_nonce.as_deref(),
+            Some(&[2_u8; 16][..]),
+            "our encrypt IV, as the server asks"
+        );
+        assert!(reply.key.is_none() && reply.server_nonce.is_none());
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_nonce_resync_needs_no_reply() {
+        let mut rig = rig();
+        rig.commands
+            .send(VoiceCommand::CryptSetup(Box::new(CryptSetup {
+                server_nonce: Some(vec![9; 16]),
+                ..CryptSetup::default()
+            })))
+            .await
+            .unwrap();
+        // A malformed one is refused without ending the task.
+        rig.commands
+            .send(VoiceCommand::CryptSetup(Box::new(CryptSetup {
+                server_nonce: Some(vec![9; 3]),
+                ..CryptSetup::default()
+            })))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(50)).await;
+        assert!(rig.from_task.try_recv().is_err());
+        let mut playback = rig.play(Cursor::new(tone(1, 1, 8000.0)), Gain::UNITY).await;
+        assert!(matches!(ended(&mut playback).await, PlaybackEnd::SourceEnded));
+        rig.stop().await;
+    }
+
+    // ---- availability ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn no_crypt_setup_is_voice_unavailable() {
+        let (link, task) = start(
+            AudioChannels::Mono,
+            ConnectionVoice {
+                requested_bandwidth: 72_000,
+                server_bandwidth: None,
+                crypt_setup: None,
+                server_version: None,
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
+                raw: None,
+            },
+            mpsc::channel(1).0,
+            Arc::default(),
+            Arc::default(),
+        );
+        assert!(task.is_none());
+        assert!(matches!(link, VoiceLink::Unavailable(VoiceUnavailable::NoCryptSetup)));
+    }
+
+    #[test]
+    fn a_crypt_setup_of_the_wrong_shape_is_voice_unavailable() {
+        let wrong = CryptSetup {
+            key: Some(vec![1; 3]),
+            client_nonce: Some(vec![2; 16]),
+            server_nonce: Some(vec![3; 16]),
+        };
+        let (link, _) = start(
+            AudioChannels::Mono,
+            ConnectionVoice {
+                requested_bandwidth: 72_000,
+                server_bandwidth: None,
+                crypt_setup: Some(&wrong),
+                server_version: None,
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
+                raw: None,
+            },
+            mpsc::channel(1).0,
+            Arc::default(),
+            Arc::default(),
+        );
+        assert!(matches!(link, VoiceLink::Unavailable(VoiceUnavailable::NoCryptSetup)));
+    }
+
+    #[test]
+    fn a_legacy_server_is_voice_unavailable() {
+        use mumble_client::handshake::pack_version_v2;
+        let version = mumble_client::mumble_proto::tcp::Version {
+            version_v2: Some(pack_version_v2(1, 4, 287)),
+            ..Default::default()
+        };
+        let setup = crypt_setup();
+        let (link, task) = start(
+            AudioChannels::Mono,
+            ConnectionVoice {
+                requested_bandwidth: 72_000,
+                server_bandwidth: None,
+                crypt_setup: Some(&setup),
+                server_version: Some(&version),
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
+                raw: None,
+            },
+            mpsc::channel(1).0,
+            Arc::default(),
+            Arc::default(),
+        );
+        assert!(task.is_none());
+        assert!(matches!(link, VoiceLink::Unavailable(VoiceUnavailable::LegacyServer)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_receive_pause_is_cleared_once_it_is_over() {
+        let (path, peer) = crate::voice::datagram::memory_pair();
+        let now = Instant::now();
+        let mut state = UdpState {
+            path,
+            policy: UdpPolicy::new(now, false),
+            resync: ResyncRule::new(now),
+            known_broken: Arc::default(),
+            rx: vec![0; DATAGRAM_BUFFER],
+            rtt: Welford::default(),
+            errored: true,
+            retry_at: Some(now + RECV_ERROR_BACKOFF),
+        };
+        peer.send(&[7; 4]);
+        // Cancelled during the pause: the pause stays.
+        assert!(timeout(Duration::from_millis(500), state.recv()).await.is_err());
+        assert!(state.retry_at.is_some(), "a cancelled wait keeps the pause");
+        let len = state.recv().await.expect("the datagram is received");
+        assert_eq!(len, 4);
+        assert!(
+            state.retry_at.is_none(),
+            "the pause is cleared after it, so no timer is registered again"
+        );
+        assert!(Instant::now() >= now + RECV_ERROR_BACKOFF, "the pause was waited out");
+    }
+}

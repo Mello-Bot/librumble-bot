@@ -1,0 +1,14 @@
+## admin1
+UserState session=target1 name="target1" channel=root
+UserState session=target1 actor=target1 comment="<b>short</b>"
+UserState session=target1 actor=target1 comment_hash=<20 bytes>
+UserState session=target1 comment="<p>zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz</p>"
+-- barrier
+UserState session=target1 actor=target1 comment=""
+## target1
+UserState session=target1 actor=target1 comment="<b>short</b>"
+-- barrier
+UserState session=target1 actor=target1 comment_hash=<20 bytes>
+-- barrier
+UserState session=target1 actor=target1 comment=""
+-- barrier
