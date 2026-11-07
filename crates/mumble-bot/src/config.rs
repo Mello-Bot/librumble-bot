@@ -227,7 +227,9 @@ pub struct Timeouts {
     pub ping_interval: Duration,
     /// Unanswered keep-alive pings that end the connection (default 4); 0 disables the check.
     pub max_in_flight_pings: u32,
-    /// How long `shutdown` lets in-flight commands finish (default 2 s).
+    /// How long `shutdown` lets in-flight commands finish (default 2 s). The closing steps that follow (the
+    /// terminator of a playback in progress, the clean close of the connection) share one more wait of this length,
+    /// so a shutdown takes twice this at most.
     pub shutdown_drain: Duration,
 }
 

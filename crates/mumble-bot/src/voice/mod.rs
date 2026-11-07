@@ -31,7 +31,6 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 use bytes::Bytes;
 use mumble_client::codec::{Encoder, Preset, SAMPLE_RATE};
@@ -368,14 +367,13 @@ impl VoiceLink {
         }
     }
 
-    /// Ends the playback in progress with [`PlaybackEnd::Shutdown`] and waits, for at most `wait`, for the
+    /// Ends the playback in progress with [`PlaybackEnd::Shutdown`] and waits, until `deadline` at the latest, for the
     /// voice task to have queued its terminator and stopped. The request waits for a free slot of the command
-    /// channel (within the same time), so a full channel does not lose it.
-    pub(crate) async fn close(&self, wait: Duration) {
+    /// channel (within the same deadline), so a full channel does not lose it.
+    pub(crate) async fn close(&self, deadline: Instant) {
         let Self::Running { commands, .. } = self else {
             return;
         };
-        let deadline = Instant::now() + wait;
         let (done, acknowledged) = oneshot::channel();
         if let Ok(Ok(())) = timeout_at(deadline, commands.send(VoiceCommand::Close { done })).await {
             // An error is the voice task ending without an answer, which is as good.

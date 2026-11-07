@@ -1155,7 +1155,7 @@ mod tests {
             link.notify(VoiceCommand::PingTick);
         }
         link.notify_control(VoiceCommand::CryptSetup(Box::new(setup.clone())));
-        link.close(Duration::from_secs(1)).await;
+        link.close(Instant::now() + Duration::from_secs(1)).await;
         let mut kinds = Vec::new();
         while let Ok(command) = task.commands.try_recv() {
             kinds.push(match command {
@@ -1171,6 +1171,37 @@ mod tests {
             "the hot path leaves the reserve free"
         );
         assert_eq!(&kinds[14..], ["crypt", "close"], "{kinds:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_waits_until_the_deadline_it_is_given_and_no_longer() {
+        let setup = crypt_setup();
+        let (lane, _lane_rx) = mpsc::channel(4);
+        let (link, _task) = start(
+            AudioChannels::Mono,
+            ConnectionVoice {
+                requested_bandwidth: 72_000,
+                server_bandwidth: None,
+                crypt_setup: Some(&setup),
+                server_version: None,
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
+                raw: None,
+            },
+            lane,
+            Arc::default(),
+            Arc::default(),
+        );
+        // The task never runs, so the acknowledgement never comes.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        sleep(Duration::from_millis(1500)).await;
+        link.close(deadline).await;
+        assert_eq!(
+            Instant::now(),
+            deadline,
+            "the time already spent counts against the wait"
+        );
     }
 
     #[tokio::test(start_paused = true)]

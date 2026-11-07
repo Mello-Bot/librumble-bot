@@ -465,8 +465,10 @@ impl Actor {
         };
         if matches!(reason, DisconnectReason::Shutdown) {
             // The terminator of a playback in progress is queued before the writer closes.
-            live.voice.close(self.config.timeouts.shutdown_drain).await;
-            self.close_gracefully(&mut live).await;
+            // One deadline for both steps: the shutdown after the drain takes `shutdown_drain` at most.
+            let deadline = Instant::now() + self.config.timeouts.shutdown_drain;
+            live.voice.close(deadline).await;
+            self.close_gracefully(&mut live, deadline).await;
         }
         live.tasks.abort_all();
         // Windows that already hold an echo or a denial are answered; every other command fails as lost.
@@ -491,12 +493,11 @@ impl Actor {
     }
 
     /// Asks the writer to flush and close the stream (`close_notify` on TLS) and waits for it, for at most
-    /// `shutdown_drain`. What the reader delivers meanwhile is dropped.
-    async fn close_gracefully(&mut self, live: &mut Live) {
+    /// `deadline`. What the reader delivers meanwhile is dropped.
+    async fn close_gracefully(&mut self, live: &mut Live, deadline: Instant) {
         if live.control.try_send(WriterJob::Close).is_err() {
             return;
         }
-        let deadline = Instant::now() + self.config.timeouts.shutdown_drain;
         loop {
             match timeout_at(deadline, live.inbound.recv()).await {
                 Ok(Some(Inbound::WriterEnded(_)) | None) | Err(_) => return,
