@@ -23,7 +23,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use tracing::{debug, warn};
 use zeroize::Zeroize;
 
-use crate::budget::ConnectionBudget;
+use crate::budget::{ConnectMark, ConnectionBudget};
 use crate::config::{BotConfig, ConfigError, ServerAddress, Timeouts};
 use crate::identity::Identity;
 use crate::io::adaptive_frame_limit;
@@ -171,7 +171,8 @@ fn reason_suffix(reason: Option<&String>) -> String {
 /// Implement it to run a bot over another transport; [`TcpTlsConnector`] is the production implementation.
 pub trait Connector: Send + Sync + 'static {
     /// Connects to `server`. An implementation that opens TCP connections reserves one attempt per connection in
-    /// `budget` first (see [`ConnectionBudget::reserve`]).
+    /// `budget` first ([`ConnectionBudget::reserve_address`], or [`ConnectionBudget::reserve`] without a resolved
+    /// address) and marks the slot when the TCP connect completes ([`Slot::mark`](crate::budget::Slot::mark)).
     fn connect<'a>(
         &'a self,
         server: &'a ServerAddress,
@@ -213,8 +214,8 @@ impl TcpTlsConnector {
             .map_err(|error| ConnectError::Resolve(Arc::new(error)))?
             .collect();
         let tls = &self.tls;
-        try_addresses(&addresses, &server.host, budget, self.timeout, |address| {
-            dial(address, name.clone(), Arc::clone(tls))
+        try_addresses(&addresses, budget, self.timeout, |address, mark| {
+            dial(address, name.clone(), Arc::clone(tls), mark)
         })
         .await
     }
@@ -243,10 +244,12 @@ async fn dial(
     address: SocketAddr,
     name: ServerName<'static>,
     tls: Arc<rustls::ClientConfig>,
+    mark: ConnectMark,
 ) -> Result<Transport, ConnectError> {
-    let tcp = TcpStream::connect(address)
-        .await
-        .map_err(|error| ConnectError::Tcp(Arc::new(error)))?;
+    let connected = TcpStream::connect(address).await;
+    // The server counts the attempt when it accepts, which is never later than this.
+    mark.connected();
+    let tcp = connected.map_err(|error| ConnectError::Tcp(Arc::new(error)))?;
     // Barrier pings and tunnelled voice are small; Nagle would delay them.
     tcp.set_nodelay(true)
         .map_err(|error| ConnectError::Tcp(Arc::new(error)))?;
@@ -259,23 +262,26 @@ async fn dial(
     })
 }
 
-/// Tries `addresses` in order. Every attempt first reserves a slot of `budget` for `host`, then runs `dial`
-/// under `per_address`; the error of the last attempt is returned when none succeeds.
+/// Tries `addresses` in order. Every attempt first reserves a slot of `budget` for the address (Murmur counts per
+/// source address), then runs `dial` under `per_address`; `dial` marks the slot when its TCP connect completes. The
+/// error of the last attempt is returned when none succeeds.
 async fn try_addresses<F, Fut>(
     addresses: &[SocketAddr],
-    host: &str,
     budget: &ConnectionBudget,
     per_address: Duration,
     dial: F,
 ) -> Result<Transport, ConnectError>
 where
-    F: Fn(SocketAddr) -> Fut,
+    F: Fn(SocketAddr, ConnectMark) -> Fut,
     Fut: Future<Output = Result<Transport, ConnectError>>,
 {
     let mut last = ConnectError::NoAddress;
     for &address in addresses {
-        budget.reserve(host).await;
-        match timeout(per_address, dial(address)).await {
+        let slot = budget.reserve_address(address).await;
+        let result = timeout(per_address, dial(address, slot.mark())).await;
+        // Dated by the mark when the connect completed, and now when it did not.
+        drop(slot);
+        match result {
             Ok(Ok(transport)) => return Ok(transport),
             Ok(Err(error)) => {
                 debug!(%address, %error, "connection attempt failed");
@@ -518,10 +524,9 @@ mod tests {
         let start = Instant::now();
         let transport = try_addresses(
             &[address(1), address(2)],
-            "h",
             &budget,
             Duration::from_secs(30),
-            |a| async move {
+            |a, _| async move {
                 if a == address(1) {
                     std::future::pending().await
                 } else {
@@ -541,10 +546,9 @@ mod tests {
         let tried = Mutex::new(Vec::new());
         let transport = try_addresses(
             &[address(1), address(2), address(3)],
-            "h",
             &budget,
             Duration::from_secs(30),
-            |a| {
+            |a, _| {
                 tried.lock().unwrap().push(a);
                 async move {
                     if a == address(1) {
@@ -566,10 +570,9 @@ mod tests {
         let budget = ConnectionBudget::unlimited();
         let error = try_addresses(
             &[address(1), address(2)],
-            "h",
             &budget,
             Duration::from_secs(30),
-            |a| async move {
+            |a, _| async move {
                 if a == address(1) {
                     Err(ConnectError::Tcp(Arc::new(io::ErrorKind::ConnectionRefused.into())))
                 } else {
@@ -580,7 +583,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(error, ConnectError::Tls(_)), "{error:?}");
-        let none = try_addresses(&[], "h", &budget, Duration::from_secs(30), |a| async move {
+        let none = try_addresses(&[], &budget, Duration::from_secs(30), |a, _| async move {
             Ok(duplex_transport(a))
         })
         .await
@@ -594,11 +597,10 @@ mod tests {
         let budget = ConnectionBudget::new(2, window);
         let start = Instant::now();
         let _ = try_addresses(
-            &[address(1), address(2), address(3)],
-            "h",
+            &[address(1), address(1), address(1)],
             &budget,
             Duration::from_secs(30),
-            |_| async { Err::<Transport, _>(ConnectError::Timeout) },
+            |_, _| async { Err::<Transport, _>(ConnectError::Timeout) },
         )
         .await;
         // The third attempt had to wait for the first to leave the window.
@@ -606,12 +608,40 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_budget_is_per_address_and_the_slot_is_dated_at_the_tcp_connect() {
+        let window = Duration::from_mins(2);
+        let budget = ConnectionBudget::new(1, window);
+        let start = Instant::now();
+        // Another address has its own budget.
+        for n in [1, 2] {
+            let _ = try_addresses(&[address(n)], &budget, Duration::from_mins(1), |_, _| async {
+                Err::<Transport, _>(ConnectError::Timeout)
+            })
+            .await;
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        // The TCP connect of this attempt completes after 20 s, and the TLS handshake takes 10 s more.
+        let _ = try_addresses(&[address(3)], &budget, Duration::from_mins(1), |_, mark| async move {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            mark.connected();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Err::<Transport, _>(ConnectError::Timeout)
+        })
+        .await;
+        let _ = try_addresses(&[address(3)], &budget, Duration::from_mins(1), |_, _| async {
+            Err::<Transport, _>(ConnectError::Timeout)
+        })
+        .await;
+        assert_eq!(start.elapsed(), Duration::from_secs(20) + window);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_attempt_timeout_does_not_include_the_wait_for_the_budget() {
         let window = Duration::from_mins(2);
         let budget = ConnectionBudget::new(1, window);
-        budget.reserve("h").await;
+        drop(budget.reserve_address(address(1)).await);
         let start = Instant::now();
-        let transport = try_addresses(&[address(1)], "h", &budget, Duration::from_secs(30), |a| async move {
+        let transport = try_addresses(&[address(1)], &budget, Duration::from_secs(30), |a, _| async move {
             Ok(duplex_transport(a))
         })
         .await

@@ -23,6 +23,8 @@ struct Inner {
     conns: Vec<(ConnId, Instant)>,
     failures: VecDeque<ConnectError>,
     attempts: usize,
+    /// The first attempts take this long to complete their TCP connect: (how many are left, delay).
+    slow: Option<(usize, Duration)>,
 }
 
 /// Connects bots to a [`FakeServer`] over in-memory streams.
@@ -51,6 +53,12 @@ impl FakeConnector {
         self.inner().failures.push_back(error);
     }
 
+    /// Makes the TCP connect of the next `count` attempts complete only after `delay`, as a lost SYN would. The
+    /// server counts such an attempt when the connect completes.
+    pub(crate) fn delay_next_connects(&self, count: usize, delay: Duration) {
+        self.inner().slow = Some((count, delay));
+    }
+
     /// Every connection made, with the time it was made, in order.
     pub(crate) fn conns(&self) -> Vec<(ConnId, Instant)> {
         self.inner().conns.clone()
@@ -74,12 +82,22 @@ impl Connector for FakeConnector {
         budget: &'a ConnectionBudget,
     ) -> Pin<Box<dyn Future<Output = Result<Transport, ConnectError>> + Send + 'a>> {
         Box::pin(async move {
-            budget.reserve(&server.host).await;
-            let failure = {
+            let slot = budget.reserve(&server.host).await;
+            let (failure, delay) = {
                 let mut inner = self.inner();
                 inner.attempts += 1;
-                inner.failures.pop_front()
+                let delay = match inner.slow {
+                    Some((left, delay)) if left > 0 => {
+                        inner.slow = Some((left - 1, delay));
+                        delay
+                    }
+                    _ => Duration::ZERO,
+                };
+                (inner.failures.pop_front(), delay)
             };
+            sleep(delay).await;
+            slot.mark().connected();
+            drop(slot);
             if let Some(error) = failure {
                 return Err(error);
             }

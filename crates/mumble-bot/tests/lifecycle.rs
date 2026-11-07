@@ -442,6 +442,28 @@ async fn reconnect_storm_respects_attempt_budget() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn reconnect_storm_with_slow_first_connects_respects_attempt_budget() {
+    // The first eight attempts complete their TCP connect 25 s after they were reserved, as after lost SYNs; the
+    // server counts them then. A budget that dated them at the reservation would free eight more slots 130 s after
+    // the reservation, 105 s after the server counted the first eight: 16 attempts inside Murmur's window.
+    // The default limits on a budget of its own: virtual clocks of different tests must not share one.
+    let budget = ConnectionBudget::new(8, Duration::from_secs(130));
+    let (conns, failures) = storm_with(budget, |connector| {
+        connector.delay_next_connects(8, Duration::from_secs(25));
+    })
+    .await;
+    assert_eq!(failures, 0, "no attempt was refused as banned");
+    assert!(conns.len() > 20, "the bots did reconnect: {}", conns.len());
+    for &start in &conns {
+        let in_window = conns
+            .iter()
+            .filter(|&&at| at >= start && at <= start + Duration::from_mins(2))
+            .count();
+        assert!(in_window <= 10, "{in_window} connections within an inclusive 120 s");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn reconnect_storm_without_a_budget_trips_the_autoban() {
     let (_conns, failures) = storm(ConnectionBudget::unlimited()).await;
     assert!(
@@ -453,8 +475,13 @@ async fn reconnect_storm_without_a_budget_trips_the_autoban() {
 /// Runs 20 bots against a fake server with Murmur's default autoban, dropping every connection every 10 s for
 /// ten minutes. Returns the times of all connections and the number of failed attempts the bots reported.
 async fn storm(budget: Arc<ConnectionBudget>) -> (Vec<Instant>, usize) {
+    storm_with(budget, |_| {}).await
+}
+
+async fn storm_with(budget: Arc<ConnectionBudget>, setup: impl FnOnce(&FakeConnector)) -> (Vec<Instant>, usize) {
     let server = FakeServer::new();
     let connector = FakeConnector::new(server.clone());
+    setup(&connector);
     let mut bots = Vec::new();
     for n in 0..20 {
         let config =
