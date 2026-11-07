@@ -426,15 +426,10 @@ async fn sessions_unchanged_across_bot_reconnect() {
     assert!(envelope.seq > gone.seq);
 }
 
-/// The budget window of the storm test. Murmur keeps an attempt in its count up to and including the timeframe
-/// (120 s), and a slot of a budget with a window of exactly 120 s frees at that boundary, so a burst that follows a
-/// burst after exactly one window overlaps the server's count. The test gives the window the margin the default
-/// lacks.
-const BUDGET_WINDOW: Duration = Duration::from_secs(130);
-
 #[tokio::test(start_paused = true)]
 async fn reconnect_storm_respects_attempt_budget() {
-    let (conns, failures) = storm(ConnectionBudget::new(8, BUDGET_WINDOW)).await;
+    // The process-wide default, which no other test of this binary uses (they run on an unlimited budget).
+    let (conns, failures) = storm(ConnectionBudget::process_default()).await;
     assert_eq!(failures, 0, "no attempt was refused as banned");
     assert!(conns.len() > 20, "the bots did reconnect: {}", conns.len());
     for &start in &conns {

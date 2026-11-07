@@ -334,3 +334,17 @@ Plan: `docs/plans/WP-B01-librumble-bot.md` in the `near` repository (revision 5,
     early messages not applied (1), `enabled` ignored (1), keep-alive clock started at half an interval (3).
     A scratch copy must not share `CARGO_TARGET_DIR` with the real tree: the build metadata of a path package does not
     include its location, so the two collide.
+
+## Fix: connection budget window (follow-up to B8)
+
+- `ConnectionBudget::process_default()` is 8 attempts per 130 s (was 120 s). Murmur counts an attempt up to and including
+  the timeframe (`Meta.cpp:1001-1020`, defaults at `Meta.cpp:131-134`), so with a window of exactly 120 s two bursts of 8
+  that follow each other after one window put 16 attempts inside the server's count. The 10 s margin absorbs jitter; the
+  attempt count stays 8.
+- `tests/lifecycle.rs::reconnect_storm_respects_attempt_budget` uses `process_default()` again (the private
+  `BUDGET_WINDOW` is gone). New unit tests in `budget.rs`: back-to-back bursts under the default never exceed 10 attempts
+  in any inclusive 120 s window, plus a negative control showing that a 120 s window does.
+- Fail-before (scratch copy, own target dir): with `DEFAULT_WINDOW` at 120 s the new unit test reports 16 attempts
+  inside the window and the storm test fails.
+- For ADR-0014 D25 (owner amends): the default budget window is the autoban timeframe plus a 10 s margin (130 s), not the
+  timeframe itself.

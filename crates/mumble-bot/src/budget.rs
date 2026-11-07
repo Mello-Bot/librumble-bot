@@ -13,8 +13,14 @@ use tokio::time::{Instant, sleep_until};
 /// Attempts per window of [`ConnectionBudget::process_default`], below Murmur's ban threshold of 10.
 const DEFAULT_MAX_ATTEMPTS: u32 = 8;
 
-/// The window of [`ConnectionBudget::process_default`], Murmur's autoban window.
-const DEFAULT_WINDOW: Duration = Duration::from_mins(2);
+/// The window of [`ConnectionBudget::process_default`]: Murmur's autoban timeframe (120 s) plus a margin of 10 s.
+///
+/// Murmur drops an attempt from its count only when it is older than the timeframe (`elapsed() > timeframe`,
+/// `Meta.cpp:1001-1020`; defaults `autobanAttempts` 10 and `autobanTimeframe` 120 at `Meta.cpp:131-134`), so an attempt
+/// exactly one timeframe old still counts. A budget window of exactly 120 s frees a slot at that boundary, and two
+/// bursts of 8 that follow each other after one window could put 16 attempts inside the server's count (network
+/// jitter shifts the arrival times the same way). The margin keeps a freed slot outside the server's count.
+const DEFAULT_WINDOW: Duration = Duration::from_secs(130);
 
 /// Limits how many connection attempts start per host within a sliding window.
 ///
@@ -40,7 +46,7 @@ impl ConnectionBudget {
         })
     }
 
-    /// The budget shared by the whole process: 8 attempts per 120 seconds and host.
+    /// The budget shared by the whole process: 8 attempts per 130 seconds and host (see `DEFAULT_WINDOW` for the margin over Murmur's 120 s).
     pub fn process_default() -> Arc<Self> {
         static DEFAULT: OnceLock<Arc<ConnectionBudget>> = OnceLock::new();
         Arc::clone(DEFAULT.get_or_init(|| Self::new(DEFAULT_MAX_ATTEMPTS, DEFAULT_WINDOW)))
@@ -205,6 +211,52 @@ mod tests {
         }
         times.sort();
         assert_eq!(times, [Duration::ZERO, Duration::ZERO, WINDOW, WINDOW, WINDOW * 2]);
+    }
+
+    /// Counts attempts in the inclusive window `[start, start + 120 s]`, as Murmur's autoban does.
+    fn max_in_murmur_window(at: &[Duration]) -> usize {
+        at.iter()
+            .map(|&first| {
+                at.iter()
+                    .filter(|&&t| t >= first && t <= first + Duration::from_mins(2))
+                    .count()
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn back_to_back_bursts_of_the_default_stay_under_murmurs_ban_threshold() {
+        let budget = ConnectionBudget::new(DEFAULT_MAX_ATTEMPTS, DEFAULT_WINDOW);
+        let start = Instant::now();
+        let mut at = Vec::new();
+        for _ in 0..(DEFAULT_MAX_ATTEMPTS * 4) {
+            budget.reserve("mumble.example.org").await;
+            at.push(start.elapsed());
+        }
+        assert_eq!(
+            at[usize::try_from(DEFAULT_MAX_ATTEMPTS).unwrap()],
+            DEFAULT_WINDOW,
+            "bursts follow at one window"
+        );
+        let worst = max_in_murmur_window(&at);
+        assert!(
+            worst <= 10,
+            "{worst} attempts inside an inclusive 120 s window; Murmur bans above 10"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_window_of_exactly_the_autoban_timeframe_would_exceed_the_threshold() {
+        // Negative control: the proof above is only meaningful if the old window fails it.
+        let budget = ConnectionBudget::new(DEFAULT_MAX_ATTEMPTS, Duration::from_mins(2));
+        let start = Instant::now();
+        let mut at = Vec::new();
+        for _ in 0..(DEFAULT_MAX_ATTEMPTS * 2) {
+            budget.reserve("h").await;
+            at.push(start.elapsed());
+        }
+        assert!(max_in_murmur_window(&at) > 10);
     }
 
     #[test]
