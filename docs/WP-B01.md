@@ -503,3 +503,62 @@ Sources are `mumble@08ac9b7:src/murmur/` (the planner's fetched copy); line numb
     the WP-L02 check that its voice is not relayed). `conformance.rs` asks for a registered admin account instead
     (`MUMBLE_BOT_ADMIN_USER`/`_PASSWORD`). It has never run: no Murmur is available here.
   - Channel, text and blob commands and their scenarios are B12.
+
+## B11: fake server III (channels, texts, blobs, tunnelled voice)
+
+Sources: `mumble@08ac9b7:src/murmur/` (the planner's copy) plus, fetched for this task, `src/murmur/AudioReceiverBuffer.cpp`,
+`src/Channel.cpp`, `src/ACL.cpp` and `src/murmur/database/*` of the same commit. Line numbers in the code comments refer to them.
+
+- `channels.rs`: `handle_channel_state` (`Messages.cpp:1315-1611`, step by step: token only for a creation, parent, `links`
+  cleared, description length, name pattern, sibling check that includes the channel itself, nesting limit, then the creation
+  or the edit branch), `handle_channel_remove` (`:1613-1630`) and `remove_channel` (`Server.cpp:1996-2075`): children first
+  (a loop in post-order), per channel the links dropped silently, its users moved to the parent of the channel that was asked
+  for (climbing while the user may not enter or the channel is full), a `UserState` per move after `userEnterChannel`'s own
+  messages, then the channel's `ChannelRemove`. `remove_temp_if_empty` of `users.rs` now calls it (no children check, as
+  Murmur; the deferred removal finds nothing when the channel is gone or replaced).
+- Creation: the creator becomes `ChannelRecord::owner` (`model::Owner`), read by the oracle for `Write | Traverse` on that
+  channel only (`Messages.cpp:1397-1413`; the group form of a registered creator is granted the same two bits, the default
+  `admin` ACL of the root is in `ServerDB`, not fetched). `ChannelState` of a temporary channel moves the creator in.
+- `text.rs`: the model reads the frame payload itself (`parse`/`encode`, a protobuf reader with the C++ runtime's tolerance)
+  because librumble's lenient decoding repairs invalid UTF-8 and the relayed message has to keep the bytes. The relayed frame is
+  a `Message::Other` with the re-encoded payload (actor first, lists as sent, unknown fields gone).
+- `blobs.rs`: `msgRequestBlob` (`:2495-2538`). `voice.rs`: the tunnel branch of `Server::message` and `processMsg`, the
+  `BandwidthRecord`, `State::linked_channels`.
+- Controls: `FakeServer::channels()` returning `ChannelInfo` (public). Files outside the plan's list for B11: `model.rs`,
+  `perms.rs` (owner ACL), `users.rs` (shared helpers `pub(crate)`, delegating removal), `world.rs` (`ChannelInfo`, the
+  bandwidth record of a connection), `conn.rs` (dispatch, `UDPTunnel` before the read-only filter), `lib.rs`,
+  `selftest_users.rs` (test helpers `pub(crate)`), and the test files `selftest_channels.rs`, `selftest_traffic.rs`,
+  `selftest_voice.rs`.
+- Choices where the sources are silent (each is in the module docs): channel ids (smallest free id above 0, which is the
+  database wrapper's `getNextAvailableChannelID`, not fetched; temporary ids count down from `i32::MAX`); children in id
+  order and users in session order instead of Murmur's insertion order; nesting limit 10 and count limit 1000 fixed; the reason
+  text old clients get is never sent; a description with invalid UTF-8 is broadcast repaired (the bot's decoding repairs it
+  anyway); the legacy (pre-1.5) packet format, `VoiceTarget` (an unregistered target reaches nobody, as on the server),
+  whisper/shout contexts, listeners and a volume adjustment are not modelled; receivers are everybody in the channel and the
+  linked channels the sender may speak in, minus the sender and the deafened (`AudioReceiverBuffer.cpp:60`); the bandwidth
+  record is backdated by one second (see the module docs: virtual time does not move between a login and the first frame).
+- Tests: `selftest_channels` 32, `selftest_traffic` 20 (text 11, blobs 4 plus the unit tests of the reader), `selftest_voice`
+  14, 9 unit tests in `text.rs` and `voice.rs`. `cargo test -p mumble-bot-fake`: 177 passed (111 before), three runs, no
+  flake; `cargo test -p mumble-bot` (whole crate) green and unchanged; `cargo clippy -p mumble-bot-fake -p mumble-bot
+  --all-targets -D warnings`, `cargo fmt --check` and `RUSTDOCFLAGS='-D warnings' cargo doc -p mumble-bot-fake --no-deps`
+  clean. Each of the three commits was also built and tested alone on a scratch copy (143, 163 and 177 tests).
+- Fail-before: 26 mutations on a scratch copy with its own `CARGO_TARGET_DIR`, each run against the fake's suite; all are
+  caught: name pattern unanchored (2 tests), sibling check without the channel itself (1), nesting `>` for `>=` (2), cascade
+  parents first (2), no climbing (2), links removed before added (1), creation not limited (1), text repaired before
+  forwarding (2), actor zero (2), sender among the recipients (6), tree ignores the permission (1), unknown channel skipped (1),
+  no text limiter (1), voice echoes the sender (1), deaf ignored (1), linked channels without `Speak` (1), no bandwidth limit
+  (1), muted sender relayed (1), audio without Opus accepted (1), tunnel filtered when read-only (1), no owner ACL (2),
+  temporary creator stays (1), blob comments before textures (2), no description hash on edit (1), empty name accepted (2),
+  count limit 1001 (1). The commit body of the channel commit says 24 mutations for the channel part, the correct count is
+  the 14 channel lines of this list.
+- Findings for the orchestrator (not fixed here, they are B9's files):
+  - **Anchoring of the name patterns (B9, `model::valid_user_name`).** `Server.cpp:494-497` and `:628-631` wrap both patterns
+    in `QRegularExpression::anchoredPattern`, so the whole name has to match. B9 documents the match as unanchored (one
+    allowed character is enough); the channel model uses the anchored form, which also explains why a real Murmur refuses a
+    name with invalid UTF-8 (WP-L02). `valid_user_name` and its test should be anchored too.
+  - **`SuperUser` does not hold `Speak` and `Whisper`** (`ACL.cpp`, `effectivePermissions`: `All & ~(Speak | Whisper)`), while
+    the oracle and `ServerSync.permissions` report `perm::ALL`. The default grant also includes `Listen` there
+    (`Traverse | Enter | Speak | Whisper | TextMessage | Listen`), which `perm::DEFAULT_GRANT` lacks. Harmless for the bot
+    (never `SuperUser`), but the transcripts of CR1 will show it.
+  - `ChanACL`'s `Cached` bit and the form of the description hash are still unverified (CR1).
+- Not done: nothing of the B11 row. `VoiceTarget` and the whisper contexts are left out on purpose (the bot does not whisper).
