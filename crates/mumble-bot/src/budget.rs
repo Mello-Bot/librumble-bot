@@ -14,11 +14,11 @@
 //!
 //! # What an attempt is keyed by
 //!
-//! Murmur counts per source address and for the whole server process. The connector therefore reserves per resolved
-//! IP address and port ([`ConnectionBudget::reserve_address`]), so that two names of one server share a budget. Two
-//! virtual servers of one Murmur process listen on different ports and get separate budgets although Murmur counts
-//! them together; configure a budget with a smaller `max_attempts` for such a setup. A connector without addresses
-//! keys by the host name ([`ConnectionBudget::reserve`]).
+//! Murmur counts per source address and for the whole server process: `Meta::banCheck` keeps its attempt table on the
+//! `Meta` singleton, shared by every virtual server on any port. The connector therefore reserves per resolved IP
+//! address, the port left out ([`ConnectionBudget::reserve_address`]), so that two names of one server and bots that
+//! connect to several ports of one host share a budget. A connector without addresses keys by the host name
+//! ([`ConnectionBudget::reserve`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -43,8 +43,8 @@ const DEFAULT_WINDOW: Duration = Duration::from_secs(130);
 /// What a budget counts attempts for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
-    /// A resolved server address, IPv4-mapped IPv6 addresses folded onto IPv4.
-    Address(IpAddr, u16),
+    /// A resolved server IP address, IPv4-mapped IPv6 addresses folded onto IPv4; the port is not part of the key.
+    Address(IpAddr),
     /// A host name, lower-cased, for connectors without resolved addresses.
     Host(String),
 }
@@ -102,14 +102,14 @@ impl ConnectionBudget {
         })
     }
 
-    /// Waits for a free slot for the server at `address` and returns it, pending.
+    /// Waits for a free slot for the server at the IP address of `address` and returns it, pending. The port does
+    /// not matter: Murmur counts attempts per source address for all its virtual servers.
     ///
     /// Call [`ConnectMark::connected`] on the slot's [`Slot::mark`] when the TCP connect completes; dropping the slot
     /// dates it at that moment, or now when the connect never completed. Cancel-safe: a dropped future records
     /// nothing. Waiters are not served in order of arrival.
     pub async fn reserve_address(&self, address: SocketAddr) -> Slot<'_> {
-        self.reserve_key(Key::Address(address.ip().to_canonical(), address.port()))
-            .await
+        self.reserve_key(Key::Address(address.ip().to_canonical())).await
     }
 
     /// Like [`ConnectionBudget::reserve_address`], keyed by the host name (compared ignoring ASCII case), for a
@@ -470,24 +470,40 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn addresses_are_keyed_by_ip_and_port_and_fold_mapped_ipv6() {
+    async fn addresses_are_keyed_by_ip_without_the_port_and_fold_mapped_ipv6() {
         let budget = ConnectionBudget::new(1, WINDOW);
         let start = Instant::now();
         drop(budget.reserve_address(addr("192.0.2.1:64738")).await);
-        for other in ["192.0.2.2:64738", "192.0.2.1:64739", "[2001:db8::1]:64738"] {
+        for other in ["192.0.2.2:64738", "[2001:db8::1]:64738"] {
             drop(budget.reserve_address(addr(other)).await);
         }
         drop(budget.reserve("192.0.2.1").await);
         assert_eq!(
             start.elapsed(),
             Duration::ZERO,
-            "another ip, port, family or a host name has its own budget"
+            "another ip, family or a host name has its own budget"
         );
         drop(budget.reserve_address(addr("[::ffff:192.0.2.1]:64738")).await);
         assert_eq!(
             start.elapsed(),
             WINDOW,
             "an IPv4-mapped IPv6 address is the same server"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ports_of_one_host_share_a_budget() {
+        // Murmur's autoban table is process-wide, so virtual servers on other ports count against the same address.
+        let budget = ConnectionBudget::new(2, WINDOW);
+        let start = Instant::now();
+        drop(budget.reserve_address(addr("192.0.2.1:64738")).await);
+        drop(budget.reserve_address(addr("192.0.2.1:64739")).await);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        drop(budget.reserve_address(addr("192.0.2.1:64740")).await);
+        assert_eq!(
+            start.elapsed(),
+            WINDOW,
+            "the third attempt on any port waits for the shared window"
         );
     }
 
