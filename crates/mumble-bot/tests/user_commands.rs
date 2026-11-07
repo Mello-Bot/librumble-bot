@@ -519,3 +519,52 @@ async fn many_independent_targets_can_be_muted_in_one_pipeline() {
         assert!(result.unwrap().is_applied());
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_drain_waits_for_commands_still_queued_for_the_limiter() {
+    let backend = FakeBackend::new();
+    let bot = backend
+        .bot_with("target", |config| {
+            let mut timeouts = config.timeouts.clone();
+            timeouts.shutdown_drain = Duration::from_secs(5);
+            config.with_timeouts(timeouts)
+        })
+        .await;
+    let tasks = spawn_each(6, |index| {
+        let bot = bot.bot.clone();
+        async move { bot.set_self_mute(index % 2 == 0).await }
+    });
+    settle().await;
+    let start = Instant::now();
+    bot.bot.shutdown().await;
+    // Four went out at once; the fifth and sixth had to wait for tokens, and the drain waited for them.
+    for (_, result) in join_all(tasks).await {
+        assert!(result.unwrap().is_applied());
+    }
+    assert!(start.elapsed() >= Duration::from_millis(1900), "{:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_own_comment_above_the_server_limit_is_rejected_locally() {
+    let backend = FakeBackend::with(|builder| builder.text_limits(true, 50, 0));
+    let bot = backend.bot(Role::Target).await;
+    let conn = bot.conn.unwrap();
+    let frames = backend.server.received(conn).len();
+    let error = bot.bot.set_own_comment("x".repeat(200)).await.unwrap_err();
+    assert!(matches!(error, CommandError::Rejected(_)), "{error:?}");
+    settle().await;
+    // Refused when accepted: neither the command nor a barrier ping was written (the writer's own refusal would
+    // still have sent the barrier).
+    assert_eq!(backend.server.received(conn).len(), frames);
+    assert!(
+        !backend
+            .server
+            .received_messages(conn)
+            .iter()
+            .any(|message| matches!(message, Message::UserState(state) if state.comment.is_some())),
+        "nothing was sent"
+    );
+    let short = bot.bot.set_own_comment("fine".to_owned()).await.unwrap();
+    assert!(short.is_applied());
+}

@@ -436,3 +436,70 @@ Sources are `mumble@08ac9b7:src/murmur/` (the planner's fetched copy); line numb
   hooked frame (1), first failure wins (1), posted effects not released by the pong (2), no `Version` token (3),
   registered users bound to the address rule (1), no certificate ban (1), no address ban (1), `suppress` allowed (1),
   ban without a method (1).
+
+## B10: user commands, lanes and the scenario harness
+
+- `actor/commands.rs`: `Lanes` (limited and unlimited queue), `Actor::accept` (local checks in the plan's order:
+  `Terminated` once a shutdown has begun, `InvalidArgument`, presence, the server's text limits against the tracked
+  limits, lane choice, `QueueFull`), `Actor::dispatch`. The unlimited lane is sent while the FIFO is below
+  `max_in_flight`; the limited lane is sent as one group of `min(lane, available, room)` when no group is in flight,
+  and the actor arms `sleep_until(next_available)` otherwise (`LiveEvent::LimiterDue`; the wait is counted once in
+  `limiter_waits`). `send_head` pops a command, drops it if its caller is gone, and `try_send`s it; a full (or closed)
+  control lane gives the message back and the command returns to the head of its lane. The barrier ids come from the
+  keep-alive counter; one skipped on a full lane is harmless (the FIFO matches by timestamp).
+- `Live` carries `own`, `lanes`, `bound` (`BucketBound`, `anchor` = the moment the actor builds `Live`, which is after
+  `ServerSync`, so it only makes the bound more conservative) and the limiter wake-up. A limited entry's pong calls
+  `BucketBound::on_pong`. `Request::Command { kind, reply }`; while connecting or waiting it is answered
+  `NotConnected`. `Bot::{move_user, join_channel, set_mute, set_deaf, set_self_mute, set_self_deaf, set_own_comment,
+  kick, ban}` (`kick`/`ban` take `Option<String>`); `join_channel` reads the own session from the status. Outcomes are
+  counted in `BotStats` by the `Bot` method (every path, local refusals and losses included).
+- Choices where the plan was silent or differs:
+  - After a request the actor drains the requests already queued (up to 64) before the first dispatch. Without it the
+    first of a burst goes out as a group of one and the rest wait for its pong (the actor sees one request per loop);
+    a burst of concurrent callers is exactly what the groups are for.
+  - `lane_capacity` bounds both the writer's control lane and each accept lane, as the plan says; a burst larger than
+    the lane in one drain gets `QueueFull` for the excess, because dispatch only runs after the drain.
+  - Shutdown: no command is accepted once it has begun (`Terminated`); the drain ends when the FIFO holds no command
+    **and** the lanes are empty (the lanes keep dispatching during the drain); what is left at the deadline fails with
+    `ConnectionLost { written: false }`.
+  - `rate_limit.enabled == false` sends the otherwise limited commands on the unlimited lane and keeps no group.
+  - Item-level dead-code attributes replace the module-level allows of `command` and `stats`: `cfg_attr(not(test),
+    expect(..))` where the unit tests use the item, `allow` for `SetChannelMaxUsers` and `set_udp_rtt`, which no test
+    constructs or calls.
+  - `ConnectionLost { written }` is the only answer for a limited command that waited in the lane; a `Bot` method that
+    receives an answer of the wrong kind reports `CorrelationLost` (cannot happen with the matchers of B5).
+- Harness: `tests/scenarios/mod.rs` (`Backend`: `bot(Role)`, `lobby()`, `music()`; roles `Privileged`, `Unprivileged`,
+  `Target`; `FakeBackend` with a policy that grants every permission to names starting with `admin`, default ACL to the
+  rest) and `tests/scenarios/user.rs` (11 backend-neutral scenarios). `tests/user_commands.rs` runs them on the fake and
+  holds the fake-only tests; `tests/conformance.rs` runs the same scenarios on a real Murmur (`#[ignore]`, environment
+  variables in its module docs).
+- Tests: lifecycle +9 (the B8-deferred names plus the shutdown drain with commands: fail fast in connecting, waiting and
+  after the end; absent session and channel with nothing sent; lost in flight reports `written: true`; queued reports
+  `written: false`; barrier pings and liveness (25 s with eight unanswered barriers); drain waits for a command; drain
+  gives up after 2 s; `Terminated` once the shutdown began), `user_commands` 32 (11 scenarios, limiter groups with
+  pong-anchored booking: handshake token (4 at once, then 1/s), burst after idle (5 at once), group waits for its pongs
+  although the bucket drained, 20 commands delayed 16-20 s and none dropped, unlimited lane not blocked, a server
+  stricter than the configuration and a disabled limiter both give `NoEffect(Unexplained)`, self move limited and other
+  move not, W2 target leaving in the window, W3 cancellation before and after the write, W10 stale cache, read-only
+  server, pipelining with per-window answers, the echo that precedes a close, idempotent second removal with
+  `async_effects`, unattributed denial, local rejection of an over-limit comment, drain waiting for queued limited
+  commands), 5 unit tests of the lanes. `cargo test -p mumble-bot`: whole crate green (247 unit, 11 ignored conformance,
+  4 + 2 + 45 + 32 integration); clippy `--all-targets -D warnings`, `cargo fmt --check` and
+  `RUSTDOCFLAGS='-D warnings' cargo doc -p mumble-bot --no-deps` clean.
+- Fail-before (mutations on a scratch copy with its own `CARGO_TARGET_DIR`, each against the whole crate): request drain
+  limited to one (12 tests), no `begin_group` (8), every limited command on the limited lane (3), none on it (8),
+  cancelled commands not skipped (first run: 0, because the limited-lane head skip covered it; the two unit tests that
+  followed fail it), queued commands not failed at teardown (1), no `Terminated` after the shutdown began (1), no
+  presence check (3), no `BucketBound::on_pong` (the suite spins until killed), drain ignoring the lanes (1), no
+  accept-time limit check (survived until the test also asserted that no barrier was written, since the writer's own
+  refusal gives the same `Rejected`).
+- Not done, and why:
+  - **Transcript recording and comparison** (`tests/transcripts/*`, `transcript_matches_murmur_*`): it needs the
+    Murmur run of CR1; the fake's `Transcript` is ready for it.
+  - **`tests/correlation.rs`**: the W-tests sit in `tests/user_commands.rs` next to the scenarios they belong to.
+  - `report_precedes_pong_across_batches` (m-2) has no scenario; the writer unit test and the single `Inbound` channel
+    cover the ordering. W4 (actor-less echo of self) stays a unit test of B5.
+  - The conformance backend cannot use `SuperUser` as the plan says: `BotConfig::validate` refuses that name (B2, from
+    the WP-L02 check that its voice is not relayed). `conformance.rs` asks for a registered admin account instead
+    (`MUMBLE_BOT_ADMIN_USER`/`_PASSWORD`). It has never run: no Murmur is available here.
+  - Channel, text and blob commands and their scenarios are B12.

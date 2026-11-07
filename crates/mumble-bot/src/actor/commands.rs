@@ -351,4 +351,45 @@ mod tests {
         assert_eq!(live.fifo.len(), 1);
         drop(kept);
     }
+
+    #[tokio::test]
+    async fn a_command_cancelled_inside_a_group_is_not_sent() {
+        let config = BotConfig::new("mumble.example.org", 64738, "alice");
+        let (mut actor, config) = actor_with(config);
+        let (control, mut writer) = mpsc::channel(8);
+        let mut live = Live::detached(&config, SessionId(1), control);
+        let first = self_mute(&mut actor, &mut live, true);
+        let middle = self_mute(&mut actor, &mut live, false);
+        let last = self_mute(&mut actor, &mut live, true);
+        drop(middle);
+        actor.dispatch(&mut live);
+        assert!(muted(writer.try_recv().unwrap()).0);
+        assert!(
+            muted(writer.try_recv().unwrap()).0,
+            "the next one sent is the last, not the cancelled middle one"
+        );
+        assert!(writer.try_recv().is_err());
+        assert_eq!(live.fifo.len(), 2);
+        // The limiter was told about the two that went out, not three.
+        assert_eq!(live.bound.in_flight(), 2);
+        drop((first, last));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_command_of_the_unlimited_lane_is_not_sent() {
+        let config = BotConfig::new("mumble.example.org", 64738, "alice").with_rate_limit(RateLimitConfig {
+            enabled: false,
+            ..RateLimitConfig::default()
+        });
+        let (mut actor, config) = actor_with(config);
+        let (control, mut writer) = mpsc::channel(8);
+        let mut live = Live::detached(&config, SessionId(1), control);
+        let cancelled = self_mute(&mut actor, &mut live, false);
+        let kept = self_mute(&mut actor, &mut live, true);
+        drop(cancelled);
+        actor.dispatch(&mut live);
+        assert!(muted(writer.try_recv().unwrap()).0);
+        assert!(writer.try_recv().is_err());
+        drop(kept);
+    }
 }
