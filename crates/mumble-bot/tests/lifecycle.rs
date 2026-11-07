@@ -991,6 +991,36 @@ async fn drop_last_handle_shuts_down() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn events_end_after_shutdown_while_a_handle_is_held() {
+    let (bot, mut events, _server, _connector, _conn) = connect_fake().await;
+    connected(&mut events).await;
+    stop(&bot).await;
+    let gone = disconnected(&mut events).await;
+    assert!(
+        matches!(
+            gone.event,
+            Event::Disconnected {
+                reason: DisconnectReason::Shutdown,
+                ..
+            }
+        ),
+        "{gone:?}"
+    );
+    // The handle is still alive, and the stream still ends.
+    let ended = timeout(Duration::from_mins(1), events.recv())
+        .await
+        .expect("recv never returned");
+    assert_eq!(ended.unwrap_err(), EventsError::Closed);
+    // A subscription made after the stop ends at once, too.
+    let mut late = bot.subscribe();
+    let ended = timeout(Duration::from_mins(1), late.recv())
+        .await
+        .expect("recv never returned");
+    assert_eq!(ended.unwrap_err(), EventsError::Closed);
+    assert_eq!(bot.status(), ConnectionStatus::Stopped);
+}
+
+#[tokio::test(start_paused = true)]
 async fn wait_connected_returns_the_connection() {
     let connector = FakeConnector::new(FakeServer::new());
     let (bot, _events) = Bot::spawn_with(config(), connector).unwrap();

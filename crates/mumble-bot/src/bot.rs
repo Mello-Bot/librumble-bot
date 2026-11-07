@@ -66,7 +66,9 @@ struct Shared {
     requests: mpsc::Sender<Request>,
     status: watch::Receiver<ConnectionStatus>,
     state: watch::Receiver<Arc<ServerState>>,
-    events: broadcast::Sender<Arc<crate::event::EventEnvelope>>,
+    /// Weak, so that the events end when the actor ends: a strong sender held here would keep the channel open for
+    /// as long as any handle exists, and [`Events::recv`] would never report `Closed`.
+    events: broadcast::WeakSender<Arc<crate::event::EventEnvelope>>,
     stats: Arc<StatsAtomics>,
 }
 
@@ -165,7 +167,7 @@ impl Bot {
                 requests,
                 status: status_rx,
                 state: state_rx,
-                events: events_tx,
+                events: events_tx.downgrade(),
                 stats: Arc::clone(&stats),
             }),
         };
@@ -206,9 +208,18 @@ impl Bot {
 
     /// Subscribes to the events from now on.
     ///
-    /// Subscribe before reading [`Bot::state`] and skip events whose `seq` is not above the snapshot's.
+    /// Subscribe before reading [`Bot::state`] and skip events whose `seq` is not above the snapshot's. On a bot that
+    /// has stopped, the first [`Events::recv`] returns [`EventsError::Closed`](crate::event::EventsError::Closed).
     pub fn subscribe(&self) -> Events {
-        Events::new(self.shared.events.subscribe(), Arc::clone(&self.shared.stats))
+        let receiver = if let Some(sender) = self.shared.events.upgrade() {
+            sender.subscribe()
+        } else {
+            // The actor is gone and dropped its sender: a receiver of a closed channel reports `Closed`.
+            let (sender, receiver) = broadcast::channel(1);
+            drop(sender);
+            receiver
+        };
+        Events::new(receiver, Arc::clone(&self.shared.stats))
     }
 
     /// A copy of the counters.
