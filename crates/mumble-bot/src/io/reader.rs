@@ -1,6 +1,4 @@
 //! The reader task: decodes the server's messages and queues them for the actor.
-#![allow(dead_code, reason = "wired into the actor by a later task")]
-
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -126,7 +124,7 @@ mod tests {
         inbound: mpsc::Receiver<Inbound>,
         budget: ByteBudget,
         task: tokio::task::JoinHandle<ReaderEnd>,
-        writer: mumble_client::connection::ConnectionWriter<tokio::io::WriteHalf<tokio::io::DuplexStream>>,
+        _writer: mumble_client::connection::ConnectionWriter<tokio::io::WriteHalf<tokio::io::DuplexStream>>,
     }
 
     async fn rig(server: FakeServer, budget_bytes: usize) -> Rig {
@@ -141,7 +139,7 @@ mod tests {
             inbound,
             budget,
             task,
-            writer,
+            _writer: writer,
         }
     }
 

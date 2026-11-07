@@ -7,12 +7,6 @@
 //! [`PingFifo`] routes the window's messages to the matcher of the entry at its front and, when the pong arrives,
 //! [`Closed::finish`] turns the matcher into the command's answer by [`finalize`].
 
-#![allow(
-    dead_code,
-    unused_imports,
-    reason = "the crate-private correlation machinery is wired into the actor by a later task"
-)]
-
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -61,6 +55,10 @@ impl InFlight {
     }
 
     /// The entry of a command and its barrier. `limited` tells that the command went through the limited lane.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the command pipeline creates command entries")
+    )]
     pub(crate) fn command(ts: u64, now: Instant, limited: bool, matcher: Matcher, reply: Reply) -> Self {
         Self {
             ts,
@@ -77,10 +75,12 @@ impl InFlight {
 #[derive(Debug)]
 pub(crate) struct Closed {
     /// The timestamp of the pong.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the command pipeline"))]
     pub(crate) ts: u64,
     /// The time from queueing the ping to the pong.
     pub(crate) rtt: Duration,
     /// Whether the entry was a command of the limited lane.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the command pipeline"))]
     pub(crate) limited: bool,
     rejected: Option<LimitExceeded>,
     command: Option<Pending>,
@@ -131,11 +131,18 @@ impl PingFifo {
     }
 
     /// How many pings are in flight.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the command pipeline"))]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
+    /// Whether a command (not only a keepalive) is still waiting for its window to close.
+    pub(crate) fn has_commands(&self) -> bool {
+        self.entries.iter().any(|entry| entry.command.is_some())
+    }
+
     /// Whether no ping is in flight.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by tests"))]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -1109,6 +1116,20 @@ mod tests {
             Err(CommandError::ConnectionLost { written: true })
         );
         assert!(rig.fifo.is_empty());
+    }
+
+    #[test]
+    fn keepalives_are_not_commands() {
+        let mut rig = rig();
+        assert!(!rig.fifo.has_commands());
+        let ts = rig.keepalive();
+        assert!(!rig.fifo.has_commands());
+        let (barrier, _rx) = rig.send(move_user(2, 6));
+        assert!(rig.fifo.has_commands());
+        rig.pong(ts);
+        assert!(rig.fifo.has_commands());
+        rig.pong(barrier);
+        assert!(!rig.fifo.has_commands());
     }
 
     #[test]

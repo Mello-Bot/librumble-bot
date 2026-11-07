@@ -1,10 +1,8 @@
 //! Connection establishment: the `Connector` trait, transports and the TCP+TLS connector.
 //!
 //! A [`Connector`] turns a server address into a connected byte stream; [`TcpTlsConnector`] is the production one
-//! and tests plug in the in-memory fake. [`establish`] runs the Mumble handshake over the stream and waits for
+//! and tests plug in the in-memory fake. `establish` runs the Mumble handshake over the stream and waits for
 //! the server's `ServerConfig`, so the text limits of the server apply from the first command.
-
-#![allow(dead_code, reason = "establish is wired into the actor by a later task")]
 
 use std::future::Future;
 use std::io;
@@ -26,7 +24,7 @@ use tracing::{debug, warn};
 use zeroize::Zeroize;
 
 use crate::budget::ConnectionBudget;
-use crate::config::{BotConfig, ServerAddress, Timeouts};
+use crate::config::{BotConfig, ConfigError, ServerAddress, Timeouts};
 use crate::identity::Identity;
 use crate::io::adaptive_frame_limit;
 
@@ -159,6 +157,9 @@ pub enum ConnectError {
     /// The bot was shut down while connecting.
     #[error("the bot was shut down")]
     Shutdown,
+    /// The configuration is unusable (reported by `Bot::connect`; `Bot::spawn` returns it as `ConfigError`).
+    #[error("invalid configuration: {0}")]
+    Config(#[from] ConfigError),
 }
 
 fn reason_suffix(reason: Option<&String>) -> String {
@@ -347,6 +348,7 @@ pub(crate) struct Established {
     /// Whether a `ServerConfig` arrived; `false` when the server sent none within the handshake bound.
     pub(crate) server_config_seen: bool,
     /// Where UDP voice goes, when the transport has an address.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the UDP path of the voice task reads it"))]
     pub(crate) udp_peer: Option<SocketAddr>,
 }
 

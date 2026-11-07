@@ -189,6 +189,7 @@ impl StateMut {
     }
 
     /// The connection data.
+    #[expect(dead_code, reason = "read by the command pipeline")]
     pub(crate) fn connection(&self) -> Option<&Arc<ConnectionInfo>> {
         self.connection.as_ref()
     }

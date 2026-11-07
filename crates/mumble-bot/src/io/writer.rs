@@ -1,6 +1,4 @@
 //! The writer task: sends commands, each followed by its barrier ping, and voice tunnel frames.
-#![allow(dead_code, reason = "wired into the actor by a later task")]
-
 use std::sync::Arc;
 
 use mumble_client::connection::{ConnectionWriter, SendError};
@@ -17,6 +15,7 @@ use crate::command::Wire;
 #[derive(Debug)]
 pub(crate) enum WriterJob {
     /// Sends `message`, reports it, then sends the barrier ping `barrier`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the command pipeline sends it"))]
     Command { message: Box<Wire>, barrier: u64 },
     /// Sends a keepalive ping.
     Ping { timestamp: u64, stats: PingStats },
@@ -28,6 +27,7 @@ pub(crate) enum WriterJob {
 #[derive(Debug)]
 pub(crate) enum VoiceJob {
     /// A plaintext UDP-format packet to tunnel through the TCP connection.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the voice task sends it"))]
     Tunnel(Vec<u8>),
 }
 
@@ -204,7 +204,7 @@ mod tests {
         voice: mpsc::Sender<VoiceJob>,
         inbound: mpsc::Receiver<Inbound>,
         task: tokio::task::JoinHandle<WriterEnd>,
-        reader: mumble_client::connection::ConnectionReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        _reader: mumble_client::connection::ConnectionReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
     }
 
     async fn rig(server: FakeServer, inbound_capacity: usize) -> Rig {
@@ -221,7 +221,7 @@ mod tests {
             voice,
             inbound,
             task,
-            reader,
+            _reader: reader,
         }
     }
 

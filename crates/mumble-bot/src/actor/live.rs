@@ -1,1 +1,407 @@
 //! Per-connection wiring of the actor and its teardown.
+//!
+//! [`Live`] holds what exists only while a connection is up: the reader and writer tasks, the channel they feed,
+//! the ping FIFO and the keep-alive clock. The actor processes the inbound channel in batches (see
+//! [`Actor::handle_inbound`]) and tears the connection down when anything ends it.
+
+use mumble_client::connection::Connection;
+use mumble_client::message::Message;
+use mumble_client::ping::PingStats;
+use tokio::sync::mpsc;
+use tokio::task::{JoinError, JoinSet};
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, sleep_until, timeout_at};
+use tracing::{Instrument as _, debug, info, info_span, warn};
+
+use super::{Actor, Phase, Request};
+use crate::connect::BoxStream;
+use crate::correlate::{InFlight, PongResult};
+use crate::event::{DisconnectReason, Event};
+use crate::ids::ConnectionSeq;
+use crate::io::{ByteBudget, Inbound, ReaderEnd, WriterEnd, WriterJob, run_reader, run_writer};
+use crate::state::{Change, Kicked};
+
+/// Capacity of the channel from the reader and writer to the actor.
+const INBOUND_CAPACITY: usize = 256;
+
+/// Capacity of the writer's voice lane.
+const VOICE_LANE_CAPACITY: usize = 16;
+
+/// Messages processed before the actor publishes what they changed and looks at its other inputs again.
+const BATCH_LIMIT: usize = 64;
+
+/// A live connection.
+#[derive(Debug)]
+pub(super) struct Live {
+    connection: ConnectionSeq,
+    started: Instant,
+    tasks: JoinSet<()>,
+    inbound: mpsc::Receiver<Inbound>,
+    control: mpsc::Sender<WriterJob>,
+    fifo: crate::correlate::PingFifo,
+    next_ping: u64,
+    /// Keep-alive pings sent since a pong of any ping last arrived.
+    unanswered: u32,
+    keepalive: Interval,
+    /// Set once a shutdown has begun: the time at which commands that are still in flight are given up on.
+    closing: Option<Instant>,
+}
+
+impl Live {
+    /// Splits `link` and starts the reader and the writer.
+    pub(super) fn start(
+        link: Connection<BoxStream>,
+        config: &crate::config::BotConfig,
+        connection: ConnectionSeq,
+    ) -> Self {
+        let (reader, writer) = link.into_split();
+        let (inbound_tx, inbound) = mpsc::channel(INBOUND_CAPACITY);
+        let (control, control_rx) = mpsc::channel(config.limits.lane_capacity);
+        // The voice lane stays closed until a voice task owns its sender.
+        let (_voice_tx, voice_rx) = mpsc::channel(VOICE_LANE_CAPACITY);
+        let budget = ByteBudget::new(config.limits.inbound_bytes);
+        let span = info_span!("connection", seq = connection.get());
+        let mut tasks = JoinSet::new();
+        let reader_inbound = inbound_tx.clone();
+        let floor = config.limits.frame_limit;
+        tasks.spawn(
+            async move {
+                run_reader(reader, reader_inbound, budget, floor).await;
+            }
+            .instrument(span.clone()),
+        );
+        tasks.spawn(
+            async move {
+                run_writer(writer, control_rx, voice_rx, inbound_tx).await;
+            }
+            .instrument(span),
+        );
+        let period = config.timeouts.ping_interval;
+        let mut keepalive = interval_at(Instant::now() + period, period);
+        keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        Self {
+            connection,
+            started: Instant::now(),
+            tasks,
+            inbound,
+            control,
+            fifo: crate::correlate::PingFifo::new(),
+            next_ping: 1,
+            unanswered: 0,
+            keepalive,
+            closing: None,
+        }
+    }
+
+    /// The next ping timestamp; keep-alives and barriers draw from the same counter.
+    fn next_ping_id(&mut self) -> u64 {
+        let id = self.next_ping;
+        self.next_ping += 1;
+        id
+    }
+}
+
+/// What the actor does after handling an event of a live connection.
+pub(super) enum Flow {
+    Continue,
+    Teardown(DisconnectReason),
+}
+
+/// What woke the actor while a connection is up.
+enum LiveEvent {
+    Request(Option<Request>),
+    Inbound(Option<Inbound>),
+    Keepalive,
+    Task(Result<(), JoinError>),
+    DrainElapsed,
+}
+
+impl Actor {
+    pub(super) async fn step_connected(&mut self) {
+        let Phase::Connected(mut live) = std::mem::replace(&mut self.phase, Phase::Stopped) else {
+            return;
+        };
+        let drain_deadline = live.closing;
+        let event = tokio::select! {
+            request = self.requests.recv(), if self.requests_open => LiveEvent::Request(request),
+            item = live.inbound.recv() => LiveEvent::Inbound(item),
+            _ = live.keepalive.tick() => LiveEvent::Keepalive,
+            Some(joined) = live.tasks.join_next() => LiveEvent::Task(joined),
+            () = sleep_until(drain_deadline.unwrap_or_else(Instant::now)), if drain_deadline.is_some() => {
+                LiveEvent::DrainElapsed
+            }
+        };
+        let flow = match event {
+            LiveEvent::Request(request) => self.live_request(&mut live, request.as_ref()),
+            LiveEvent::Inbound(Some(item)) => self.handle_inbound(&mut live, item),
+            LiveEvent::Inbound(None) => Flow::Teardown(DisconnectReason::Protocol(
+                "the connection tasks ended without a report".to_owned(),
+            )),
+            LiveEvent::Keepalive => self.keepalive(&mut live),
+            LiveEvent::Task(Err(error)) if error.is_panic() => {
+                warn!(%error, "a connection task panicked");
+                Flow::Teardown(DisconnectReason::Protocol("a connection task panicked".to_owned()))
+            }
+            LiveEvent::Task(_) => Flow::Continue,
+            LiveEvent::DrainElapsed => Flow::Teardown(DisconnectReason::Shutdown),
+        };
+        let flow = match flow {
+            Flow::Continue => drained(&live),
+            teardown @ Flow::Teardown(_) => teardown,
+        };
+        match flow {
+            Flow::Continue => self.phase = Phase::Connected(live),
+            Flow::Teardown(reason) => self.teardown(live, reason).await,
+        }
+    }
+
+    fn live_request(&mut self, live: &mut Live, request: Option<&Request>) -> Flow {
+        match request {
+            Some(Request::Shutdown) => {}
+            None => self.requests_open = false,
+            #[cfg(test)]
+            Some(Request::Panic) => super::panic_for_test(),
+        }
+        self.stopping = true;
+        if live.closing.is_none() {
+            live.closing = Some(Instant::now() + self.config.timeouts.shutdown_drain);
+        }
+        Flow::Continue
+    }
+
+    /// One tick of the keep-alive clock: drops the connection when too many pings went unanswered, else pings.
+    fn keepalive(&mut self, live: &mut Live) -> Flow {
+        let limit = self.config.timeouts.max_in_flight_pings;
+        if limit > 0 && live.unanswered >= limit {
+            warn!(unanswered = live.unanswered, "the server stopped answering pings");
+            return Flow::Teardown(DisconnectReason::LivenessTimeout);
+        }
+        // A ping the full lane cannot take still counts: a writer that does not drain is as dead as a server
+        // that does not answer.
+        live.unanswered = live.unanswered.saturating_add(1);
+        let timestamp = live.next_ping_id();
+        let job = WriterJob::Ping {
+            timestamp,
+            stats: PingStats::default(),
+        };
+        match live.control.try_send(job) {
+            Ok(()) => live.fifo.push(InFlight::keepalive(timestamp, Instant::now())),
+            Err(error) => debug!(%error, "keep-alive ping not queued"),
+        }
+        Flow::Continue
+    }
+
+    /// Processes one batch of the inbound channel starting with `first`.
+    ///
+    /// The batch ends at a pong, after [`BATCH_LIMIT`] messages, at the end of the connection, or when the channel
+    /// is empty. Then, in this order: the snapshot is published, the batch's events are broadcast, and the
+    /// command whose window the pong closed is answered. Ending the batch at each pong makes an answer read the
+    /// state exactly after its own window, never after messages of the next one.
+    fn handle_inbound(&mut self, live: &mut Live, first: Inbound) -> Flow {
+        let mut events = Vec::new();
+        let mut pong = None;
+        let mut end = None;
+        let mut error = None;
+        let mut item = Some(first);
+        let mut count = 0_usize;
+        while let Some(current) = item.take() {
+            match current {
+                Inbound::Message { message, permit } => {
+                    // The bytes go back to the budget once the actor has taken the message.
+                    drop(permit);
+                    count += 1;
+                    if let Message::Ping(ping) = *message {
+                        pong = Some(ping.timestamp);
+                        break;
+                    }
+                    match self.state.apply(&message) {
+                        Ok(changes) => {
+                            if let Some(denial) = live.fifo.observe(&message, &changes) {
+                                events.push(Event::UnattributedDenial(denial));
+                            }
+                            events.extend(changes.into_iter().filter_map(event_of));
+                        }
+                        Err(state_error) => {
+                            error = Some(DisconnectReason::Protocol(state_error.to_string()));
+                            break;
+                        }
+                    }
+                }
+                Inbound::Written { id } => live.fifo.mark_written(id),
+                Inbound::Rejected { id, error } => live.fifo.mark_rejected(id, error),
+                Inbound::ReaderEnded(reason) => {
+                    end = Some(reader_reason(reason));
+                    break;
+                }
+                Inbound::WriterEnded(reason) => {
+                    end = Some(writer_reason(reason));
+                    break;
+                }
+            }
+            if count >= BATCH_LIMIT {
+                break;
+            }
+            item = live.inbound.try_recv().ok();
+        }
+        self.publish(Some(live.connection), events);
+        if let Some(reason) = error.or(end) {
+            return Flow::Teardown(reason);
+        }
+        if let Some(timestamp) = pong
+            && let Some(reason) = self.on_pong(live, timestamp)
+        {
+            return Flow::Teardown(reason);
+        }
+        match self.state.take_kicked() {
+            Some(kicked) => Flow::Teardown(kicked_reason(kicked)),
+            None => Flow::Continue,
+        }
+    }
+
+    /// Closes the window a pong ends. Returns the reason to tear down when the server answers out of order.
+    fn on_pong(&mut self, live: &mut Live, timestamp: Option<u64>) -> Option<DisconnectReason> {
+        // Any pong proves that the server is alive, whether or not a window is waiting for it.
+        live.unanswered = 0;
+        let Some(timestamp) = timestamp else {
+            warn!("pong without a timestamp ignored");
+            return None;
+        };
+        match live.fifo.on_pong(timestamp, Instant::now()) {
+            PongResult::Closed(closed) => {
+                self.rtt.push(closed.rtt.as_secs_f64() * 1000.0);
+                self.stats.set_tcp_rtt(&self.rtt);
+                closed.finish(&self.state);
+                None
+            }
+            PongResult::Lost { failed } => {
+                warn!(failed, "the server answers pings out of order");
+                Some(DisconnectReason::CorrelationLost)
+            }
+            PongResult::Unknown => None,
+        }
+    }
+
+    /// Ends the connection for `reason` and decides what comes next: a wait before the next attempt, or the end.
+    pub(super) async fn teardown(&mut self, mut live: Box<Live>, reason: DisconnectReason) {
+        let reason = match self.state.take_kicked() {
+            Some(kicked) if !matches!(reason, DisconnectReason::Shutdown) => kicked_reason(kicked),
+            _ => reason,
+        };
+        if matches!(reason, DisconnectReason::Shutdown) {
+            self.close_gracefully(&mut live).await;
+        }
+        live.tasks.abort_all();
+        // Windows that already hold an echo or a denial are answered; every other command fails as lost.
+        live.fifo.teardown();
+        let connection = live.connection;
+        let uptime = live.started.elapsed();
+        drop(live);
+        self.backoff.connection_ended(uptime);
+        if uptime >= self.config.reconnect.reset_after {
+            self.attempt = 0;
+        }
+        self.state.clear();
+        info!(connection = connection.get(), ?reason, ?uptime, "disconnected");
+        self.publish(Some(connection), vec![Event::Disconnected { connection, reason }]);
+        if self.stopping || !self.config.reconnect.enabled {
+            self.phase = Phase::Stopped;
+            return;
+        }
+        let delay = self.backoff.next_delay();
+        self.wait(delay);
+    }
+
+    /// Asks the writer to flush and close the stream (`close_notify` on TLS) and waits for it, for at most
+    /// `shutdown_drain`. What the reader delivers meanwhile is dropped.
+    async fn close_gracefully(&mut self, live: &mut Live) {
+        if live.control.try_send(WriterJob::Close).is_err() {
+            return;
+        }
+        let deadline = Instant::now() + self.config.timeouts.shutdown_drain;
+        loop {
+            match timeout_at(deadline, live.inbound.recv()).await {
+                Ok(Some(Inbound::WriterEnded(_)) | None) | Err(_) => return,
+                Ok(Some(_)) => {}
+            }
+        }
+    }
+}
+
+/// `Continue` unless a shutdown is under way and nothing is left to wait for.
+fn drained(live: &Live) -> Flow {
+    match live.closing {
+        Some(deadline) if Instant::now() >= deadline || !live.fifo.has_commands() => {
+            Flow::Teardown(DisconnectReason::Shutdown)
+        }
+        _ => Flow::Continue,
+    }
+}
+
+fn event_of(change: Change) -> Option<Event> {
+    Some(match change {
+        Change::UserJoined { user } => Event::UserJoined { user },
+        Change::UserUpdated {
+            user,
+            previous,
+            changes,
+            actor,
+        } => Event::UserUpdated {
+            user,
+            previous,
+            changes,
+            actor,
+        },
+        Change::UserLeft {
+            user,
+            actor,
+            reason,
+            ban,
+        } => Event::UserLeft {
+            user,
+            actor,
+            reason,
+            ban,
+        },
+        Change::ChannelCreated { channel } => Event::ChannelCreated { channel },
+        Change::ChannelUpdated {
+            channel,
+            previous,
+            changes,
+        } => Event::ChannelUpdated {
+            channel,
+            previous,
+            changes,
+        },
+        Change::ChannelRemoved { channel } => Event::ChannelRemoved { channel },
+        Change::Text(text) => Event::TextMessage(std::sync::Arc::new(text)),
+        Change::InfoChanged { info } => Event::ServerInfoChanged { info },
+        // A blob reply fills the blob cache and is no event.
+        Change::BlobReply { .. } => return None,
+    })
+}
+
+fn kicked_reason(kicked: Kicked) -> DisconnectReason {
+    DisconnectReason::Kicked {
+        actor: kicked.actor,
+        reason: kicked.reason,
+        ban: kicked.ban,
+    }
+}
+
+fn reader_reason(end: ReaderEnd) -> DisconnectReason {
+    match end {
+        ReaderEnd::Closed => DisconnectReason::ServerClosed,
+        ReaderEnd::Io(error) => DisconnectReason::Io(error),
+        ReaderEnd::Protocol(text) => DisconnectReason::Protocol(text),
+        ReaderEnd::Detached => DisconnectReason::Protocol("the reader lost the actor".to_owned()),
+    }
+}
+
+fn writer_reason(end: WriterEnd) -> DisconnectReason {
+    match end {
+        // The writer only closes on the actor's request, which is a shutdown.
+        WriterEnd::Closed => DisconnectReason::Shutdown,
+        WriterEnd::Io(error) => DisconnectReason::Io(error),
+        WriterEnd::Protocol(text) => DisconnectReason::Protocol(text),
+        WriterEnd::Detached => DisconnectReason::Protocol("the writer lost the actor".to_owned()),
+    }
+}

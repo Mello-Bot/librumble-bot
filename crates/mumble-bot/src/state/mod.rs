@@ -1,11 +1,5 @@
 //! Public snapshot types of the server state cache.
 
-#![allow(
-    dead_code,
-    unused_imports,
-    reason = "the crate-private state machine is wired into the actor by a later task"
-)]
-
 mod apply;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -15,7 +9,7 @@ pub use mumble_client::limits::{LimitExceeded, ServerTextLimits};
 
 use crate::ids::{BlobHash, ChannelId, ConnectionSeq, Permissions, SessionId};
 
-pub(crate) use apply::{Change, Changes, Kicked, StateError, StateLimits, StateMut};
+pub(crate) use apply::{Change, Kicked, StateError, StateLimits, StateMut};
 
 /// A comment, texture or channel description as the server announced it.
 #[derive(Debug, Clone, PartialEq, Eq)]

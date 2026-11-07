@@ -1,4 +1,408 @@
 //! The actor task that owns the state and the command pipeline of one bot.
+//!
+//! One actor lives across the reconnects of a bot. It owns the state cache, the connection counter and the
+//! reconnect backoff, and moves through [`Phase`]s: waiting for the next attempt, connecting (the handshake runs in
+//! a task of its own, so the actor keeps serving requests), connected, and finally stopped. It only ever awaits the
+//! arms of one `select!` and never waits for a consumer of its events.
 
 mod commands;
 mod live;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep_until};
+use tracing::{debug, info, warn};
+
+use self::live::Live;
+use crate::backoff::Backoff;
+use crate::bot::ConnectionStatus;
+use crate::config::{BotConfig, RejectPolicy};
+use crate::connect::{ConnectError, Connector, Established, establish};
+use crate::event::{Event, EventEnvelope};
+use crate::ids::{ConnectionSeq, SessionId};
+use crate::state::{ServerState, StateError, StateLimits, StateMut};
+use crate::stats::{StatsAtomics, Welford};
+
+/// What a [`Bot`](crate::bot::Bot) handle asks of the actor.
+#[derive(Debug)]
+pub(crate) enum Request {
+    /// Stop: finish what is in flight, close the connection, end the actor.
+    Shutdown,
+    /// Makes the actor panic, to test that the status still ends in `Stopped`.
+    #[cfg(test)]
+    Panic,
+}
+
+/// What the actor is doing.
+#[derive(Debug)]
+enum Phase {
+    /// Waiting for the delay before the next attempt to elapse.
+    Waiting { until: Instant },
+    /// The handshake of attempt `attempt` is running in `task`.
+    Connecting {
+        attempt: u32,
+        task: JoinHandle<Result<Established, ConnectError>>,
+    },
+    /// A connection is up.
+    Connected(Box<Live>),
+    /// The actor is done.
+    Stopped,
+}
+
+/// Everything [`run`] needs; the `Bot` side keeps the other ends.
+pub(crate) struct Args {
+    pub(crate) config: Arc<BotConfig>,
+    pub(crate) connector: Arc<dyn Connector>,
+    pub(crate) requests: mpsc::Receiver<Request>,
+    pub(crate) status: watch::Sender<ConnectionStatus>,
+    pub(crate) state: watch::Sender<Arc<ServerState>>,
+    pub(crate) events: broadcast::Sender<Arc<EventEnvelope>>,
+    pub(crate) stats: Arc<StatsAtomics>,
+    /// Answers `Bot::connect`: the first attempt's result. With it, a failed first attempt ends the bot.
+    pub(crate) first: Option<oneshot::Sender<Result<ConnectionSeq, ConnectError>>>,
+}
+
+/// Publishes `Stopped` when the actor ends, however it ends (a panic included).
+struct StopGuard(watch::Sender<ConnectionStatus>);
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        self.0.send_replace(ConnectionStatus::Stopped);
+    }
+}
+
+/// Runs the actor until the bot stops.
+pub(crate) async fn run(args: Args) {
+    let _guard = StopGuard(args.status.clone());
+    let mut actor = Actor::new(args);
+    actor.begin_connect(false);
+    while !matches!(actor.phase, Phase::Stopped) {
+        actor.step().await;
+    }
+    actor.finish();
+}
+
+/// The result of waiting in a phase that holds no connection.
+enum Idle {
+    /// A request arrived (`None`: every `Bot` handle is gone).
+    Request(Option<Request>),
+    /// The phase's own event happened.
+    Due,
+}
+
+struct Actor {
+    config: Arc<BotConfig>,
+    connector: Arc<dyn Connector>,
+    requests: mpsc::Receiver<Request>,
+    status: watch::Sender<ConnectionStatus>,
+    state_tx: watch::Sender<Arc<ServerState>>,
+    events: broadcast::Sender<Arc<EventEnvelope>>,
+    stats: Arc<StatsAtomics>,
+    first: Option<oneshot::Sender<Result<ConnectionSeq, ConnectError>>>,
+    backoff: Backoff,
+    state: StateMut,
+    /// The `seq` of the last event published.
+    seq: u64,
+    /// The last connection counter handed out.
+    connection: ConnectionSeq,
+    /// The attempts started since the last stable connection.
+    attempt: u32,
+    /// Round trips of TCP pings, across connections.
+    rtt: Welford,
+    /// Whether the request channel is still open (it closes when the last `Bot` handle is dropped).
+    requests_open: bool,
+    /// Set once a shutdown has begun, so that the end of the connection does not schedule a retry.
+    stopping: bool,
+    phase: Phase,
+}
+
+impl Actor {
+    fn new(args: Args) -> Self {
+        let Args {
+            config,
+            connector,
+            requests,
+            status,
+            state,
+            events,
+            stats,
+            first,
+        } = args;
+        let limits = StateLimits::from(&config.limits);
+        Self {
+            backoff: Backoff::new(&config.reconnect),
+            state: StateMut::disconnected(limits),
+            config,
+            connector,
+            requests,
+            status,
+            state_tx: state,
+            events,
+            stats,
+            first,
+            seq: 0,
+            connection: ConnectionSeq::new(0),
+            attempt: 0,
+            rtt: Welford::default(),
+            requests_open: true,
+            stopping: false,
+            phase: Phase::Stopped,
+        }
+    }
+
+    async fn step(&mut self) {
+        match &self.phase {
+            Phase::Waiting { until } => {
+                let until = *until;
+                self.step_waiting(until).await;
+            }
+            Phase::Connecting { .. } => self.step_connecting().await,
+            Phase::Connected(_) => self.step_connected().await,
+            Phase::Stopped => {}
+        }
+    }
+
+    // ---- publishing -----------------------------------------------------------------------------------------
+
+    /// Publishes a batch: assigns the sequence numbers, publishes the snapshot that reflects them, and only then
+    /// broadcasts the events in order, so no subscriber sees an event ahead of the snapshot.
+    fn publish(&mut self, connection: Option<ConnectionSeq>, events: Vec<Event>) {
+        if events.is_empty() {
+            return;
+        }
+        let envelopes: Vec<Arc<EventEnvelope>> = events
+            .into_iter()
+            .map(|event| {
+                self.seq += 1;
+                Arc::new(EventEnvelope {
+                    seq: self.seq,
+                    connection,
+                    event,
+                })
+            })
+            .collect();
+        self.state_tx.send_replace(Arc::new(self.state.snapshot(self.seq)));
+        for envelope in envelopes {
+            self.broadcast(envelope);
+        }
+    }
+
+    fn broadcast(&self, envelope: Arc<EventEnvelope>) {
+        // An error only means that nobody subscribes.
+        let _ = self.events.send(envelope);
+    }
+
+    fn set_status(&self, status: ConnectionStatus) {
+        self.status.send_replace(status);
+    }
+
+    // ---- waiting and connecting -----------------------------------------------------------------------------
+
+    async fn step_waiting(&mut self, until: Instant) {
+        let idle = tokio::select! {
+            request = self.requests.recv() => Idle::Request(request),
+            () = sleep_until(until) => Idle::Due,
+        };
+        match idle {
+            Idle::Due => self.begin_connect(true),
+            Idle::Request(request) => self.idle_request(request.as_ref()),
+        }
+    }
+
+    async fn step_connecting(&mut self) {
+        let Phase::Connecting { attempt, mut task } = std::mem::replace(&mut self.phase, Phase::Stopped) else {
+            return;
+        };
+        let result = tokio::select! {
+            request = self.requests.recv() => Err(request),
+            joined = &mut task => Ok(joined),
+        };
+        match result {
+            Ok(Ok(Ok(established))) => self.connected(established),
+            Ok(Ok(Err(error))) => self.connect_failed(attempt, error),
+            Ok(Err(join_error)) => {
+                warn!(%join_error, "the connection task did not finish");
+                self.connect_failed(
+                    attempt,
+                    ConnectError::Handshake("the connection task failed".to_owned()),
+                );
+            }
+            Err(request) => {
+                // A request that is not a shutdown leaves the attempt running.
+                self.phase = Phase::Connecting { attempt, task };
+                self.idle_request(request.as_ref());
+            }
+        }
+    }
+
+    /// Handles a request while no connection is up: a shutdown ends the bot (aborting a running attempt).
+    fn idle_request(&mut self, request: Option<&Request>) {
+        match request {
+            Some(Request::Shutdown) | None => {
+                if let Phase::Connecting { task, .. } = &self.phase {
+                    // The credentials guard inside the task wipes the secrets when the task is aborted.
+                    task.abort();
+                }
+                self.stopping = true;
+                self.phase = Phase::Stopped;
+            }
+            #[cfg(test)]
+            Some(Request::Panic) => panic_for_test(),
+        }
+    }
+
+    /// Starts an attempt. `retry` tells that it follows a wait.
+    fn begin_connect(&mut self, retry: bool) {
+        self.attempt = self.attempt.saturating_add(1);
+        let attempt = self.attempt;
+        if retry {
+            self.stats.add_reconnect();
+        }
+        info!(attempt, "connecting");
+        self.set_status(ConnectionStatus::Connecting { attempt });
+        self.publish(None, vec![Event::Connecting { attempt }]);
+        let connector = Arc::clone(&self.connector);
+        let config = Arc::clone(&self.config);
+        let task = tokio::spawn(async move { establish(connector.as_ref(), &config).await });
+        self.phase = Phase::Connecting { attempt, task };
+    }
+
+    /// Takes the result of a successful attempt: builds the state, starts the connection tasks and announces it.
+    fn connected(&mut self, established: Established) {
+        let attempt = self.attempt;
+        let connection = self.connection.next();
+        let Established {
+            connection: link,
+            outcome,
+            early,
+            udp_peer: _,
+            server_config_seen,
+        } = established;
+        debug!(server_config_seen, early = early.len(), "handshake complete");
+        let limits = StateLimits::from(&self.config.limits);
+        let state = StateMut::from_handshake(&outcome, connection, limits).and_then(|mut state| {
+            // What the server sent between `ServerSync` and its `ServerConfig` belongs to the initial state; the
+            // snapshot of `Connected` already holds it, so its changes are not events.
+            for message in &early {
+                state.apply(message)?;
+            }
+            Ok(state)
+        });
+        let state = match state {
+            Ok(state) => state,
+            Err(error) => {
+                self.connect_failed(attempt, handshake_state_error(&error));
+                return;
+            }
+        };
+        self.connection = connection;
+        self.state = state;
+        let live = Live::start(link, &self.config, connection);
+        self.seq += 1;
+        let snapshot = Arc::new(self.state.snapshot(self.seq));
+        self.state_tx.send_replace(Arc::clone(&snapshot));
+        self.set_status(ConnectionStatus::Connected {
+            connection,
+            own: SessionId(outcome.session),
+        });
+        info!(connection = connection.get(), session = outcome.session, "connected");
+        self.broadcast(Arc::new(EventEnvelope {
+            seq: self.seq,
+            connection: Some(connection),
+            event: Event::Connected {
+                connection,
+                own: SessionId(outcome.session),
+                state: snapshot,
+                welcome_text: outcome.welcome_text,
+            },
+        }));
+        if let Some(first) = self.first.take() {
+            // The caller of `Bot::connect` may have stopped waiting.
+            let _ = first.send(Ok(connection));
+        }
+        self.phase = Phase::Connected(Box::new(live));
+    }
+
+    /// An attempt failed: reports it and schedules the retry the policy allows.
+    fn connect_failed(&mut self, attempt: u32, error: ConnectError) {
+        if let Some(first) = self.first.take() {
+            // `Bot::connect` wants the first attempt to succeed: no retry, the error goes to the caller.
+            self.publish(
+                None,
+                vec![Event::ConnectFailed {
+                    attempt,
+                    error: Arc::new(error.clone()),
+                    retry_in: None,
+                }],
+            );
+            warn!(%error, "the first connection attempt failed");
+            let _ = first.send(Err(error));
+            self.phase = Phase::Stopped;
+            return;
+        }
+        let retry_in = self.retry_delay(&error);
+        warn!(attempt, %error, ?retry_in, "connection attempt failed");
+        self.publish(
+            None,
+            vec![Event::ConnectFailed {
+                attempt,
+                error: Arc::new(error),
+                retry_in,
+            }],
+        );
+        match retry_in {
+            Some(delay) => self.wait(delay),
+            None => self.phase = Phase::Stopped,
+        }
+    }
+
+    /// The delay before the next attempt after `error`, or `None` when the bot must not retry.
+    fn retry_delay(&mut self, error: &ConnectError) -> Option<Duration> {
+        if !self.config.reconnect.enabled {
+            return None;
+        }
+        match error {
+            ConnectError::Rejected { kind, .. } if kind.is_configuration() => match self.config.reconnect.on_reject {
+                RejectPolicy::Stop => None,
+                RejectPolicy::SlowRetry => Some(self.backoff.max_delay()),
+                RejectPolicy::Retry => Some(self.backoff.next_delay()),
+            },
+            ConnectError::Shutdown => None,
+            _ => Some(self.backoff.next_delay()),
+        }
+    }
+
+    /// Moves to the wait before the next attempt.
+    fn wait(&mut self, delay: Duration) {
+        let until = Instant::now() + delay;
+        let attempt = self.attempt.saturating_add(1);
+        self.set_status(ConnectionStatus::Waiting {
+            attempt,
+            retry_at: until,
+        });
+        self.phase = Phase::Waiting { until };
+    }
+
+    // ---- the end --------------------------------------------------------------------------------------------
+
+    /// Final bookkeeping when the loop ends.
+    fn finish(&mut self) {
+        if let Some(first) = self.first.take() {
+            let _ = first.send(Err(ConnectError::Shutdown));
+        }
+        self.set_status(ConnectionStatus::Stopped);
+        debug!("the actor ended");
+    }
+}
+
+fn handshake_state_error(error: &StateError) -> ConnectError {
+    ConnectError::Handshake(error.to_string())
+}
+
+#[cfg(test)]
+fn panic_for_test() -> ! {
+    panic!("the actor was told to panic");
+}

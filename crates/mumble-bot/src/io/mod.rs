@@ -4,11 +4,9 @@ mod inbound;
 mod reader;
 mod writer;
 
-#[allow(unused_imports, reason = "wired into the actor by a later task")]
-pub(crate) use inbound::{ByteBudget, Inbound, weight};
-#[allow(unused_imports, reason = "wired into the actor by a later task")]
+pub(crate) use inbound::{ByteBudget, Inbound};
 pub(crate) use reader::{ReaderEnd, adaptive_frame_limit, run_reader};
-#[allow(unused_imports, reason = "wired into the actor by a later task")]
+#[expect(unused_imports, reason = "the voice task sends on this lane")]
 pub(crate) use writer::{VoiceJob, WriterEnd, WriterJob, run_writer};
 
 #[cfg(test)]

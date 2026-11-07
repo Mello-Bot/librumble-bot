@@ -3,8 +3,6 @@
 //! The reader's messages and the writer's reports share a single channel, so a command's `Written` or `Rejected`
 //! report always reaches the actor before the pong of its barrier ping: the writer enqueues the report before it
 //! writes the barrier, and the reader can only enqueue that pong afterwards.
-#![allow(dead_code, reason = "wired into the actor by a later task")]
-
 use std::sync::Arc;
 
 use mumble_client::limits::{LimitExceeded, OutgoingMessage};
@@ -52,6 +50,7 @@ impl ByteBudget {
     }
 
     /// Bytes not held by a queued message.
+    #[cfg_attr(not(test), expect(dead_code, reason = "observed by tests"))]
     pub(crate) fn available(&self) -> usize {
         self.semaphore.available_permits()
     }

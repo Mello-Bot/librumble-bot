@@ -4,8 +4,6 @@
 //! half that is not random keeps retries from bunching up at zero, the random half spreads bots that lost their
 //! connection at the same moment. The source of randomness is a per-bot `RandomState` (no RNG dependency).
 
-#![allow(dead_code, reason = "wired into the actor and the voice task by later tasks")]
-
 use std::hash::{BuildHasher as _, RandomState};
 use std::time::Duration;
 
@@ -57,11 +55,13 @@ impl Backoff {
     }
 
     /// Starts the delays over.
+    #[cfg_attr(not(test), expect(dead_code, reason = "available to the actor"))]
     pub(crate) fn reset(&mut self) {
         self.failures = 0;
     }
 
     /// Retries scheduled since the last reset.
+    #[cfg_attr(not(test), expect(dead_code, reason = "available to the actor"))]
     pub(crate) fn failures(&self) -> u32 {
         self.failures
     }
