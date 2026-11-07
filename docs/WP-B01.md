@@ -568,7 +568,7 @@ Sources: `mumble@08ac9b7:src/murmur/` (the planner's copy) plus, fetched for thi
 - `model::valid_user_name` anchors the pattern like the channel model (`Server.cpp:494-497`, `:628-631`,
   `QRegularExpression::anchoredPattern`): every character has to be allowed and the name is not empty.
 - `perm::DEFAULT_GRANT` includes `Listen` (`ACL.cpp`, `defaultPermissions`: `Traverse | Enter | Speak | Whisper |
-  TextMessage | Listen`), so the default `ServerSync.permissions` is `0xb30e`-style `0xb0e`.
+  TextMessage | Listen`), so the default `ServerSync.permissions` is `0xb0e`.
 - `SuperUser`: `effectivePermissions` is `All & ~(Speak | Whisper)` (`ACL.cpp`), now `perm::SUPERUSER`, used by the
   oracle (`hasPermission`, `PermissionQuery` computation). The finding was **half right**: `ServerSync.permissions`
   of `SuperUser` stays `All`, because `Messages.cpp:581-583` sets `ChanACL::All` explicitly there, so the fake was
@@ -607,7 +607,7 @@ Sources: `mumble@08ac9b7:src/murmur/` (the planner's copy) plus, fetched for thi
   - The fake backend's privileged bots log in to registered accounts (`admin0`..`admin15`, a shared password):
     `Messages.cpp:1394-1413` refuses a channel creation by a user without registration or certificate with
     `MissingCertificate`, which the fake models, and `conformance.rs` already used a registered admin.
-- Tests: unit +20 (`blob` 5, `blob_store` 8, `actor::commands` 8 blob tests minus none, stats), scenario files
+- Tests: unit +21 (`blob` 5, `blob_store` 8, `actor::commands` 8), scenario files
   `scenarios/{channel,text,blob}.rs` (11 + 4 + 1 scenarios, all also registered in `conformance.rs`, ignored),
   `tests/channel_commands.rs` 17 (11 scenarios, 6 fake-only), `tests/text_and_blobs.rs` 24 (5 scenarios, 19
   fake-only). Plan names covered: `over_limit_text_is_rejected_locally`, `empty_text_is_invalid_argument`,
