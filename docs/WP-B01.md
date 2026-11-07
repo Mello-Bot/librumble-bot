@@ -778,3 +778,58 @@ Sources: `mumble@08ac9b7:src/murmur/` (the planner's copy) plus, fetched for thi
   and the resync request (B15). The tunnel's incoming packets are not read yet.
 - Findings: the blob-store unit tests leave `mumble-bot-blob-*` and `mumble-bot-it-*` directories in `std::env::temp_dir()` (older
   than B14; not touched here). Not verified on Murmur: the two voice scenarios (CR2).
+
+## Review fixes (code review of B1-B12 and CR1)
+
+Review: `docs/plans/WP-B01-librumble-bot.code-review.md` in the `near` repository (written at `46539f3`; line numbers re-checked at `ede5032`).
+Each fix has its own commit with a fail-before test; mutation checks ran on scratch copies with their own target directory.
+
+- **M-1** (`dd84a07`): `Parked` keeps the hash being read; the content is cached under it and the command is routed again against the current
+  state (answer when the field still holds the hash, server on a miss, memory/disk/server again when the field changed). Test
+  `a_read_is_cached_and_answered_under_the_hash_it_read`.
+- **M-2** (`5480d6b`): `Shared` holds a `broadcast::WeakSender`; `subscribe` upgrades it and returns an already closed `Events` on a stopped bot.
+  Test `events_end_after_shutdown_while_a_handle_is_held`.
+- **M-3 and m-1** (`6916e3e`, ADR-0014 D25 amendment in `near`): `reserve`/`reserve_address` return a `Slot`, pending (counted, undated) until the
+  TCP connect completes. `dial` calls `ConnectMark::connected` right after `TcpStream::connect`; dropping the slot dates it at that mark, or at the
+  drop when the connect never completed (timeout, failure, abort), so the date is never earlier than Murmur's accept. A waiter with no date to wait
+  for is woken when a slot is dated. The budget is keyed by the resolved IP (IPv4-mapped IPv6 folded) and port; `reserve(host)` stays for
+  connectors without addresses. Resolution happens in `TcpTlsConnector` (our own `lookup_host`), so the address is known before the first reserve.
+  Choice for the owner to confirm: the port is part of the key (as decided), so virtual servers of one Murmur on different ports keep separate
+  budgets although Murmur counts them together; documented in the module. Tests: five budget/connect unit tests and
+  `reconnect_storm_with_slow_first_connects_respects_attempt_budget` (the fake's autoban counts at connect completion; `FakeConnector::
+  delay_next_connects`).
+- **M-4** (`ce713ca`): hand-written `Debug` (variant, ids, lengths) for `CommandKind`, `Wire`, `Payload`, `BlobField`, `IncomingText`,
+  `ConnectionInfo`, `Event`, `DisconnectReason`, `Kicked`, `Change`, `BlobRead`, blob store jobs and cache entries, `Inbound`; helper module
+  `redact.rs`. Audit of the `debug!/warn!/error!/info!` sites: the remaining `?`/`%` fields are ids, hashes, counters, errors, and the server's own
+  denial and reject texts (not user content). Tests format every kind of content-bearing value and assert the content is absent.
+- **M-5** (`6452e33`, `5212545`): the tap records both directions; a `Ping` written right after a command is a barrier and its pong renders as
+  `-- barrier`. Decision: the committed Murmur transcripts have no markers and cannot be re-recorded here, so `check` recognises a committed
+  transcript without a marker and compares the run without its markers (every existing comparison stays exactly as strict as before); a
+  transcript with markers is compared whole. Known limit of CR1 until CR2 re-records with `MUMBLE_BOT_RECORD=1`: the placement of messages
+  relative to the barrier is not compared with Murmur. Visible in the fake's output already: after a kick the actor-less second `UserRemove` is
+  inside the actor's window (`async_effects` off); CR2 shows whether Murmur sends it after the barrier. Not done: `ServerSync`'s
+  `max_bandwidth` and the welcome text are still not rendered (rendering them changes every committed transcript; do it with the re-recording).
+- **m-3** (`b4011da`, scratch-directory cleanup `e70d5f7`): blob files are written, `sync_all`ed and renamed, the directory is synced best-effort,
+  and an empty file is a miss. The sync has no observable effect in a test. Stale `*.tmp-*` files are not removed at start: another bot of the
+  same server may be writing one at that moment, so removing them needs an age rule; deferred. The unit tests use a `TestDir` guard that removes
+  its directory on drop (also on panic); the leftovers in `/tmp` were deleted and the whole suite leaves none.
+- **m-2** (`4c6847a`): the messages between `ServerSync` and `ServerConfig` are bounded by `limits.inbound_bytes` as well.
+- **m-7** (`7a13c0b`): `error` re-exports `ConnectError`, `RejectKind`, `EventsError`, `DisconnectReason`.
+- **m-8** (`43a6fbf`): `event_capacity`, `request_queue` and `lane_capacity` above `MAX_QUEUE_CAPACITY` (2^20) are `InvalidLimit`; before, a huge
+  `event_capacity` panicked in `Bot::spawn`.
+- **Nit** (`c28363e`): timeless comment in `budget.rs`. The work-log nit in `4fffd50` is history and stays.
+
+Deferred, with the reason:
+
+- **m-4** (`JoinChannel` and `CurrentChannel` resolved in the actor): a new `CommandKind` and a change of the semantics of two public methods;
+  schedule with B15-B18 and decide there whether `send_text(CurrentChannel)` keeps its documented deviation.
+- **m-5** (dangling channel id on `UserState`): about thirty state tests place users in channels that were never announced; refusing unknown
+  channels needs a decision on how the state treats them (keep, root, warn) and a rewrite of those tests.
+- **m-6** (unlimited lane starving the limited lane): a scheduling policy (reserved FIFO slot or alternation); needs its own plan and a fairness
+  test, not a one-line fix.
+- **m-9** (fake reads ahead through unbounded channels): bounding the fake's channels changes the timing of every fake test and risks
+  deadlocks in scenarios; do it with the fake's own work package.
+
+Gate: `cargo fmt --check`, `cargo clippy -p mumble-bot -p mumble-bot-fake --all-targets -- -D warnings`, rustdoc with `-D warnings`, the whole
+`mumble-bot` and `mumble-bot-fake` suites and `cargo deny check`. A clippy failure in the tests of `6452e33` was committed by mistake (the gate
+step was chained with `;`) and fixed in `5212545`.
