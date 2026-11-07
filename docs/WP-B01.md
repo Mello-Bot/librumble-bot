@@ -708,3 +708,35 @@ Sources: `mumble@08ac9b7:src/murmur/` (the planner's copy) plus, fetched for thi
 - Gate: `cargo fmt --check`, `cargo clippy -p mumble-bot -p mumble-bot-fake --all-targets -- -D warnings`, whole
   `cargo test -p mumble-bot` (268 unit, 18 + 29 ignored conformance + 4 + 2 + 45 + 24 + 29 transcripts + 32 integration) and
   `cargo test -p mumble-bot-fake` (184) green.
+
+## B13 - WP-L02 integration
+
+- Already in place from B1 and B7 (pin `d0e8e59`): `ConnectionOptions::with_client_type(ClientType::Bot)` in `establish_with`, the floor
+  frame limit during the handshake and `adaptive_frame_limit` (floor 2 MiB, then `max(floor, 3 x image_message_length + 64 KiB)`
+  capped at the protocol maximum, the protocol maximum for an unlimited image length), applied once after the first
+  `ServerConfig` in `establish` and again by the reader on every later `ServerConfig`. B13 added what was missing.
+- `BotStats::repaired_decodes` (`feat(bot)`): `run_reader` takes the shared `StatsAtomics` and adds the growth of its
+  `ConnectionReader::repaired_decodes()` before it queues the next message (and once before the first read, which covers the handshake's
+  repairs, because the split reader carries the counter). The counter is per connection in librumble and cumulative over
+  reconnections in the bot. `Live::start` gained a `stats` parameter (crate-private).
+- Fake (`feat(fake)`): `FakeServerBuilder::channel_name_bytes(id, bytes)` announces a channel name with arbitrary bytes in the
+  handshake burst (a raw `ChannelState` frame; the model keeps the repaired text; a renamed channel is announced as text).
+  Recording the client type needed nothing: `FakeServer::hello` already carries it.
+- Tests in `tests/lifecycle.rs`: `client_type_bot_is_sent`, `invalid_utf8_text_does_not_disconnect`,
+  `invalid_utf8_channel_name_in_handshake_connects`, `repaired_decodes_add_up_over_reconnections`,
+  `frame_limit_floor_before_server_config` (a 64 KiB floor ends a handshake with a 100 KiB welcome text, the default floor does
+  not), `frame_limit_raised_from_image_message_length` (3 MiB text delivered under a 1 MiB image length, 3 MiB + 128 KiB ends the
+  connection with `Protocol`), `unlimited_image_length_gives_protocol_max` (6 MiB text delivered). The pure
+  function is covered by the `io/reader.rs` unit tests of B7.
+- Conformance: the scenario `invalid_utf8_text_does_not_disconnect` (`scenarios/text.rs`) runs on the fake (`text_and_blobs.rs`)
+  and on Murmur (`conformance.rs`, `#[ignore]`, for CR2). `Backend::raw_text` sends a text with invalid UTF-8 over a raw
+  librumble connection (`SuperUser` on Murmur, a throw-away name on the fake). It asserts and records no transcript: the raw
+  sender's join would be part of the bots' transcripts, which only a Murmur run can record. The channel-name case is not
+  reachable through Murmur (WP-L02 T6: Murmur refuses the name), so it stays a fake test. Murmur is expected to forward
+  the text verbatim and the bot to show `h\u{fffd}\u{fffd}` with `repaired_decodes == 1` (WP-L02 T6); CR2 confirms.
+- Fail-before (scratch copy, own target directory): counting removed gives 3 of the 7 lifecycle tests failing and the scenario failing
+  at `repaired_decodes` (left 0, right 1); `with_client_type` removed fails `client_type_bot_is_sent`;
+  `adaptive_frame_limit` returning the floor fails `frame_limit_raised_from_image_message_length` and
+  `unlimited_image_length_gives_protocol_max`; `with_frame_limit(PROTOCOL_MAX)` in the handshake fails
+  `frame_limit_floor_before_server_config`. Fake: with the raw path disabled the new self-test fails (repaired 0, expected 1).
+- Not done: the Opus bitrate ceiling (`MAX_OPUS_PAYLOAD * 8 / frame duration`) belongs to B14 (voice).
