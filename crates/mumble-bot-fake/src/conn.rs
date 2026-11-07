@@ -20,13 +20,13 @@ use tokio::time::{Instant, sleep_until};
 
 use mumble_client::mumble_proto::tcp::reject::RejectType;
 
-use crate::channels;
 use crate::handshake::{self, Verdict};
 use crate::script::{Out, Script, Step};
 use crate::transcript::Entry;
 use crate::users::{self, Ctx};
 use crate::wire;
 use crate::world::{ConnId, Control, FakeServer, Phase, Received, Shared, State};
+use crate::{blobs, channels, text};
 
 /// The reason of the `Reject` a read-only server answers an `Authenticate` with (`Server.cpp:1843-1849`).
 const READ_ONLY_REASON: &str = "The server is currently in read-only mode and doesn't accept new connections";
@@ -249,6 +249,7 @@ impl Conn {
             return Flow::Stop;
         }
         let type_id = frame.type_id;
+        let payload = frame.payload.clone();
         let message = wire::decode_frame(&frame).ok();
         let (rejected, read_only) = {
             let mut state = self.shared.lock();
@@ -294,7 +295,7 @@ impl Conn {
                 Flow::Continue
             }
             (Stage::Live, message) if self.script.is_some() => self.script_frame(type_id, message).await,
-            (Stage::Live, Some(message)) => self.dispatch(message).await,
+            (Stage::Live, Some(message)) => self.dispatch(message, &payload).await,
             // Before the handshake is done only `Version` and `Authenticate` count; an undecodable frame is ignored.
             (Stage::AwaitAuth | Stage::Hung, _) | (Stage::Live, None) => Flow::Continue,
         }
@@ -352,8 +353,9 @@ impl Conn {
     /// own packet statistics, which are zero here because the fake never sees UDP; the effects posted by earlier
     /// frames of this connection follow the pong (see [`FakeServer::async_effects`]). `UserState` and
     /// `UserRemove` are the semantics of [`crate::users`], `ChannelState` and `ChannelRemove` of
-    /// [`crate::channels`]. Every other type is recorded and otherwise ignored.
-    async fn dispatch(&mut self, message: Message) -> Flow {
+    /// [`crate::channels`], `TextMessage` of [`crate::text`] and `RequestBlob` of [`crate::blobs`]. Every other type
+    /// is recorded and otherwise ignored.
+    async fn dispatch(&mut self, message: Message, payload: &[u8]) -> Flow {
         match message {
             Message::Ping(ping) => {
                 let stalled = self
@@ -391,6 +393,15 @@ impl Conn {
             }
             Message::ChannelRemove(msg) => {
                 self.model(|state, ctx, session, _| channels::handle_channel_remove(state, ctx, session, msg));
+                Flow::Continue
+            }
+            // The text is relayed from the raw payload, which keeps what is not valid UTF-8 (`crate::text`).
+            Message::TextMessage(_) => {
+                self.model(|state, ctx, session, now| text::handle_text_message(state, ctx, session, payload, now));
+                Flow::Continue
+            }
+            Message::RequestBlob(msg) => {
+                self.model(|state, ctx, session, _| blobs::handle_request_blob(state, ctx, session, &msg));
                 Flow::Continue
             }
             _ => Flow::Continue,

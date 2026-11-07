@@ -24,6 +24,8 @@ mod selftest;
 #[cfg(test)]
 mod selftest_channels;
 #[cfg(test)]
+mod selftest_traffic;
+#[cfg(test)]
 mod selftest_users;
 
 pub use model::Registration;
