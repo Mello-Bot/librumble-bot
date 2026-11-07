@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use mumble_client::connection::Connection;
 use mumble_client::message::Message;
-use mumble_client::ping::PingStats;
 use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, sleep_until, timeout_at};
@@ -24,7 +23,7 @@ use crate::ids::{ConnectionSeq, SessionId};
 use crate::io::{ByteBudget, Inbound, ReaderEnd, WriterEnd, WriterJob, run_reader, run_writer};
 use crate::ratelimit::BucketBound;
 use crate::state::{Change, Kicked};
-use crate::stats::StatsAtomics;
+use crate::stats::{CryptCounters, PingSource, StatsAtomics};
 use crate::voice::{self, ConnectionVoice, PlayError, VoiceCommand, VoiceLink, VoiceToActor};
 
 /// Capacity of the channel from the reader and writer to the actor.
@@ -95,7 +94,15 @@ impl Live {
         let mut tasks = JoinSet::new();
         let reader_inbound = inbound_tx.clone();
         let floor = config.limits.frame_limit;
-        let (voice, voice_task) = voice::start(config.voice.channels, connection_voice, voice_tx, Arc::clone(&stats));
+        let crypt = Arc::new(CryptCounters::default());
+        let pings = PingSource::new(Arc::clone(&crypt), Arc::clone(&stats));
+        let (voice, voice_task) = voice::start(
+            config.voice.channels,
+            connection_voice,
+            voice_tx,
+            Arc::clone(&stats),
+            crypt,
+        );
         if let Some(voice_task) = voice_task {
             tasks.spawn(voice_task.run().instrument(span.clone()));
         }
@@ -107,7 +114,7 @@ impl Live {
         );
         tasks.spawn(
             async move {
-                run_writer(writer, control_rx, voice_rx, inbound_tx).await;
+                run_writer(writer, control_rx, voice_rx, inbound_tx, pings).await;
             }
             .instrument(span),
         );
@@ -334,14 +341,12 @@ impl Actor {
         // that does not answer.
         live.unanswered = live.unanswered.saturating_add(1);
         let timestamp = live.next_ping_id();
-        let job = WriterJob::Ping {
-            timestamp,
-            stats: PingStats::default(),
-        };
-        match live.control.try_send(job) {
+        match live.control.try_send(WriterJob::Ping { timestamp }) {
             Ok(()) => live.fifo.push(InFlight::keepalive(timestamp, Instant::now())),
             Err(error) => debug!(%error, "keep-alive ping not queued"),
         }
+        // The voice task pings over UDP with the same clock and applies its loss rule.
+        live.voice.notify(VoiceCommand::PingTick);
         Flow::Continue
     }
 

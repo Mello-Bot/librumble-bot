@@ -97,6 +97,13 @@ pub enum AudioChannels {
 #[non_exhaustive]
 pub enum UdpMode {
     /// UDP from the start, with a fallback to the TCP tunnel when UDP fails (the default).
+    ///
+    /// Like the official client, a connection starts on UDP, unless UDP was lost at the end of an earlier connection
+    /// of the same bot (remembered in memory only). Unlike it, the bot sends a UDP ping with every keep-alive, also
+    /// while on the tunnel, and decides on recent pongs instead of cumulative counters: voice falls back to the
+    /// tunnel when no UDP pong has arrived for more than 15 s, and returns to UDP after two consecutive pongs. Up to
+    /// 15 s of voice can be lost on a UDP path that is broken from the start or breaks mid-connection. A transport
+    /// without a server address (an in-memory connector) has no UDP path.
     #[default]
     Auto,
     /// Always the TCP tunnel: no UDP socket and no UDP ping.

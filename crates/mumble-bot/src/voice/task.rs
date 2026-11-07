@@ -1,7 +1,13 @@
-//! The voice task: paces the frames of the playback in progress and sends them through the TCP tunnel.
+//! The voice task: paces the frames of the playback in progress and sends them over UDP or through the TCP tunnel.
 //!
 //! The task owns the [`VoiceSession`] (single owner, no lock). Its select loop waits for a command of the actor, a
-//! stop request, the first frame of a new playback, and the next 20 ms deadline; every arm is cancel-safe.
+//! stop request, the first frame of a new playback, the next 20 ms deadline and, last, a datagram from the server;
+//! every arm is cancel-safe. The datagram arm is last so that a flood of incoming voice never delays the pacing.
+//!
+//! Which transport carries voice is decided by [`UdpPolicy`] from the UDP pings the task sends with every ping tick
+//! of the actor and the pongs it receives. Every datagram is decrypted, so that the crypt state stays in step with
+//! the server and the counters of the TCP pings are accurate; a datagram that does not decrypt may ask the server,
+//! through the actor, to resynchronise ([`ResyncRule`]). Tunnelled packets are never decrypted.
 //!
 //! A playback starts when the source has delivered its first frame, so a slow reader does not count as underruns.
 //! From then on one frame is due every 20 ms ([`Pacer`]): a ready frame is amplified, encoded and sent; a tick
@@ -13,21 +19,28 @@
 use std::future::pending;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::BytesMut;
 use mumble_client::codec::Bitrate;
-use mumble_client::voice::{CryptSetupUpdate, MAX_UDP_PACKET_SIZE, VoiceSession, build_decrypt_iv_reply};
+use mumble_client::ping::PingStats;
+use mumble_client::voice::{
+    CryptSetupUpdate, MAX_UDP_PACKET_SIZE, RawVoiceEvent, VoiceSession, VoiceSessionError, build_decrypt_iv_reply,
+    build_resync_request,
+};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::bitrate::{BandwidthTooLow, VoiceTransport, plan_bitrate};
+use super::datagram::DatagramPath;
 use super::pacer::{FrameCounter, Pacer};
 use super::playback::{EndGuard, Playback, PlaybackEnd, PlaybackShared};
 use super::source::{self, FRAME_SAMPLES, Source, SourceItem};
+use super::udp::{ResyncRule, UdpPolicy};
 use super::{PlayError, PlayRequest, VoiceCommand, VoiceToActor, VoiceUnavailable};
 use crate::io::VoiceJob;
-use crate::stats::StatsAtomics;
+use crate::stats::{CryptCounters, StatsAtomics, Welford};
 
 /// Consecutive ticks without a frame (100 ms) after which one terminator is sent.
 const UNDERRUN_TICKS: u32 = 5;
@@ -38,6 +51,16 @@ const FRAME_10MS: u32 = 2;
 /// The audio target of voice meant for the channel: normal talking.
 const TARGET_NORMAL: u32 = 0;
 
+/// Room for the longest datagram the server sends; a longer one is cut and fails to decrypt.
+const DATAGRAM_BUFFER: usize = 2 * MAX_UDP_PACKET_SIZE;
+
+/// The UDP side of a connection's voice.
+pub(super) struct UdpParts {
+    pub(super) path: DatagramPath,
+    /// Whether UDP was found broken at the end of an earlier connection; the task keeps it up to date.
+    pub(super) known_broken: Arc<AtomicBool>,
+}
+
 /// What the voice task is built from.
 pub(super) struct TaskParts {
     pub(super) session: VoiceSession,
@@ -45,9 +68,32 @@ pub(super) struct TaskParts {
     pub(super) to_actor: mpsc::Sender<VoiceToActor>,
     pub(super) lane: mpsc::Sender<VoiceJob>,
     pub(super) stats: Arc<StatsAtomics>,
+    pub(super) crypt: Arc<CryptCounters>,
+    /// `None` in tunnel-only mode, without a peer address, or when the socket could not be set up.
+    pub(super) udp: Option<UdpParts>,
     pub(super) channels: usize,
     pub(super) requested_bandwidth: u32,
     pub(super) server_bandwidth: Option<u32>,
+}
+
+/// The datagram path of a connection with the policy and bookkeeping that go with it.
+struct UdpState {
+    path: DatagramPath,
+    policy: UdpPolicy,
+    resync: ResyncRule,
+    known_broken: Arc<AtomicBool>,
+    /// The receive buffer, reused for every datagram.
+    rx: Vec<u8>,
+    /// Round trips of the UDP pings of this connection.
+    rtt: Welford,
+    /// Cleared when the socket reported an error that is not a refusal: the policy then falls back by timeout.
+    receiving: bool,
+}
+
+impl UdpState {
+    async fn recv(&mut self) -> io::Result<usize> {
+        self.path.recv(&mut self.rx).await
+    }
 }
 
 /// The voice task of one connection; see the module documentation.
@@ -57,6 +103,8 @@ pub(crate) struct VoiceTask {
     to_actor: mpsc::Sender<VoiceToActor>,
     lane: mpsc::Sender<VoiceJob>,
     stats: Arc<StatsAtomics>,
+    crypt: Arc<CryptCounters>,
+    udp: Option<UdpState>,
     channels: usize,
     requested: u32,
     server_max: Option<u32>,
@@ -91,6 +139,8 @@ enum Wake {
     Stop,
     Primed(Option<SourceItem>),
     Tick,
+    /// A datagram of `len` bytes is in the receive buffer, or the socket failed.
+    Datagram(io::Result<usize>),
 }
 
 /// What a tick decided.
@@ -117,20 +167,42 @@ impl VoiceTask {
             to_actor,
             lane,
             stats,
+            crypt,
+            udp,
             channels,
             requested_bandwidth,
             server_bandwidth,
         } = parts;
+        let now = Instant::now();
+        let udp = udp.map(|parts| {
+            let known_broken = parts.known_broken.load(Ordering::Relaxed);
+            UdpState {
+                policy: UdpPolicy::new(now, known_broken),
+                resync: ResyncRule::new(now),
+                path: parts.path,
+                known_broken: parts.known_broken,
+                rx: vec![0; DATAGRAM_BUFFER],
+                rtt: Welford::default(),
+                receiving: true,
+            }
+        });
+        let transport = udp
+            .as_ref()
+            .map_or(VoiceTransport::Tunnel, |udp| udp.policy.transport());
+        // The previous connection's round trips do not describe this one.
+        stats.set_udp_rtt(&Welford::default());
         let mut task = Self {
             session,
             commands,
             to_actor,
             lane,
             stats,
+            crypt,
+            udp,
             channels,
             requested: requested_bandwidth,
             server_max: server_bandwidth,
-            transport: VoiceTransport::Tunnel,
+            transport,
             plan: Ok(0),
             applied: None,
             frames: FrameCounter::new(),
@@ -144,6 +216,8 @@ impl VoiceTask {
 
     /// Runs until the actor closes the voice or drops its end.
     pub(crate) async fn run(mut self) {
+        // The first UDP ping lets the server learn the bot's address and the policy start its measurements.
+        self.ping_tick();
         loop {
             let wake = self.wait().await;
             match wake {
@@ -157,6 +231,7 @@ impl VoiceTask {
                 Wake::Stop => self.stop(),
                 Wake::Primed(item) => self.prime(item),
                 Wake::Tick => self.tick(),
+                Wake::Datagram(received) => self.datagram(received),
             }
         }
     }
@@ -170,7 +245,9 @@ impl VoiceTask {
             ),
             None => (None, false, None),
         };
-        let Self { commands, active, .. } = self;
+        let Self {
+            commands, active, udp, ..
+        } = self;
         tokio::select! {
             biased;
             command = commands.recv() => Wake::Command(command),
@@ -192,6 +269,12 @@ impl VoiceTask {
                     None => pending().await,
                 }
             } => Wake::Tick,
+            received = async {
+                match udp.as_mut() {
+                    Some(udp) if udp.receiving => udp.recv().await,
+                    _ => pending().await,
+                }
+            } => Wake::Datagram(received),
         }
     }
 
@@ -208,6 +291,7 @@ impl VoiceTask {
                 self.replan();
             }
             VoiceCommand::CryptSetup(message) => self.crypt_setup(&message),
+            VoiceCommand::PingTick => self.ping_tick(),
             VoiceCommand::Close { done } => {
                 self.close();
                 // The actor may have stopped waiting.
@@ -264,6 +348,111 @@ impl VoiceTask {
             }
             Ok(_) => {}
             Err(error) => warn!(?error, "a CryptSetup of the server was not applied"),
+        }
+        self.publish_crypt();
+    }
+
+    /// Publishes the crypt counters for the TCP pings.
+    fn publish_crypt(&self) {
+        let crypt = self.session.crypt_state();
+        self.crypt.store(PingStats {
+            good: crypt.good(),
+            late: crypt.late(),
+            lost: crypt.lost(),
+            resync: crypt.resync(),
+        });
+    }
+
+    // ---- transport ------------------------------------------------------------------------------------------
+
+    /// One tick of the actor's keep-alive clock: applies the loss rule and sends one UDP ping, whichever transport
+    /// voice is on.
+    fn ping_tick(&mut self) {
+        let Some(udp) = self.udp.as_mut() else {
+            return;
+        };
+        let plan = udp.policy.tick(Instant::now());
+        if let Some(to) = plan.switch {
+            self.switched(to);
+        }
+        match self.session.encode_ping(plan.timestamp) {
+            Ok(datagram) => {
+                if let Some(udp) = &self.udp
+                    && let Err(error) = udp.path.try_send(&datagram)
+                {
+                    debug!(%error, "a UDP ping was not sent");
+                }
+            }
+            Err(error) => warn!(?error, "a UDP ping could not be encoded"),
+        }
+    }
+
+    /// Voice moves to `to`: remembers whether UDP is broken and recomputes the bitrate for the new overhead.
+    fn switched(&mut self, to: VoiceTransport) {
+        self.transport = to;
+        if let Some(udp) = &self.udp {
+            udp.known_broken.store(to == VoiceTransport::Tunnel, Ordering::Relaxed);
+        }
+        match to {
+            VoiceTransport::Tunnel => info!("no UDP pong for too long: voice goes through the TCP tunnel"),
+            VoiceTransport::Udp => info!("UDP pongs are back: voice goes over UDP"),
+        }
+        self.replan();
+    }
+
+    /// Handles the result of waiting for a datagram.
+    fn datagram(&mut self, received: io::Result<usize>) {
+        let len = match received {
+            Ok(len) => len,
+            // An ICMP port-unreachable answer to an earlier datagram; the policy finds out by the missing pongs.
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                debug!("the server refused a UDP datagram");
+                return;
+            }
+            Err(error) => {
+                warn!(%error, "the UDP socket failed; voice stays on its transport until the pongs stop");
+                if let Some(udp) = self.udp.as_mut() {
+                    udp.receiving = false;
+                }
+                return;
+            }
+        };
+        let now = Instant::now();
+        let Some(udp) = self.udp.as_mut() else {
+            return;
+        };
+        let mut pong = None;
+        match self.session.decode_packet_raw(&udp.rx[..len]) {
+            Ok(event) => {
+                udp.resync.on_good(now);
+                if let RawVoiceEvent::Ping { timestamp } = event {
+                    pong = Some(udp.policy.on_pong(timestamp, now));
+                }
+            }
+            Err(VoiceSessionError::Decrypt(_)) => {
+                if udp.resync.on_failure(now) {
+                    debug!("datagrams do not decrypt: asking the server to resynchronise");
+                    let request = Box::new(build_resync_request());
+                    if self.to_actor.try_send(VoiceToActor::SendCryptSetup(request)).is_err() {
+                        warn!("the resync request was not queued");
+                    }
+                }
+            }
+            // The datagram decrypted but is not a message the bot uses.
+            Err(_) => udp.resync.on_good(now),
+        }
+        self.publish_crypt();
+        let Some(pong) = pong else {
+            return;
+        };
+        if let Some(rtt) = pong.rtt
+            && let Some(udp) = self.udp.as_mut()
+        {
+            udp.rtt.push(rtt.as_secs_f64() * 1000.0);
+            self.stats.set_udp_rtt(&udp.rtt);
+        }
+        if let Some(to) = pong.switch {
+            self.switched(to);
         }
     }
 
@@ -410,9 +599,23 @@ impl VoiceTask {
         }
     }
 
-    /// Encodes `pcm` into a tunnel packet and queues it on the writer's voice lane.
+    /// Encodes `pcm` and sends it over the transport voice is on.
     fn send(&mut self, pcm: &[i16], terminator: bool) -> Sent {
         let number = self.frames.take();
+        if self.transport == VoiceTransport::Udp
+            && let Some(udp) = &self.udp
+        {
+            return match self.session.encode_audio_frame(pcm, TARGET_NORMAL, number, terminator) {
+                Ok(datagram) => match udp.path.try_send(&datagram) {
+                    Ok(()) => Sent::Queued,
+                    Err(error) => {
+                        debug!(%error, "a voice datagram was not sent");
+                        Sent::Dropped
+                    }
+                },
+                Err(error) => Sent::Failed(io::Error::other(format!("the frame could not be encoded: {error}"))),
+            };
+        }
         // After the previous packet was split off, the buffer is reclaimed once the writer has dropped it, so a
         // steady stream allocates only when the writer holds on to many packets.
         self.out.reserve(MAX_UDP_PACKET_SIZE);
@@ -485,9 +688,13 @@ mod tests {
                 server_bandwidth: server,
                 crypt_setup: Some(&setup),
                 server_version: None,
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
             },
             lane,
             Arc::clone(&stats),
+            Arc::default(),
         );
         let VoiceLink::Running { commands, from_task } = link else {
             panic!("voice is unavailable");
@@ -884,9 +1091,13 @@ mod tests {
                 server_bandwidth: None,
                 crypt_setup: Some(&setup),
                 server_version: None,
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
             },
             lane,
             stats,
+            Arc::default(),
         );
         let VoiceLink::Running { commands, .. } = link else {
             panic!("voice is unavailable");
@@ -1192,8 +1403,12 @@ mod tests {
                 server_bandwidth: None,
                 crypt_setup: None,
                 server_version: None,
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
             },
             mpsc::channel(1).0,
+            Arc::default(),
             Arc::default(),
         );
         assert!(task.is_none());
@@ -1214,8 +1429,12 @@ mod tests {
                 server_bandwidth: None,
                 crypt_setup: Some(&wrong),
                 server_version: None,
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
             },
             mpsc::channel(1).0,
+            Arc::default(),
             Arc::default(),
         );
         assert!(matches!(link, VoiceLink::Unavailable(VoiceUnavailable::NoCryptSetup)));
@@ -1236,8 +1455,12 @@ mod tests {
                 server_bandwidth: None,
                 crypt_setup: Some(&setup),
                 server_version: Some(&version),
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
             },
             mpsc::channel(1).0,
+            Arc::default(),
             Arc::default(),
         );
         assert!(task.is_none());

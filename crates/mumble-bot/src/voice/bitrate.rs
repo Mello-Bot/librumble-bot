@@ -12,7 +12,6 @@ const MIN_OPUS_BITRATE: u32 = 8_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VoiceTransport {
     /// UDP datagrams.
-    #[cfg_attr(not(test), expect(dead_code, reason = "constructed by the UDP path"))]
     Udp,
     /// The TCP tunnel, whose frames carry 12 more bytes of header per packet.
     Tunnel,

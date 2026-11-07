@@ -354,7 +354,6 @@ pub(crate) struct Established {
     /// Whether a `ServerConfig` arrived; `false` when the server sent none within the handshake bound.
     pub(crate) server_config_seen: bool,
     /// Where UDP voice goes, when the transport has an address.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the UDP path of the voice task reads it"))]
     pub(crate) udp_peer: Option<SocketAddr>,
 }
 

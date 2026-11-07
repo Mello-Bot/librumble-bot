@@ -5,13 +5,13 @@ use bytes::Bytes;
 use mumble_client::connection::{ConnectionWriter, SendError};
 use mumble_client::message::MessageError;
 use mumble_client::mumble_proto::tcp::CryptSetup;
-use mumble_client::ping::PingStats;
 use mumble_client::tcp::{FramingError, MessageType};
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 
 use super::inbound::Inbound;
 use crate::command::Wire;
+use crate::stats::PingSource;
 
 /// A job on the control lane. Only the actor sends to this lane.
 #[derive(Debug)]
@@ -19,7 +19,7 @@ pub(crate) enum WriterJob {
     /// Sends `message`, reports it, then sends the barrier ping `barrier`.
     Command { message: Box<Wire>, barrier: u64 },
     /// Sends a keepalive ping.
-    Ping { timestamp: u64, stats: PingStats },
+    Ping { timestamp: u64 },
     /// Sends a `CryptSetup` (a decrypt-IV reply or a resync request of the voice task).
     CryptSetup(Box<CryptSetup>),
     /// Writes what the voice lane holds, then flushes and shuts the write side down (`close_notify` on TLS), and
@@ -91,8 +91,9 @@ pub(crate) async fn run_writer<W: AsyncWrite + Unpin>(
     mut control: mpsc::Receiver<WriterJob>,
     mut voice: mpsc::Receiver<VoiceJob>,
     inbound: mpsc::Sender<Inbound>,
+    pings: PingSource,
 ) -> WriterEnd {
-    let end = write_loop(&mut writer, &mut control, &mut voice, &inbound).await;
+    let end = write_loop(&mut writer, &mut control, &mut voice, &inbound, &pings).await;
     let _ = inbound.send(Inbound::WriterEnded(end.clone())).await;
     end
 }
@@ -102,6 +103,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
     control: &mut mpsc::Receiver<WriterJob>,
     voice: &mut mpsc::Receiver<VoiceJob>,
     inbound: &mpsc::Sender<Inbound>,
+    pings: &PingSource,
 ) -> WriterEnd {
     let mut voice_open = true;
     loop {
@@ -119,12 +121,12 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                         if inbound.send(report).await.is_err() {
                             return WriterEnd::Detached;
                         }
-                        if let Err(error) = writer.send_ping(barrier, &PingStats::default()).await {
+                        if let Err(error) = writer.send_raw(MessageType::Ping, &pings.ping(barrier)).await {
                             return send_failure(error);
                         }
                     }
-                    WriterJob::Ping { timestamp, stats } => {
-                        if let Err(error) = writer.send_ping(timestamp, &stats).await {
+                    WriterJob::Ping { timestamp } => {
+                        if let Err(error) = writer.send_raw(MessageType::Ping, &pings.ping(timestamp)).await {
                             return send_failure(error);
                         }
                     }
@@ -191,6 +193,10 @@ mod tests {
     use super::*;
     use crate::io::testutil::login;
 
+    fn pings() -> PingSource {
+        PingSource::new(Arc::default(), Arc::default())
+    }
+
     fn text(message: &str) -> Wire {
         Wire::TextMessage(TextMessage {
             message: message.to_owned(),
@@ -233,7 +239,7 @@ mod tests {
         let (control, control_rx) = mpsc::channel(256);
         let (voice, voice_rx) = mpsc::channel(16);
         let (inbound_tx, inbound) = mpsc::channel(inbound_capacity);
-        let task = tokio::spawn(run_writer(writer, control_rx, voice_rx, inbound_tx));
+        let task = tokio::spawn(run_writer(writer, control_rx, voice_rx, inbound_tx, pings()));
         Rig {
             server,
             conn,
@@ -342,14 +348,8 @@ mod tests {
                 .await
                 .unwrap();
         }
-        control
-            .send(WriterJob::Ping {
-                timestamp: 50,
-                stats: PingStats::default(),
-            })
-            .await
-            .unwrap();
-        tokio::spawn(run_writer(writer, control_rx, voice_rx, inbound_tx));
+        control.send(WriterJob::Ping { timestamp: 50 }).await.unwrap();
+        tokio::spawn(run_writer(writer, control_rx, voice_rx, inbound_tx, pings()));
         settle().await;
         assert_eq!(
             after_login(&server, conn),
@@ -390,7 +390,7 @@ mod tests {
             .unwrap();
         voice.send(VoiceJob::Tunnel(Bytes::from_static(&[4, 5]))).await.unwrap();
         control.send(WriterJob::Close).await.unwrap();
-        let task = tokio::spawn(run_writer(writer, control_rx, voice_rx, inbound_tx));
+        let task = tokio::spawn(run_writer(writer, control_rx, voice_rx, inbound_tx, pings()));
         assert!(matches!(task.await.unwrap(), WriterEnd::Closed));
         settle().await;
         assert_eq!(after_login(&server, conn), ["tunnel 3", "tunnel 2"]);
@@ -450,5 +450,70 @@ mod tests {
             last = Some(item);
         }
         assert!(matches!(last, Some(Inbound::WriterEnded(WriterEnd::Io(_)))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_and_barrier_pings_carry_the_crypt_and_rtt_statistics() {
+        let server = FakeServer::new();
+        let (conn, connection) = login(&server, FrameLimit::PROTOCOL_MAX).await;
+        let (_reader, writer) = connection.into_split();
+        let (control, control_rx) = mpsc::channel(8);
+        let (_voice, voice_rx) = mpsc::channel(16);
+        let (inbound_tx, _inbound) = mpsc::channel(8);
+        let crypt = Arc::new(crate::stats::CryptCounters::default());
+        crypt.store(mumble_client::ping::PingStats {
+            good: 11,
+            late: 2,
+            lost: 3,
+            resync: 1,
+        });
+        let stats = Arc::new(crate::stats::StatsAtomics::default());
+        let mut tcp = crate::stats::Welford::default();
+        let mut udp = crate::stats::Welford::default();
+        for sample in [40.0, 60.0] {
+            tcp.push(sample);
+        }
+        for sample in [10.0, 20.0, 30.0] {
+            udp.push(sample);
+        }
+        stats.set_tcp_rtt(&tcp);
+        stats.set_udp_rtt(&udp);
+        tokio::spawn(run_writer(
+            writer,
+            control_rx,
+            voice_rx,
+            inbound_tx,
+            PingSource::new(crypt, stats),
+        ));
+        control.send(WriterJob::Ping { timestamp: 7 }).await.unwrap();
+        control
+            .send(WriterJob::Command {
+                message: Box::new(text("x")),
+                barrier: 8,
+            })
+            .await
+            .unwrap();
+        settle().await;
+        let pings: Vec<_> = server
+            .received(conn)
+            .into_iter()
+            .filter_map(|received| match received.message? {
+                Message::Ping(ping) if ping.timestamp.is_some_and(|t| t > 0) => Some(ping),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pings.len(), 2, "the keep-alive and the barrier");
+        for (ping, timestamp) in pings.iter().zip([7, 8]) {
+            assert_eq!(ping.timestamp, Some(timestamp));
+            assert_eq!(
+                (ping.good, ping.late, ping.lost, ping.resync),
+                (Some(11), Some(2), Some(3), Some(1))
+            );
+            assert_eq!((ping.tcp_packets, ping.udp_packets), (Some(2), Some(3)));
+            assert!((ping.tcp_ping_avg.unwrap() - 50.0).abs() < 1e-3);
+            assert!((ping.tcp_ping_var.unwrap() - 100.0).abs() < 1e-2, "square milliseconds");
+            assert!((ping.udp_ping_avg.unwrap() - 20.0).abs() < 1e-3);
+            assert!((ping.udp_ping_var.unwrap() - 66.67).abs() < 1e-1);
+        }
     }
 }

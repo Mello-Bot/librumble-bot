@@ -3,7 +3,11 @@
 //! The owners of the numbers (actor, voice task) update a shared `StatsAtomics` with relaxed atomics; a caller reads
 //! a [`BotStats`] copy through `Bot::stats`. No metrics crate is involved.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use mumble_client::mumble_proto::tcp::Ping;
+use mumble_client::ping::PingStats;
 
 /// A running mean and variance (Welford's online algorithm) of round-trip times in milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -29,13 +33,13 @@ impl Welford {
     }
 
     /// The number of samples.
-    #[cfg_attr(not(test), expect(dead_code, reason = "fed by the voice task"))]
+    #[cfg(test)]
     pub(crate) fn count(&self) -> u64 {
         self.count
     }
 
     /// The mean in milliseconds, 0 without samples.
-    #[cfg_attr(not(test), expect(dead_code, reason = "fed by the voice task"))]
+    #[cfg(test)]
     pub(crate) fn mean(&self) -> f64 {
         self.mean
     }
@@ -139,6 +143,73 @@ pub struct BotStats {
     pub repaired_decodes: u64,
 }
 
+/// The crypt counters of the voice session of one connection, published by the voice task for the TCP pings.
+///
+/// The counters are zero on a connection without voice. Each one is read on its own.
+#[derive(Debug, Default)]
+pub(crate) struct CryptCounters {
+    good: AtomicU32,
+    late: AtomicU32,
+    lost: AtomicU32,
+    resync: AtomicU32,
+}
+
+impl CryptCounters {
+    /// Publishes the counters of the crypt state, their single owner.
+    pub(crate) fn store(&self, counters: PingStats) {
+        self.good.store(counters.good, Ordering::Relaxed);
+        self.late.store(counters.late, Ordering::Relaxed);
+        self.lost.store(counters.lost, Ordering::Relaxed);
+        self.resync.store(counters.resync, Ordering::Relaxed);
+    }
+
+    /// Reads the counters.
+    pub(crate) fn load(&self) -> PingStats {
+        PingStats {
+            good: self.good.load(Ordering::Relaxed),
+            late: self.late.load(Ordering::Relaxed),
+            lost: self.lost.load(Ordering::Relaxed),
+            resync: self.resync.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// What a TCP `Ping` reports about the connection: the crypt counters of the connection and the round-trip
+/// statistics of both transports. Keep-alive and barrier pings alike carry it, since Murmur stores what a ping
+/// reports for the user's statistics.
+#[derive(Debug, Clone)]
+pub(crate) struct PingSource {
+    crypt: Arc<CryptCounters>,
+    stats: Arc<StatsAtomics>,
+}
+
+impl PingSource {
+    pub(crate) fn new(crypt: Arc<CryptCounters>, stats: Arc<StatsAtomics>) -> Self {
+        Self { crypt, stats }
+    }
+
+    /// The `Ping` message for `timestamp`.
+    pub(crate) fn ping(&self, timestamp: u64) -> Ping {
+        let crypt = self.crypt.load();
+        let tcp = self.stats.tcp_rtt.load();
+        let udp = self.stats.udp_rtt.load();
+        let packets = |samples: u64| u32::try_from(samples).unwrap_or(u32::MAX);
+        Ping {
+            timestamp: Some(timestamp),
+            good: Some(crypt.good),
+            late: Some(crypt.late),
+            lost: Some(crypt.lost),
+            resync: Some(crypt.resync),
+            udp_packets: Some(packets(udp.samples)),
+            tcp_packets: Some(packets(tcp.samples)),
+            udp_ping_avg: Some(udp.mean_ms),
+            udp_ping_var: Some(udp.deviation_ms * udp.deviation_ms),
+            tcp_ping_avg: Some(tcp.mean_ms),
+            tcp_ping_var: Some(tcp.deviation_ms * tcp.deviation_ms),
+        }
+    }
+}
+
 /// The shared, lock-free counters behind [`BotStats`].
 #[derive(Debug, Default)]
 pub(crate) struct StatsAtomics {
@@ -214,8 +285,7 @@ impl StatsAtomics {
         self.tcp_rtt.store(rtt.summary());
     }
 
-    #[allow(dead_code, reason = "fed by the voice task")]
-    #[cfg_attr(not(test), expect(dead_code, reason = "fed by the voice task"))]
+    /// Publishes the UDP round-trip statistics of their single owner, the voice task.
     pub(crate) fn set_udp_rtt(&self, rtt: &Welford) {
         self.udp_rtt.store(rtt.summary());
     }

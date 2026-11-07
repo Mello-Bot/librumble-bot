@@ -9,6 +9,7 @@ mod commands;
 mod live;
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use mumble_client::message::Message;
@@ -132,6 +133,9 @@ struct Actor {
     stopping: bool,
     /// The bandwidth voice asks for, in bits per second.
     bandwidth: u32,
+    /// Whether UDP was found broken on an earlier connection: the next one starts on the tunnel. In memory for the
+    /// bot's runtime only, never persisted.
+    udp_broken: Arc<AtomicBool>,
     /// Blob content by hash, across connections.
     blobs: BlobCache,
     /// The on-disk blob cache, when the configuration names a directory.
@@ -159,6 +163,7 @@ impl Actor {
         Self {
             blobs: BlobCache::new(config.limits.blob_cache_bytes),
             bandwidth: config.voice.bandwidth,
+            udp_broken: Arc::default(),
             store,
             backoff: Backoff::new(&config.reconnect),
             state: StateMut::disconnected(limits),
@@ -317,7 +322,7 @@ impl Actor {
             connection: link,
             outcome,
             early,
-            udp_peer: _,
+            udp_peer,
             server_config_seen,
         } = established;
         // The last `ServerConfig` of the handshake overrides the bandwidth of `ServerSync`.
@@ -349,6 +354,9 @@ impl Actor {
         self.connection = connection;
         self.state = state;
         let voice = ConnectionVoice {
+            udp_mode: self.config.voice.udp,
+            udp_peer,
+            known_broken: &self.udp_broken,
             requested_bandwidth: self.bandwidth,
             server_bandwidth,
             crypt_setup: outcome.crypt_setup.as_ref(),

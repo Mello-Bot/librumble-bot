@@ -6,8 +6,9 @@
 //! asks the actor, through `VoiceToActor`, to send a `CryptSetup` on the control lane (the actor is the lane's only
 //! producer).
 //!
-//! Voice goes through the plaintext TCP tunnel; librumble encodes a tunnel packet without encryption because TCP is
-//! already inside TLS.
+//! Voice goes over UDP, encrypted, while UDP works, and through the plaintext TCP tunnel otherwise; librumble encodes
+//! a tunnel packet without encryption because TCP is already inside TLS. `udp::UdpPolicy` chooses the transport
+//! from UDP pings and pongs (see that module), `datagram::DatagramPath` is the socket behind it.
 
 mod bitrate;
 mod datagram;
@@ -18,9 +19,13 @@ mod receive;
 mod source;
 mod task;
 mod udp;
+#[cfg(test)]
+mod udp_tests;
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use mumble_client::codec::{Encoder, Preset, SAMPLE_RATE};
@@ -37,9 +42,12 @@ pub use playback::{Playback, PlaybackEnd};
 pub(crate) use source::PcmSource;
 pub(crate) use task::VoiceTask;
 
-use crate::config::AudioChannels;
+use crate::config::{AudioChannels, UdpMode};
 use crate::io::VoiceJob;
-use crate::stats::StatsAtomics;
+use crate::stats::{CryptCounters, StatsAtomics};
+
+use datagram::DatagramPath;
+use task::UdpParts;
 
 /// Capacity of the actor's command channel to the voice task, and of the channel back.
 const CHANNEL_CAPACITY: usize = 16;
@@ -109,6 +117,8 @@ pub(crate) enum VoiceCommand {
     Bandwidth(u32),
     /// A `CryptSetup` the server sent after the handshake.
     CryptSetup(Box<CryptSetup>),
+    /// The keep-alive clock of the actor ticked: the voice task sends a UDP ping and applies the loss rule.
+    PingTick,
     /// End the playback with [`PlaybackEnd::Shutdown`] (after a terminator), acknowledge, and stop.
     Close { done: oneshot::Sender<()> },
 }
@@ -135,6 +145,13 @@ pub(crate) enum VoiceLink {
 /// What the voice of a connection is built from.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ConnectionVoice<'a> {
+    /// Whether the bot uses UDP at all.
+    pub(crate) udp_mode: UdpMode,
+    /// The address UDP voice goes to; `None` for a transport without one, which has no UDP path.
+    pub(crate) udp_peer: Option<SocketAddr>,
+    /// Whether UDP was found broken on an earlier connection of the bot (kept in memory only, never persisted); the
+    /// voice task keeps it up to date.
+    pub(crate) known_broken: &'a Arc<AtomicBool>,
     /// The bandwidth the bot asks for, in bits per second.
     pub(crate) requested_bandwidth: u32,
     /// The bandwidth the server allows.
@@ -145,18 +162,46 @@ pub(crate) struct ConnectionVoice<'a> {
 
 /// Builds the voice of a connection: the link for the actor and, when voice is possible, the task to spawn.
 ///
-/// `lane` is the writer's voice lane.
+/// `lane` is the writer's voice lane; `crypt` receives the crypt counters of the session. Binds the UDP socket (inside
+/// the runtime) unless the connection has no UDP path; a socket that cannot be bound leaves the connection on the
+/// tunnel.
 pub(crate) fn start(
     channels: AudioChannels,
     connection: ConnectionVoice<'_>,
     lane: mpsc::Sender<VoiceJob>,
     stats: Arc<StatsAtomics>,
+    crypt: Arc<CryptCounters>,
+) -> (VoiceLink, Option<VoiceTask>) {
+    let path = match (connection.udp_mode, connection.udp_peer) {
+        (UdpMode::Auto, Some(peer)) => match DatagramPath::bind(peer) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                warn!(%error, "no UDP socket: voice uses the TCP tunnel on this connection");
+                None
+            }
+        },
+        _ => None,
+    };
+    start_with_path(channels, connection, path, lane, stats, crypt)
+}
+
+/// [`start`] over an already built datagram path (`None`: no UDP).
+fn start_with_path(
+    channels: AudioChannels,
+    connection: ConnectionVoice<'_>,
+    path: Option<DatagramPath>,
+    lane: mpsc::Sender<VoiceJob>,
+    stats: Arc<StatsAtomics>,
+    crypt: Arc<CryptCounters>,
 ) -> (VoiceLink, Option<VoiceTask>) {
     let ConnectionVoice {
         requested_bandwidth,
         server_bandwidth,
         crypt_setup,
         server_version,
+        known_broken,
+        udp_mode: _,
+        udp_peer: _,
     } = connection;
     match build_session(channels, crypt_setup, server_version) {
         Err(reason) => {
@@ -172,6 +217,11 @@ pub(crate) fn start(
                 to_actor,
                 lane,
                 stats,
+                crypt,
+                udp: path.map(|path| UdpParts {
+                    path,
+                    known_broken: Arc::clone(known_broken),
+                }),
                 channels: channel_count(channels),
                 requested_bandwidth,
                 server_bandwidth,
