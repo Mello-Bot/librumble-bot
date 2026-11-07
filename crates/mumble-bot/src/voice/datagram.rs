@@ -95,21 +95,34 @@ pub(super) mod memory {
 
     /// A switch that makes the pair drop every datagram, as a path that broke.
     #[derive(Debug, Clone, Default)]
-    pub(in crate::voice) struct Link(Arc<AtomicBool>);
+    pub(in crate::voice) struct Link {
+        cut: Arc<AtomicBool>,
+        recv_error: Arc<AtomicBool>,
+    }
 
     impl Link {
         /// Drops every datagram sent from now on, in both directions.
         pub(in crate::voice) fn cut(&self) {
-            self.0.store(true, Ordering::Relaxed);
+            self.cut.store(true, Ordering::Relaxed);
+        }
+
+        /// Makes the next receive on the task's end fail once with a host-unreachable error, as the kernel reports
+        /// an ICMP error on a connected socket. The datagram that wakes the receive is lost with it.
+        pub(in crate::voice) fn fail_next_recv(&self) {
+            self.recv_error.store(true, Ordering::Relaxed);
         }
 
         /// Delivers datagrams again.
         pub(in crate::voice) fn heal(&self) {
-            self.0.store(false, Ordering::Relaxed);
+            self.cut.store(false, Ordering::Relaxed);
         }
 
         fn is_cut(&self) -> bool {
-            self.0.load(Ordering::Relaxed)
+            self.cut.load(Ordering::Relaxed)
+        }
+
+        fn take_recv_error(&self) -> bool {
+            self.recv_error.swap(false, Ordering::Relaxed)
         }
     }
 
@@ -132,6 +145,9 @@ pub(super) mod memory {
                 .recv()
                 .await
                 .ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionReset))?;
+            if self.link.take_recv_error() {
+                return Err(io::Error::from(io::ErrorKind::HostUnreachable));
+            }
             let len = datagram.len().min(buffer.len());
             buffer[..len].copy_from_slice(&datagram[..len]);
             Ok(len)

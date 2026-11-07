@@ -355,6 +355,24 @@ async fn mid_connection_break_falls_back_and_recovers() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_transient_receive_error_does_not_stop_udp_from_recovering() {
+    // The server is known to be broken, so voice starts on the tunnel and needs two good pongs to return.
+    let mut rig = rig(true, 72_000);
+    // One datagram is lost with a host-unreachable error, as a firewall reload reports an ICMP message. The first
+    // tick answers two pings (the one of the connection start and its own): the first pong meets the error.
+    rig.server.peer.link.fail_next_recv();
+    rig.tick_at(5, true).await;
+    assert!(rig.broken(), "one good pong after the error");
+    rig.tick_at(10, true).await;
+    assert!(!rig.broken(), "the second good pong: UDP receiving survived the error");
+    let mut playback = rig.play(10).await;
+    playback.finished().await;
+    rig.settle().await;
+    assert_eq!(rig.udp_numbers().len(), 11, "voice is back on UDP");
+    rig.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn udp_pings_continue_while_on_tunnel() {
     let mut rig = rig(true, 72_000);
     for seconds in [5, 10, 15] {

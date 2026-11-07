@@ -23,6 +23,7 @@ use std::future::pending;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use mumble_client::codec::Bitrate;
@@ -54,6 +55,11 @@ const FRAME_10MS: u32 = 2;
 
 /// The audio target of voice meant for the channel: normal talking.
 const TARGET_NORMAL: u32 = 0;
+
+/// How long the UDP receive pauses after an error. Errors of a connected UDP socket are one-shot reports of ICMP
+/// messages (host or administratively prohibited, unreachable) and the socket keeps working, so receiving goes on;
+/// the pause only keeps an error that never clears from spinning.
+const RECV_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Room for the longest datagram the server sends; a longer one is cut and fails to decrypt.
 const DATAGRAM_BUFFER: usize = 2 * MAX_UDP_PACKET_SIZE;
@@ -99,12 +105,17 @@ struct UdpState {
     rx: Vec<u8>,
     /// Round trips of the UDP pings of this connection.
     rtt: Welford,
-    /// Cleared when the socket reported an error that is not a refusal: the policy then falls back by timeout.
-    receiving: bool,
+    /// Set when the socket reported an error: the next receive waits until then, so that an error that persists
+    /// costs one attempt per [`RECV_ERROR_BACKOFF`] instead of a busy loop.
+    retry_at: Option<Instant>,
 }
 
 impl UdpState {
+    /// Waits out the back-off after an error, then for the next datagram. Cancel-safe.
     async fn recv(&mut self) -> io::Result<usize> {
+        if let Some(until) = self.retry_at {
+            sleep_until(until).await;
+        }
         self.path.recv(&mut self.rx).await
     }
 }
@@ -200,7 +211,7 @@ impl VoiceTask {
                 known_broken: parts.known_broken,
                 rx: vec![0; DATAGRAM_BUFFER],
                 rtt: Welford::default(),
-                receiving: true,
+                retry_at: None,
             }
         });
         let transport = udp
@@ -294,7 +305,7 @@ impl VoiceTask {
             } => Wake::Tick,
             received = async {
                 match udp.as_mut() {
-                    Some(udp) if udp.receiving => udp.recv().await,
+                    Some(udp) => udp.recv().await,
                     _ => pending().await,
                 }
             } => Wake::Datagram(received),
@@ -433,15 +444,13 @@ impl VoiceTask {
     fn datagram(&mut self, received: io::Result<usize>) {
         let len = match received {
             Ok(len) => len,
-            // An ICMP port-unreachable answer to an earlier datagram; the policy finds out by the missing pongs.
-            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
-                debug!("the server refused a UDP datagram");
-                return;
-            }
+            // A one-shot report of an ICMP message about an earlier datagram (a refusal, a prohibition by a firewall,
+            // an unreachable host). The socket keeps working: the policy finds out about a path that is really
+            // gone by the missing pongs, and receiving goes on after a pause.
             Err(error) => {
-                warn!(%error, "the UDP socket failed; voice stays on its transport until the pongs stop");
+                debug!(%error, "the UDP socket reported an error; receiving goes on");
                 if let Some(udp) = self.udp.as_mut() {
-                    udp.receiving = false;
+                    udp.retry_at = Some(Instant::now() + RECV_ERROR_BACKOFF);
                 }
                 return;
             }
