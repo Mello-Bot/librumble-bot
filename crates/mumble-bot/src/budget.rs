@@ -373,7 +373,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_window_of_exactly_the_autoban_timeframe_would_exceed_the_threshold() {
-        // Negative control: the proof above is only meaningful if the old window fails it.
+        // Negative control: the proof above is only meaningful if a window of exactly 120 s fails it.
         let budget = ConnectionBudget::new(DEFAULT_MAX_ATTEMPTS, Duration::from_mins(2));
         let start = Instant::now();
         let mut at = Vec::new();
