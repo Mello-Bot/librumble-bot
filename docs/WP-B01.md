@@ -1010,7 +1010,7 @@ Run at `f904e05` with `CARGO_BUILD_JOBS=2` and `AWS_LC_SYS_USE_SYSTEM=0`, nothin
 | `cargo test -p mumble-bot-fake` | 186 passed, 0 failed, 0 doc tests |
 | `cargo test -p mumble-bot --lib --target x86_64-unknown-linux-musl` | the target was already listed by `rustup target list --installed`; 378 passed, 0 failed |
 
-Not run: the Murmur conformance tests (docker; green at CR2, 38 of 38 run plus the 39th, the ban control, run alone) and the live check (the owner's call).
+Not run: the Murmur conformance tests (docker; the CR2 log records 38 of 38 green; the file lists 39 ignored tests today, the difference is not explained in the CR2 entry) and the live check (the owner's call).
 
 ### Deferred items open at the end of WP-B01
 
