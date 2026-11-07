@@ -241,3 +241,96 @@ Plan: `docs/plans/WP-B01-librumble-bot.md` in the `near` repository (revision 5,
   `rejected_command_still_sends_its_barrier`; a zero-size budget failed both byte-budget tests; no `set_frame_limit`
   failed `the_frame_limit_follows_a_server_config`; no `ServerConfig` wait failed 4 connect tests; a guard that does
   not wipe failed 4 credential tests; no budget reservation failed 2 budget tests.
+
+## B8: actor core and `Bot` lifecycle
+
+- `actor/mod.rs`: `run` (the actor future), `Args`, `Request` (`Shutdown`; a test-only `Panic`), `Phase` (`Waiting`,
+  `Connecting`, `Connected`, `Stopped`), the publish routine, connect and retry handling, the stop guard.
+  `actor/live.rs`: `Live` (reader and writer in a `JoinSet`, the inbound channel, the ping FIFO, the keep-alive
+  clock), batch processing, liveness, teardown. `bot.rs`: `Bot`, `ConnectionStatus`, `spawn`/`spawn_with`/`connect`/
+  `connect_with`, `status`, `wait_connected`, `state`, `watch_state`, `subscribe`, `stats`, `shutdown`. `event.rs`:
+  `Event`, `EventEnvelope`, `Events`, `EventsError`, `DisconnectReason`. `actor/commands.rs` stays empty (B10).
+- The actor loop is `step` per phase: each step takes the `Live` out of the phase, runs one `select!` whose arms only
+  produce a small event value, then handles the value with plain `&mut self` code. No borrow of a future outlives the
+  `select!`, and a panic leaves the phase `Stopped`, which the drop guard also publishes.
+- Publication (`Actor::publish`): sequence numbers are assigned, then the snapshot (`seq` of the batch's last event) is
+  published, then the events are broadcast. Every batch with events publishes a snapshot, also text-only batches, so
+  `ServerState::seq` always covers the events a subscriber has received. `Connected` publishes its snapshot, then the
+  status, then the event; what the server sent between `ServerSync` and `ServerConfig` is applied to the initial state
+  without events.
+- Batches: a batch ends at a pong, after 64 messages, at the end of the connection, or when the channel is empty;
+  `Written`/`Rejected` reports go to the FIFO, messages to the state and the front matcher. A pong that matches a later
+  entry (the server answers out of order) ends the connection with `DisconnectReason::CorrelationLost`; a pong with an
+  unknown timestamp is ignored. Any pong resets the unanswered-keepalive count.
+- Keep-alive: `interval_at(now + ping_interval)` with `MissedTickBehavior::Delay`; a tick that finds
+  `max_in_flight_pings` keep-alives unanswered since the last pong ends the connection (`LivenessTimeout`) instead of
+  pinging, so four unanswered pings are followed by the disconnect at the fifth tick (25 s). A ping the full control
+  lane refuses is counted but not queued in the FIFO. The ping statistics are `PingStats::default()` until the voice
+  task feeds them (B15).
+- Reconnection: `attempt` counts the attempts since the last stable connection (it resets with the backoff);
+  `Event::Connecting`/`ConnectFailed`, `ConnectionStatus::Connecting`/`Waiting`; `RejectPolicy` as specified
+  (configuration rejects: `SlowRetry` waits `max_delay`, `Retry` uses the normal backoff, `Stop` ends the bot;
+  transient rejects always use the normal backoff). `ReconnectPolicy::enabled == false` ends the bot at the first
+  failure or loss. `Bot::connect` makes the first attempt final: `ConnectFailed` carries `retry_in: None`, the error is
+  returned and the bot stops. `reconnects` in `BotStats` counts attempts that follow a wait. An own removal (kick or
+  ban) tears the connection down at once with `DisconnectReason::Kicked`, without waiting for the server's close.
+- Shutdown (`Request::Shutdown`, or the last `Bot` handle dropped: the request channel closes): while connecting it
+  aborts the establish task (the credentials guard wipes the secrets); while waiting it stops at once; while connected
+  it sets a drain deadline of `shutdown_drain`, ends when the FIFO holds no command or the deadline passes, then sends
+  `WriterJob::Close`, waits (bounded by `shutdown_drain`) for the writer to flush and close, aborts the tasks and emits
+  `Disconnected { Shutdown }`. `Bot::shutdown` returns when the status is `Stopped`.
+- Dead-code allows removed from `connect`, `backoff`, `io/*` and `state/*`, and narrowed in `correlate` and the writer
+  to item-level `expect`s for what the command pipeline (B10) and the voice task (B14) use.
+- Choices where the plan was silent or differs:
+  - `ConnectError::Config(ConfigError)` is a new variant (`connect.rs`, B7's file): the plan gives
+    `Bot::connect_with` the error type `ConnectError` but a configuration can be invalid; `spawn` returns
+    `ConfigError` as planned.
+  - `PingFifo::has_commands()` is a new method (`correlate.rs`, B5's file, with a test): the shutdown drain waits for
+    commands only, not for keep-alives in flight.
+  - The initial status is `Connecting { attempt: 1 }` and the `Events` returned by `spawn`/`connect` are created
+    before the actor starts, so they hold `Connecting` and everything after it.
+  - `Request` has no `Command` variant yet; B10 adds it with `actor/commands.rs`.
+  - No connection span child per task beyond `connection{seq}` on the reader and writer tasks.
+- Tests: `tests/lifecycle.rs` (36 tests over `tests/support/mod.rs`, whose `FakeConnector` charges the connection
+  budget like the TCP connector and can inject failures) and 3 unit tests in `bot.rs` (panic publishes `Stopped`
+  while connected and while connecting, `Debug`). Plan names covered: `connect_publishes_snapshot_and_connected_event`,
+  `connected_waits_for_server_config`, `connect_returns_rejected`, `spawn_retries_with_backoff_and_equal_jitter_bounds`,
+  `backoff_resets_after_stable_connection`, `config_reject_retries_at_max_delay`, `reject_policy_stop_stops`,
+  `reconnect_storm_respects_attempt_budget`, `four_unanswered_keepalives_disconnect_at_fifth_tick`,
+  `any_pong_resets_in_flight_count`, `keepalive_every_five_seconds`, `sessions_unchanged_across_bot_reconnect`,
+  `shutdown_drains_then_closes`, `drop_last_handle_shuts_down`, `actor_panic_publishes_stopped`,
+  `event_never_ahead_of_snapshot` (plus `snapshot_is_published_before_the_event_is_broadcast`),
+  `events_seq_and_snapshot_seq_align`, `lagged_subscriber_gets_lagged_then_continues`,
+  `malformed_frame_tears_down_within_budget`. Extra: negative control of the storm (no budget is banned), policy
+  `Retry`, transient reject under `Stop`, disabled reconnect, kick, correlation lost, unknown pong, shutdown while
+  waiting and while connecting, cancelled `connect`, invalid configuration, `spawn` without a runtime, RTT counting.
+  `cargo test -p mumble-bot`: whole crate green (240 unit, 4 + 2 + 36 integration); clippy `--all-targets -D warnings`,
+  `fmt --check` and `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps` clean.
+- Not done here, because they need commands (B10) or are covered elsewhere: `commands_when_disconnected_fail_fast`,
+  `command_for_absent_session_is_user_not_present`, `command_for_absent_channel_is_channel_not_present`,
+  `in_flight_command_lost_reports_written`, `queued_command_lost_reports_not_written`,
+  `barrier_pings_do_not_count_towards_liveness`, the drain of commands in `shutdown_drains_then_closes` (B10); the
+  blackholed-address, `handshake_bounded_by_ping_budget`, `budget_counts_every_address_attempt`, credentials,
+  frame-limit and byte-budget tests live at the `connect`/`io` level (B7, B13).
+- Findings for the owner or the orchestrator:
+  - **Budget window versus Murmur's autoban.** Murmur keeps an attempt in its count up to and including the
+    timeframe (`<=`), and the fake does the same. `ConnectionBudget` frees a slot exactly one window after the
+    attempt, so a burst of 8 followed by a burst of 8 one window later overlaps the server's count (16 > 10) and the
+    fake bans the host: the storm test failed with the default `new(8, 120 s)` for that reason. Network jitter makes
+    the overlap real in production too. The storm test therefore uses a window of 130 s; the default
+    (`process_default`, 120 s) should carry a margin of the same kind (a window above the timeframe, or a strict
+    boundary plus margin). The change is B4's file and a small design choice, so it is left to the orchestrator.
+  - A keep-alive that is never answered stays in the FIFO; if a later ping is answered, the pong "matches a later
+    entry" and ends the connection with `CorrelationLost`, as the plan prescribes for a server that does not answer in
+    order. A server that is slow but in order (answers 1, 2, 3 and then 4) is fine, and each pong resets the
+    liveness count.
+  - The `rt-multi-thread` feature of tokio is not in D17, so `event_never_ahead_of_snapshot` runs on the paused
+    single-thread runtime. The publish-before-broadcast order is checked by a probe waker that reads the snapshot at
+    the moment the broadcast wakes it (deterministic, fails when the order is swapped).
+  - Mutations in `cargo test -p mumble-bot --test lifecycle` and the lib tests detect (each on a scratch copy, one at a
+    time): broadcast before snapshot (probe test), `>` instead of `>=` in the liveness check (2 tests), no pong reset
+    (2), `Stop` ignored (1), no abort of the connecting task on shutdown (2), own removal ignored (1), no backoff
+    reset (1), `stopping` not set (shutdown hangs: caught by the 5-minute bound of `stop`), no stop guard (1),
+    early messages not applied (1), `enabled` ignored (1), keep-alive clock started at half an interval (3).
+    A scratch copy must not share `CARGO_TARGET_DIR` with the real tree: the build metadata of a path package does not
+    include its location, so the two collide.
