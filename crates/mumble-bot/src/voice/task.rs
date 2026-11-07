@@ -523,25 +523,26 @@ impl VoiceTask {
             let _ = reply.send(Err(PlayError::VoiceUnavailable(reason)));
             return;
         }
+        let shared = Arc::new(PlaybackShared::new(gain));
+        let (end_tx, end_rx) = watch::channel(None);
+        // The reply goes first: a caller that dropped the future leaves the playback in progress untouched, so the
+        // command has either its whole effect or none.
+        if reply.send(Ok(Playback::new(Arc::clone(&shared), end_rx))).is_err() {
+            return;
+        }
         if let Some(previous) = self.active.take() {
             // The new playback continues the same talk spurt: no terminator in between.
             self.finish(&previous, PlaybackEnd::Replaced, false);
         }
-        let shared = Arc::new(PlaybackShared::new(gain));
-        let (end_tx, end_rx) = watch::channel(None);
         let source = source::spawn(source, self.channels);
         self.active = Some(Active {
-            shared: Arc::clone(&shared),
+            shared,
             end: EndGuard::new(end_tx),
             source,
             head: None,
             pacer: None,
             empty_ticks: 0,
         });
-        if reply.send(Ok(Playback::new(shared, end_rx))).is_err() {
-            // The caller dropped the future: nobody can ever hold the handle, so nothing is played.
-            self.active = None;
-        }
     }
 
     /// The source delivered its first item: the schedule starts now.

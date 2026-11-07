@@ -17,7 +17,9 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use super::datagram::memory::MemoryPeer;
 use super::datagram::memory_pair;
-use super::{ConnectionVoice, Gain, PlayRequest, Playback, VoiceCommand, VoiceLink, VoiceToActor, start_with_path};
+use super::{
+    ConnectionVoice, Gain, PlayRequest, Playback, PlaybackEnd, VoiceCommand, VoiceLink, VoiceToActor, start_with_path,
+};
 use crate::config::{AudioChannels, UdpMode};
 use crate::io::VoiceJob;
 use crate::stats::{CryptCounters, StatsAtomics};
@@ -369,6 +371,31 @@ async fn a_transient_receive_error_does_not_stop_udp_from_recovering() {
     playback.finished().await;
     rig.settle().await;
     assert_eq!(rig.udp_numbers().len(), 11, "voice is back on UDP");
+    rig.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_play_whose_caller_is_gone_leaves_the_running_playback_alone() {
+    let rig = rig(false, 72_000);
+    let mut first = rig.play(100).await;
+    sleep(Duration::from_millis(500)).await;
+    // The caller of a second play stopped waiting before the task handled the request.
+    let (reply, answer) = oneshot::channel();
+    drop(answer);
+    let request = PlayRequest {
+        source: Box::new(pcm(10)),
+        gain: Gain::UNITY,
+        reply,
+    };
+    rig.commands.send(VoiceCommand::Play(Box::new(request))).await.unwrap();
+    rig.settle().await;
+    assert!(
+        timeout(Duration::from_millis(1), first.finished()).await.is_err(),
+        "the first playback is still running"
+    );
+    let end = first.finished().await;
+    assert!(matches!(end, PlaybackEnd::SourceEnded), "{end:?}");
+    assert!(first.frames_sent() >= 100, "it played to its end");
     rig.shutdown().await;
 }
 
