@@ -867,7 +867,7 @@ fails on a scratch copy with the port in the key.
 - Residual allocations: librumble's `encode_audio_frame`, `encode_ping` and `decrypt` allocate per datagram (the accepted residual of the plan,
   m-10); this crate allocates nothing per packet on the UDP path (reused receive buffer, no per-datagram `Vec`).
 - Tests: `voice::udp` 13 (policy and resync rule), `voice::datagram` 5 (loopback round trip, only the server is heard, family match incl. IPv4-mapped,
-  oversized datagram, memory link), `voice::udp_tests` 17 on the voice task under paused time (`udp_used_from_the_start`, `no_fallback_within_15s_grace`,
+  oversized datagram, memory link), `voice::udp_tests` 15 on the voice task under paused time (`udp_used_from_the_start`, `no_fallback_within_15s_grace`,
   `falls_back_after_15s_without_good_pong_at_start`, `mid_connection_break_falls_back_and_recovers`, `udp_pings_continue_while_on_tunnel`,
   `single_pong_on_lossy_path_does_not_switch_back`, `mismatched_pong_resets_consecutive_good`,
   `known_broken_server_starts_on_tunnel_after_reconnect_and_recovers`, `known_broken_is_not_persisted`, `bitrate_recomputed_on_transport_switch`,
