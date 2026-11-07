@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
@@ -157,6 +158,11 @@ async fn read(root: &Path, hash: &BlobHash) -> Option<Arc<[u8]>> {
     }
     .await;
     match found {
+        // No blob is empty (an empty field is announced as such), so an empty file is what a crash left behind.
+        Ok(bytes) if bytes.is_empty() => {
+            warn!(?hash, "a cached blob is empty, fetching it again");
+            None
+        }
         Ok(bytes) => Some(Arc::from(bytes)),
         Err(error) => {
             if error.kind() != std::io::ErrorKind::NotFound {
@@ -182,8 +188,17 @@ async fn write(root: &Path, hash: &BlobHash, content: &[u8]) {
     ));
     let stored = async {
         tokio::fs::create_dir_all(dir).await?;
-        tokio::fs::write(&temp, content).await?;
-        tokio::fs::rename(&temp, &path).await
+        let mut file = tokio::fs::File::create(&temp).await?;
+        file.write_all(content).await?;
+        // The data reaches the disk before the name does, so that a crash cannot leave a renamed empty file.
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::rename(&temp, &path).await?;
+        // Makes the rename durable; the content is already safe, so a failure here is not an error.
+        if let Ok(directory) = tokio::fs::File::open(dir).await {
+            let _ = directory.sync_all().await;
+        }
+        Ok::<(), std::io::Error>(())
     }
     .await;
     match stored {
@@ -298,6 +313,21 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["aabb"], "no temporary file is left behind");
+    }
+
+    #[tokio::test]
+    async fn an_empty_blob_file_is_a_miss_and_is_replaced_by_a_write() {
+        let dir = temp_dir("empty");
+        let store = BlobStore::spawn(&dir, &server("mumble.example.org", 64738), Arc::default());
+        let shard = dir.join("mumble.example.org_64738").join("ab");
+        std::fs::create_dir_all(&shard).unwrap();
+        std::fs::write(shard.join("abcd"), b"").unwrap();
+        assert!(read_back(&store, hash(&[0xab, 0xcd])).await.is_none());
+        store.write(hash(&[0xab, 0xcd]), Arc::from(vec![4_u8, 2]));
+        assert_eq!(
+            read_back(&store, hash(&[0xab, 0xcd])).await.as_deref(),
+            Some(&[4_u8, 2][..])
+        );
     }
 
     #[tokio::test]
