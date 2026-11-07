@@ -931,3 +931,50 @@ fails on a scratch copy with the port in the key.
   35 ignored conformance, 18 + 4 + 2 + 54 + 25 + 33 + 32 + 17 + 4 integration/transcripts) and `cargo test -p mumble-bot-fake` (185) green. `Cargo.lock`
   unchanged, so no `cargo deny`.
 - Not verified on Murmur: the two raw receive scenarios and the sender numbering (CR2). Not done: decoded receive, `forget_sender` (no decoder exists).
+
+## CR2: conformance gate 2 (Murmur v1.5.939-0)
+
+- Server: the same image as CR1 (`docker.io/mumblevoip/mumble-server:v1.5.939-0`, index digest `sha256:2373aaf071dfcea95b0d45bc2ddf6c10318674a313a7e4816e826e9ba4bca942`, present locally as
+  `mirror.gcr.io/mumblevoip/mumble-server@sha256:2373...`); it announces `Murmur 1.5.939 running on Linux: Ubuntu 24.04.5 LTS`. One disposable container per run, TCP and UDP published on `127.0.0.1`
+  only, a throw-away `MUMBLE_SUPERUSER_PASSWORD` generated at run time and removed with the container at the end, `MUMBLE_CONFIG_REMEMBERCHANNEL=false`, prepared by
+  `examples/conformance_setup.rs`; the container was restarted before every test process (see the harness findings). Nothing else was pulled.
+- Results, all on Murmur: the five voice scenarios (`tunnel_voice_is_relayed`, `stopped_playback_ends_with_a_terminator`, `udp_voice_is_relayed`, `raw_receive_over_the_tunnel`,
+  `raw_receive_over_udp`) and `invalid_utf8_text_does_not_disconnect` passed on the first run, unchanged; new: `reconnect_storm_respects_attempt_budget` (12 bots, a cut every 10 s
+  for five minutes), its control `reconnect_storm_without_a_budget_is_banned`, `udp_outage_below_the_grace_period_is_repaired` (8 s) and
+  `udp_outage_beyond_the_grace_period_is_repaired` (22 s). Then the whole `--ignored` list (38 tests) was run twice: once with `MUMBLE_BOT_RECORD=1` (all 29 transcripts re-recorded in
+  the M-5 format) and once comparing against the committed text: 38 of 38 green both times, no transcript changed between the two runs, no `Global ban` in the server log
+  of either run. A full run takes about 25 minutes (CR1's 13 plus the storm and the outages). The control storm was run last, alone, on a fresh container.
+- Transcripts: the content of every message is identical to CR1's recording; the only differences are the `-- barrier` markers and, in `handshake_burst`, the new `ServerSync` fields
+  (`max_bandwidth=558000`, the image's welcome text `<br />Welcome to this server, running the official Mumble Docker image.<br />Enjoy your stay!<br />`). The old-format path of the
+  checker is removed: a transcript is always compared whole.
+- Divergences of the fake from Murmur, each a fix with evidence in its commit body:
+  1. **Posted effects come after the barrier** (`5285bac`). Murmur sends the actor-less second `UserRemove` of a kick or ban, and the `ChannelRemove` of an emptied temporary channel,
+     behind the barrier's pong, because the socket close and the removal are handled after the frames already read. The fake ran them inside the window unless `async_effects` was
+     set; it is now the default (`async_effects(false)` keeps the synchronous model). Five tests fail on the old default against the re-recorded transcripts (`kick_applied`,
+     `ban_applied`, `channel_ids_follow_the_highest_stored_id`, `temporary_channel_create_moves_the_creator_in`, and the new kick-barrier unit test). The M-5 question ("is the second
+     `UserRemove` after the barrier?") is answered: yes.
+  2. **`ServerSync.max_bandwidth`** (`c2be16c`): 558000, Murmur's own default, not the 72000 of pre-1.4 servers. **Rendering** of `max_bandwidth` and `welcome_text` in transcripts
+     (`baba900`, the item deferred by the review fixes).
+- Bot-side divergences: none. Murmur's behaviour in every scenario is what the bot expects.
+- Facts settled:
+  - **D9, session numbering**: confirmed. A tunnelled and a UDP packet carry the speaker's session as the server numbers it; the raw receivers assert it for both paths.
+  - **Opus**: stereo packets (`packet_channels == 2`) and the terminator (one packet flagged, the last thing said, also after `stop()`) arrive on Murmur as sent, 25 frames plus the
+    terminator, frame numbers `0, 2, 4, ...` over the tunnel and over UDP; Murmur relays them to a tunnel listener and, once its datagrams are known, to a UDP receiver.
+  - **Invalid UTF-8**: confirmed. Murmur forwards a text with invalid UTF-8 verbatim; the bot repairs it (`h\u{fffd}\u{fffd}`), counts one repaired decode and keeps its connection.
+  - **Nonce after a UDP outage**: observable with a UDP relay (the test drops both directions while the bot speaks). After 8 s (more than 256 lost datagrams, past the one-byte
+    window of the IV) and after 22 s (the bot falls back to the tunnel after 15 s, then returns), Murmur logs `Requesting crypt-nonce resync`, the bot answers, UDP pings are answered
+    again (three new pongs within 12 s and 18 s of the heal) and voice played afterwards reaches a listener, with no reconnect. The path that rested on the fake crypt peer is confirmed.
+  - **Budget and autoban**: confirmed. 12 bots reconnecting through `process_default()` for five minutes stayed under 8 connections in any 120 s window and were never refused; the same
+    storm without a budget was refused 76 times within a minute, so the test discriminates.
+  - **Still unverified**: `HTMLFilter` for texts between the plain and the image limit, remembered channels (switched off by the container), whisper and shout contexts
+    (`VoicePacket::context` is 0 in every scenario), a raw receiver whose first packet races its own `UserJoined`.
+- Harness findings (test code, no bot or fake fault):
+  - The connection budget is per process while Murmur counts per source address: a second test process started within 130 s of another (here the storm run, 98 s after a run
+    with 14 connections) can exceed 10 connections within 120 s and be banned; the ban lasts 300 s and the bots' retries at the budget rate do not lift it. Restart the container between
+    runs. The module docs say so.
+  - The raw `Listener` never pinged, so Murmur dropped it after 30 s of silence (`Timeout` in the server log) and the 22 s outage test heard nothing afterwards. It pings every 5 s now.
+  - The storm's own cut of a connection that is still in its handshake is a failed attempt by design; the test separates those from refusals.
+- Commits: `5285bac` fix(fake) effects behind the barrier, `c2be16c` fix(fake) bandwidth default, `baba900` feat(fake) ServerSync rendering, `0ef3c76` test(bot) transcripts
+  re-recorded and the old-format path removed, `46dc291` test(bot) storm, control and outage tests.
+- Gate: `cargo fmt --check`, `cargo clippy -p mumble-bot -p mumble-bot-fake --all-targets -- -D warnings`, rustdoc with `-D warnings`, whole `cargo test -p mumble-bot` (378 unit, 18 +
+  39 ignored conformance + 4 + 2 + 54 + 25 + 31 transcripts + 32 + 17 + 4 integration) and `cargo test -p mumble-bot-fake` (186) green. `Cargo.lock` unchanged.
