@@ -194,8 +194,8 @@ Voice falls back to the tunnel at the first keep-alive tick (5 s apart) that fin
 returns to UDP after two consecutive pongs; up to 20 s of voice (15 s plus one tick) can be lost on a path that is
 broken from the start or breaks mid-connection. A path whose round trip is longer than the 5 s tick never recovers
 UDP, because a ping still unanswered at the next tick resets the count of consecutive pongs; such a path is useless for
-voice anyway. A crypt-nonce resync after a longer outage is answered automatically. `UdpMode::TunnelOnly` never opens a UDP socket. A transport
-without a server address (an in-memory connector) has no UDP path.
+voice anyway. A crypt-nonce resync after a longer outage is answered automatically. `UdpMode::TunnelOnly` never opens a
+UDP socket. A transport without a server address (an in-memory connector) has no UDP path.
 
 ### The connection budget
 
