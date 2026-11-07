@@ -71,3 +71,81 @@ mod transcript_matches_murmur {
         record::check("handshake_burst", &backend.transcript(true).await);
     }
 }
+
+/// The placement of messages relative to a command's barrier is part of the text.
+mod barrier_markers {
+    use std::time::Duration;
+
+    use super::*;
+    use scenarios::Role;
+    use scenarios::record::{BARRIER, comparable, without_barriers};
+
+    fn section<'a>(text: &'a str, label: &str) -> Vec<&'a str> {
+        text.lines()
+            .skip_while(|line| *line != format!("## {label}"))
+            .skip(1)
+            .take_while(|line| !line.starts_with("## "))
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_marker_follows_the_echo_of_each_command_and_keepalives_have_none() {
+        let backend = FakeBackend::new();
+        let admin = backend.bot(Role::Privileged).await;
+        // Several keepalive pings go out and come back before the command.
+        tokio::time::sleep(Duration::from_secs(17)).await;
+        admin.bot.set_self_mute(true).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(17)).await;
+        admin.bot.set_self_mute(false).await.unwrap();
+        let text = backend.transcript(false).await;
+        let lines = section(&text, "admin1");
+        assert_eq!(
+            lines,
+            [
+                "UserState session=admin1 actor=admin1 self_mute=true",
+                BARRIER,
+                "UserState session=admin1 actor=admin1 self_mute=false self_deaf=false",
+                BARRIER
+            ],
+            "{text}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_actor_less_second_removal_of_a_kick_is_placed_by_the_markers() {
+        // Where the fake puts it relative to the barrier is what CR2 compares with Murmur.
+        let backend = FakeBackend::new();
+        user::kick_applied(&backend).await;
+        let text = backend.transcript(false).await;
+        let admin = section(&text, "admin1");
+        let barrier = admin.iter().position(|line| *line == BARRIER).expect("a barrier");
+        let removals: Vec<usize> = admin
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.starts_with("UserRemove"))
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(removals.len(), 2, "{text}");
+        assert!(
+            removals[0] < barrier,
+            "the kick's own echo is inside its window: {text}"
+        );
+    }
+
+    #[test]
+    fn a_transcript_without_markers_is_compared_without_the_markers_of_the_run() {
+        let run = format!("## a\nx\n{BARRIER}\ny\n{BARRIER}\n");
+        assert_eq!(comparable("## a\nx\ny\n", &run), "## a\nx\ny\n");
+        assert_eq!(without_barriers(&run), "## a\nx\ny\n");
+    }
+
+    #[test]
+    fn a_transcript_with_markers_is_compared_with_them() {
+        let committed = format!("## a\nx\n{BARRIER}\ny\n");
+        let same = format!("## a\nx\n{BARRIER}\ny\n");
+        assert_eq!(comparable(&committed, &same), committed);
+        // The message `y` moved in front of the barrier: no longer equal.
+        let moved = format!("## a\nx\ny\n{BARRIER}\n");
+        assert_ne!(comparable(&committed, &moved), committed);
+    }
+}
