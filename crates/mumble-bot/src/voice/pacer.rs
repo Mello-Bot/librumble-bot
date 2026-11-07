@@ -4,8 +4,6 @@
 //! are absolute (`origin + n × 20 ms`), so the time a tick takes to run does not accumulate as drift. A stall of
 //! more than 100 ms resynchronises the schedule to the present instead of sending a burst to catch up.
 
-#![allow(dead_code, reason = "wired into the actor and the voice task by later tasks")]
-
 use std::time::Duration;
 
 use tokio::time::Instant;

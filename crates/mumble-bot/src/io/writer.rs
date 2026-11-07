@@ -1,8 +1,10 @@
 //! The writer task: sends commands, each followed by its barrier ping, and voice tunnel frames.
 use std::sync::Arc;
 
+use bytes::Bytes;
 use mumble_client::connection::{ConnectionWriter, SendError};
 use mumble_client::message::MessageError;
+use mumble_client::mumble_proto::tcp::CryptSetup;
 use mumble_client::ping::PingStats;
 use mumble_client::tcp::{FramingError, MessageType};
 use tokio::io::AsyncWrite;
@@ -18,7 +20,10 @@ pub(crate) enum WriterJob {
     Command { message: Box<Wire>, barrier: u64 },
     /// Sends a keepalive ping.
     Ping { timestamp: u64, stats: PingStats },
-    /// Flushes and shuts the write side down (`close_notify` on TLS), then ends the writer.
+    /// Sends a `CryptSetup` (a decrypt-IV reply or a resync request of the voice task).
+    CryptSetup(Box<CryptSetup>),
+    /// Writes what the voice lane holds, then flushes and shuts the write side down (`close_notify` on TLS), and
+    /// ends the writer.
     Close,
 }
 
@@ -26,8 +31,7 @@ pub(crate) enum WriterJob {
 #[derive(Debug)]
 pub(crate) enum VoiceJob {
     /// A plaintext UDP-format packet to tunnel through the TCP connection.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the voice task sends it"))]
-    Tunnel(Vec<u8>),
+    Tunnel(Bytes),
 }
 
 /// Why the writer ended.
@@ -124,7 +128,18 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                             return send_failure(error);
                         }
                     }
+                    WriterJob::CryptSetup(message) => {
+                        if let Err(error) = writer.send_raw(MessageType::CryptSetup, &*message).await {
+                            return send_failure(error);
+                        }
+                    }
                     WriterJob::Close => {
+                        // The voice lane holds at most a few frames; the last of them may be a terminator.
+                        while let Ok(VoiceJob::Tunnel(payload)) = voice.try_recv() {
+                            if let Err(error) = send_tunnel(writer, &payload).await {
+                                return error;
+                            }
+                        }
                         return match writer.shutdown().await {
                             Ok(()) => WriterEnd::Closed,
                             Err(error) => error.into(),
@@ -135,16 +150,22 @@ async fn write_loop<W: AsyncWrite + Unpin>(
             job = voice.recv(), if voice_open => {
                 match job {
                     Some(VoiceJob::Tunnel(payload)) => {
-                        match writer.send_udp_tunnel(&payload).await {
-                            // A tunnel payload above the protocol maximum is dropped; the connection is intact.
-                            Ok(()) | Err(SendError::Rejected(_)) => {}
-                            Err(error) => return send_failure(error),
+                        if let Err(error) = send_tunnel(writer, &payload).await {
+                            return error;
                         }
                     }
                     None => voice_open = false,
                 }
             }
         }
+    }
+}
+
+/// Writes one tunnel payload. A payload above the protocol maximum is dropped; the connection is intact.
+async fn send_tunnel<W: AsyncWrite + Unpin>(writer: &mut ConnectionWriter<W>, payload: &[u8]) -> Result<(), WriterEnd> {
+    match writer.send_udp_tunnel(payload).await {
+        Ok(()) | Err(SendError::Rejected(_)) => Ok(()),
+        Err(error) => Err(send_failure(error)),
     }
 }
 
@@ -308,7 +329,10 @@ mod tests {
         let (voice, voice_rx) = mpsc::channel(16);
         let (inbound_tx, mut inbound) = mpsc::channel(64);
         // Everything is queued before the writer starts, so the lanes compete.
-        voice.send(VoiceJob::Tunnel(vec![1, 2, 3])).await.unwrap();
+        voice
+            .send(VoiceJob::Tunnel(Bytes::from_static(&[1, 2, 3])))
+            .await
+            .unwrap();
         for n in 1..=3u64 {
             control
                 .send(WriterJob::Command {
@@ -349,6 +373,51 @@ mod tests {
         ));
         settle().await;
         assert!(rig.server.is_closed(rig.conn), "the server read the end of the stream");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_writes_what_the_voice_lane_holds_first() {
+        // A terminator queued just before the shutdown must reach the server although the control lane goes first.
+        let server = FakeServer::new();
+        let (conn, connection) = login(&server, FrameLimit::PROTOCOL_MAX).await;
+        let (_reader, writer) = connection.into_split();
+        let (control, control_rx) = mpsc::channel(8);
+        let (voice, voice_rx) = mpsc::channel(16);
+        let (inbound_tx, _inbound) = mpsc::channel(8);
+        voice
+            .send(VoiceJob::Tunnel(Bytes::from_static(&[1, 2, 3])))
+            .await
+            .unwrap();
+        voice.send(VoiceJob::Tunnel(Bytes::from_static(&[4, 5]))).await.unwrap();
+        control.send(WriterJob::Close).await.unwrap();
+        let task = tokio::spawn(run_writer(writer, control_rx, voice_rx, inbound_tx));
+        assert!(matches!(task.await.unwrap(), WriterEnd::Closed));
+        settle().await;
+        assert_eq!(after_login(&server, conn), ["tunnel 3", "tunnel 2"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_crypt_setup_job_is_sent_as_a_crypt_setup() {
+        let rig = rig(FakeServer::new(), 8).await;
+        let reply = CryptSetup {
+            client_nonce: Some(vec![9; 16]),
+            ..CryptSetup::default()
+        };
+        rig.control
+            .send(WriterJob::CryptSetup(Box::new(reply.clone())))
+            .await
+            .unwrap();
+        settle().await;
+        let sent: Vec<CryptSetup> = rig
+            .server
+            .received_messages(rig.conn)
+            .into_iter()
+            .filter_map(|message| match message {
+                Message::CryptSetup(setup) => Some(setup),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [reply]);
     }
 
     #[tokio::test(start_paused = true)]

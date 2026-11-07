@@ -25,6 +25,7 @@ use crate::io::{ByteBudget, Inbound, ReaderEnd, WriterEnd, WriterJob, run_reader
 use crate::ratelimit::BucketBound;
 use crate::state::{Change, Kicked};
 use crate::stats::StatsAtomics;
+use crate::voice::{self, ConnectionVoice, PlayError, VoiceCommand, VoiceLink, VoiceToActor};
 
 /// Capacity of the channel from the reader and writer to the actor.
 const INBOUND_CAPACITY: usize = 256;
@@ -71,6 +72,8 @@ pub(super) struct Live {
     blob_reads: mpsc::Sender<BlobRead>,
     blob_results: mpsc::Receiver<BlobRead>,
     next_read: u64,
+    /// The voice of this connection.
+    pub(super) voice: VoiceLink,
 }
 
 impl Live {
@@ -81,17 +84,21 @@ impl Live {
         connection: ConnectionSeq,
         own: SessionId,
         stats: Arc<StatsAtomics>,
+        connection_voice: ConnectionVoice<'_>,
     ) -> Self {
         let (reader, writer) = link.into_split();
         let (inbound_tx, inbound) = mpsc::channel(INBOUND_CAPACITY);
         let (control, control_rx) = mpsc::channel(config.limits.lane_capacity);
-        // The voice lane stays closed until a voice task owns its sender.
-        let (_voice_tx, voice_rx) = mpsc::channel(VOICE_LANE_CAPACITY);
+        let (voice_tx, voice_rx) = mpsc::channel(VOICE_LANE_CAPACITY);
         let budget = ByteBudget::new(config.limits.inbound_bytes);
         let span = info_span!("connection", seq = connection.get());
         let mut tasks = JoinSet::new();
         let reader_inbound = inbound_tx.clone();
         let floor = config.limits.frame_limit;
+        let (voice, voice_task) = voice::start(config.voice.channels, connection_voice, voice_tx, Arc::clone(&stats));
+        if let Some(voice_task) = voice_task {
+            tasks.spawn(voice_task.run().instrument(span.clone()));
+        }
         tasks.spawn(
             async move {
                 run_reader(reader, reader_inbound, budget, floor, stats).await;
@@ -131,6 +138,7 @@ impl Live {
             blob_reads,
             blob_results,
             next_read: 0,
+            voice,
         }
     }
 
@@ -167,6 +175,7 @@ impl Live {
             blob_reads,
             blob_results,
             next_read: 0,
+            voice: VoiceLink::Unavailable(voice::VoiceUnavailable::NoCryptSetup),
         }
     }
 
@@ -204,6 +213,7 @@ enum LiveEvent {
     DrainElapsed,
     LimiterDue,
     BlobRead(Option<BlobRead>),
+    Voice(VoiceToActor),
 }
 
 impl Actor {
@@ -217,6 +227,7 @@ impl Actor {
             request = self.requests.recv(), if self.requests_open => LiveEvent::Request(request),
             item = live.inbound.recv() => LiveEvent::Inbound(item),
             read = live.blob_results.recv() => LiveEvent::BlobRead(read),
+            request = live.voice.recv() => LiveEvent::Voice(request),
             _ = live.keepalive.tick() => LiveEvent::Keepalive,
             Some(joined) = live.tasks.join_next() => LiveEvent::Task(joined),
             () = sleep_until(drain_deadline.unwrap_or_else(Instant::now)), if drain_deadline.is_some() => {
@@ -240,6 +251,12 @@ impl Actor {
             // The limiter's wake-up only needs the dispatch that follows every event.
             LiveEvent::Task(_) | LiveEvent::LimiterDue => Flow::Continue,
             LiveEvent::DrainElapsed => Flow::Teardown(DisconnectReason::Shutdown),
+            LiveEvent::Voice(VoiceToActor::SendCryptSetup(message)) => {
+                if let Err(error) = live.control.try_send(WriterJob::CryptSetup(message)) {
+                    debug!(%error, "a CryptSetup of the voice task was not queued");
+                }
+                Flow::Continue
+            }
             LiveEvent::BlobRead(read) => {
                 // The live connection holds a sender, so the channel stays open.
                 if let Some(read) = read {
@@ -268,6 +285,18 @@ impl Actor {
         for _ in 0..REQUEST_BATCH_LIMIT {
             match next {
                 Some(Request::Command { kind, reply }) => self.accept(live, kind, reply),
+                Some(Request::Play(request)) => {
+                    if live.closing.is_some() {
+                        let _ = request.reply.send(Err(PlayError::Terminated));
+                    } else {
+                        live.voice.play(*request);
+                    }
+                }
+                Some(Request::SetBandwidth { bits_per_second, reply }) => {
+                    self.bandwidth = bits_per_second;
+                    live.voice.notify(VoiceCommand::Bandwidth(bits_per_second));
+                    let _ = reply.send(());
+                }
                 Some(Request::Shutdown) => return self.begin_shutdown(live),
                 None => {
                     self.requests_open = false;
@@ -339,6 +368,7 @@ impl Actor {
                         pong = Some(ping.timestamp);
                         break;
                     }
+                    forward_to_voice(live, &message);
                     match self.state.apply(&message) {
                         Ok(changes) => {
                             self.keep_blobs(&changes);
@@ -429,6 +459,8 @@ impl Actor {
             _ => reason,
         };
         if matches!(reason, DisconnectReason::Shutdown) {
+            // The terminator of a playback in progress is queued before the writer closes.
+            live.voice.close(self.config.timeouts.shutdown_drain).await;
             self.close_gracefully(&mut live).await;
         }
         live.tasks.abort_all();
@@ -466,6 +498,19 @@ impl Actor {
                 Ok(Some(_)) => {}
             }
         }
+    }
+}
+
+/// Tells the voice task about the messages it cares for: `CryptSetup` and the server's bandwidth.
+fn forward_to_voice(live: &Live, message: &Message) {
+    match message {
+        Message::CryptSetup(setup) => live.voice.notify(VoiceCommand::CryptSetup(Box::new(setup.clone()))),
+        Message::ServerConfig(config) => {
+            if let Some(bandwidth) = config.max_bandwidth {
+                live.voice.notify(VoiceCommand::ServerBandwidth(Some(bandwidth)));
+            }
+        }
+        _ => {}
     }
 }
 

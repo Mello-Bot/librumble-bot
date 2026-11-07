@@ -6,7 +6,6 @@ mod writer;
 
 pub(crate) use inbound::{ByteBudget, Inbound};
 pub(crate) use reader::{ReaderEnd, adaptive_frame_limit, run_reader};
-#[expect(unused_imports, reason = "the voice task sends on this lane")]
 pub(crate) use writer::{VoiceJob, WriterEnd, WriterJob, run_writer};
 
 #[cfg(test)]

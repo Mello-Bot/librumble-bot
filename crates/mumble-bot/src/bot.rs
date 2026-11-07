@@ -8,6 +8,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use tokio::io::AsyncRead;
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{Instrument as _, info_span};
@@ -20,6 +21,7 @@ use crate::event::Events;
 use crate::ids::{ChannelId, ConnectionSeq, SessionId};
 use crate::state::{Channel, ServerState, User};
 use crate::stats::{BotStats, OutcomeKind, StatsAtomics};
+use crate::voice::{Gain, PlayError, PlayRequest, Playback};
 
 /// Where a bot stands in its connection cycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -490,6 +492,75 @@ impl Bot {
             ConnectionStatus::Stopped => Err(CommandError::Terminated),
             _ => Err(CommandError::NotConnected),
         }
+    }
+
+    // ---- voice ----------------------------------------------------------------------------------------------
+
+    /// Plays `pcm` into the channel the bot is in: signed 16-bit little-endian samples at 48 kHz, interleaved as
+    /// many channels as [`VoiceConfig::channels`](crate::config::VoiceConfig::channels) says. Returns once the
+    /// playback has started.
+    ///
+    /// The source is read one frame of 20 ms at a time as the frames are due, so a slow source delays the audio
+    /// instead of filling memory, and a live source (a pipe) plays as it arrives. The end of the source pads a
+    /// partial last frame with silence. A terminator frame ends every talk spurt (the end of the source, a stop, a
+    /// pause longer than 100 ms) so other clients stop showing the bot as talking.
+    ///
+    /// One playback runs at a time: a second call ends the first with [`PlaybackEnd::Replaced`](crate::voice::PlaybackEnd::Replaced). Dropping the
+    /// returned [`Playback`] does not stop it; the playback also ends with [`PlaybackEnd::Disconnected`](crate::voice::PlaybackEnd::Disconnected) when the
+    /// connection ends. Voice goes through the TCP tunnel.
+    ///
+    /// The server silently drops the audio of a user who is muted, suppressed or self-muted, and the bot does not
+    /// check: the playback runs, nobody hears it.
+    ///
+    /// # Errors
+    ///
+    /// [`PlayError::NotConnected`] while the bot is not connected, [`PlayError::VoiceUnavailable`] when this
+    /// connection cannot carry voice (see [`VoiceUnavailable`](crate::voice::VoiceUnavailable)), and
+    /// [`PlayError::Terminated`] when the bot has stopped.
+    pub async fn play<R>(&self, pcm: R, gain: Gain) -> Result<Playback, PlayError>
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+    {
+        let (reply, answer) = oneshot::channel();
+        let request = PlayRequest {
+            source: Box::new(pcm),
+            gain,
+            reply,
+        };
+        self.shared
+            .requests
+            .send(Request::Play(Box::new(request)))
+            .await
+            .map_err(|_| PlayError::Terminated)?;
+        match answer.await {
+            Ok(result) => result,
+            // The request was dropped unanswered: the connection ended, or the actor did.
+            Err(_) if matches!(self.status(), ConnectionStatus::Stopped) => Err(PlayError::Terminated),
+            Err(_) => Err(PlayError::NotConnected),
+        }
+    }
+
+    /// Sets the total bandwidth voice asks for, in bits per second, capped by the server's maximum.
+    ///
+    /// The Opus bitrate follows at once (the per-packet overhead is subtracted, see [`VoiceConfig::bandwidth`]) and
+    /// the value applies to later connections too. A value below what voice needs (22.8 kb/s over UDP, 27.6 kb/s
+    /// through the tunnel) ends a running playback with [`PlaybackEnd::BandwidthTooLow`](crate::voice::PlaybackEnd::BandwidthTooLow) and makes
+    /// [`Bot::play`] fail with [`VoiceUnavailable::BandwidthTooLow`](crate::voice::VoiceUnavailable::BandwidthTooLow)
+    /// until it is raised.
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::Terminated`] when the bot has stopped. The setting is stored while the bot is not connected.
+    ///
+    /// [`VoiceConfig::bandwidth`]: crate::config::VoiceConfig::bandwidth
+    pub async fn set_bandwidth(&self, bits_per_second: u32) -> Result<(), CommandError> {
+        let (reply, answer) = oneshot::channel();
+        self.shared
+            .requests
+            .send(Request::SetBandwidth { bits_per_second, reply })
+            .await
+            .map_err(|_| CommandError::Terminated)?;
+        answer.await.map_err(|_| CommandError::Terminated)
     }
 
     /// Shuts the bot down and waits until it has stopped. Idempotent.

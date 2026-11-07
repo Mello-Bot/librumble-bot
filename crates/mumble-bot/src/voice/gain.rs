@@ -27,7 +27,6 @@ impl Gain {
         clippy::cast_possible_truncation,
         reason = "the product is clamped to the i16 range first"
     )]
-    #[allow(dead_code, reason = "called by the playback source task of a later task")]
     pub(crate) fn apply(self, samples: &mut [i16]) {
         if self == Self::UNITY {
             return;

@@ -3,8 +3,6 @@
 //! The server charges every voice packet `20 + 8 + 4 + payload` bytes against the user's bandwidth, so the encoder's
 //! bitrate is the allowed bandwidth minus the per-packet overhead, which depends on the transport and the frame size.
 
-#![allow(dead_code, reason = "wired into the actor and the voice task by later tasks")]
-
 use mumble_client::voice::MAX_OPUS_PAYLOAD;
 
 /// The lowest Opus bitrate the bot asks for, in bits per second.
@@ -14,6 +12,7 @@ const MIN_OPUS_BITRATE: u32 = 8_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VoiceTransport {
     /// UDP datagrams.
+    #[cfg_attr(not(test), expect(dead_code, reason = "constructed by the UDP path"))]
     Udp,
     /// The TCP tunnel, whose frames carry 12 more bytes of header per packet.
     Tunnel,

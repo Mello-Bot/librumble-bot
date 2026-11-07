@@ -3,3 +3,4 @@
 pub use crate::command::{CommandError, InvalidArgument, NotApplied};
 pub use crate::config::ConfigError;
 pub use crate::identity::IdentityError;
+pub use crate::voice::{PlayError, VoiceUnavailable};

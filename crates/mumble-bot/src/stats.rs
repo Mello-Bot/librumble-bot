@@ -220,17 +220,14 @@ impl StatsAtomics {
         self.udp_rtt.store(rtt.summary());
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "fed by the voice task"))]
     pub(crate) fn add_voice_frames_sent(&self, frames: u64) {
         self.voice_frames_sent.fetch_add(frames, Ordering::Relaxed);
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "fed by the voice task"))]
     pub(crate) fn add_voice_frames_dropped(&self, frames: u64) {
         self.voice_frames_dropped.fetch_add(frames, Ordering::Relaxed);
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "fed by the voice task"))]
     pub(crate) fn add_voice_underrun(&self) {
         self.voice_underruns.fetch_add(1, Ordering::Relaxed);
     }

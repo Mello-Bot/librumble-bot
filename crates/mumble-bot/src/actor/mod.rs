@@ -11,6 +11,7 @@ mod live;
 use std::sync::Arc;
 use std::time::Duration;
 
+use mumble_client::message::Message;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
@@ -28,12 +29,20 @@ use crate::event::{Event, EventEnvelope};
 use crate::ids::{ConnectionSeq, SessionId};
 use crate::state::{ServerState, StateError, StateLimits, StateMut};
 use crate::stats::{StatsAtomics, Welford};
+use crate::voice::{ConnectionVoice, PlayError, PlayRequest};
 
 /// What a [`Bot`](crate::bot::Bot) handle asks of the actor.
 #[derive(Debug)]
 pub(crate) enum Request {
     /// Send a command and answer it through `reply`.
     Command { kind: CommandKind, reply: Reply },
+    /// Start a playback.
+    Play(Box<PlayRequest>),
+    /// Set the bandwidth voice asks for, now and on later connections.
+    SetBandwidth {
+        bits_per_second: u32,
+        reply: oneshot::Sender<()>,
+    },
     /// Stop: finish what is in flight, close the connection, end the actor.
     Shutdown,
     /// Makes the actor panic, to test that the status still ends in `Stopped`.
@@ -121,6 +130,8 @@ struct Actor {
     requests_open: bool,
     /// Set once a shutdown has begun, so that the end of the connection does not schedule a retry.
     stopping: bool,
+    /// The bandwidth voice asks for, in bits per second.
+    bandwidth: u32,
     /// Blob content by hash, across connections.
     blobs: BlobCache,
     /// The on-disk blob cache, when the configuration names a directory.
@@ -147,6 +158,7 @@ impl Actor {
             .map(|dir| BlobStore::spawn(dir, &config.server, Arc::clone(&stats)));
         Self {
             blobs: BlobCache::new(config.limits.blob_cache_bytes),
+            bandwidth: config.voice.bandwidth,
             store,
             backoff: Backoff::new(&config.reconnect),
             state: StateMut::disconnected(limits),
@@ -260,6 +272,14 @@ impl Actor {
                 // The caller may have stopped waiting.
                 let _ = reply.send(Err(CommandError::NotConnected));
             }
+            Some(Request::Play(request)) => {
+                // The caller may have stopped waiting.
+                let _ = request.reply.send(Err(PlayError::NotConnected));
+            }
+            Some(Request::SetBandwidth { bits_per_second, reply }) => {
+                self.bandwidth = bits_per_second;
+                let _ = reply.send(());
+            }
             Some(Request::Shutdown) | None => {
                 if let Phase::Connecting { task, .. } = &self.phase {
                     // The credentials guard inside the task wipes the secrets when the task is aborted.
@@ -300,6 +320,15 @@ impl Actor {
             udp_peer: _,
             server_config_seen,
         } = established;
+        // The last `ServerConfig` of the handshake overrides the bandwidth of `ServerSync`.
+        let server_bandwidth = early
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                Message::ServerConfig(config) => config.max_bandwidth,
+                _ => None,
+            })
+            .or(outcome.max_bandwidth);
         debug!(server_config_seen, early = early.len(), "handshake complete");
         let limits = StateLimits::from(&self.config.limits);
         let state = StateMut::from_handshake(&outcome, connection, limits).and_then(|mut state| {
@@ -319,12 +348,19 @@ impl Actor {
         };
         self.connection = connection;
         self.state = state;
+        let voice = ConnectionVoice {
+            requested_bandwidth: self.bandwidth,
+            server_bandwidth,
+            crypt_setup: outcome.crypt_setup.as_ref(),
+            server_version: outcome.server_version.as_ref(),
+        };
         let live = Live::start(
             link,
             &self.config,
             connection,
             SessionId(outcome.session),
             Arc::clone(&self.stats),
+            voice,
         );
         self.seq += 1;
         let snapshot = Arc::new(self.state.snapshot(self.seq));
