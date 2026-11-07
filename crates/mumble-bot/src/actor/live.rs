@@ -604,3 +604,90 @@ fn writer_reason(end: WriterEnd) -> DisconnectReason {
         WriterEnd::Detached => DisconnectReason::Protocol("the writer lost the actor".to_owned()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::time::Duration;
+
+    use mumble_client::mumble_proto::tcp::CryptSetup;
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::bot::ConnectionStatus;
+    use crate::budget::ConnectionBudget;
+    use crate::config::{BotConfig, ServerAddress};
+    use crate::connect::{ConnectError, Connector, Transport};
+    use crate::state::ServerState;
+
+    struct NeverConnects;
+
+    impl Connector for NeverConnects {
+        fn connect<'a>(
+            &'a self,
+            _server: &'a ServerAddress,
+            _budget: &'a ConnectionBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<Transport, ConnectError>> + Send + 'a>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// A shutdown takes `shutdown_drain` at most for the voice close and the writer close together, also when the
+    /// voice task never answers and the writer never ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_with_a_stuck_voice_task_and_writer_ends_at_one_deadline() {
+        let drain = Duration::from_secs(2);
+        let mut config = BotConfig::new("mumble.example.org", 64738, "alice");
+        config.timeouts.shutdown_drain = drain;
+        let config = Arc::new(config);
+        let (_request_tx, requests) = mpsc::channel(1);
+        let (status, _) = watch::channel(ConnectionStatus::Stopped);
+        let (state, _) = watch::channel(Arc::new(ServerState::disconnected(0)));
+        let (events, _) = tokio::sync::broadcast::channel(4);
+        let mut actor = Actor::new(super::super::Args {
+            config: Arc::clone(&config),
+            connector: Arc::new(NeverConnects),
+            requests,
+            status,
+            state,
+            events,
+            stats: Arc::new(StatsAtomics::default()),
+            voice_packets: None,
+            first: None,
+        });
+        actor.stopping = true;
+        // The writer's lane has room for the close request and is never read; the reader never ends.
+        let (control, _writer) = mpsc::channel(4);
+        let mut live = Live::detached(&config, SessionId(1), control);
+        let (_inbound_tx, inbound) = mpsc::channel(1);
+        live.inbound = inbound;
+        // The voice task is built but never run, so it never acknowledges the close.
+        let setup = CryptSetup {
+            key: Some(vec![1; 16]),
+            client_nonce: Some(vec![2; 16]),
+            server_nonce: Some(vec![3; 16]),
+        };
+        let (lane, _lane_rx) = mpsc::channel(4);
+        let (voice, _stuck) = voice::start(
+            crate::config::AudioChannels::Mono,
+            ConnectionVoice {
+                requested_bandwidth: 72_000,
+                server_bandwidth: None,
+                crypt_setup: Some(&setup),
+                server_version: None,
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
+                raw: None,
+            },
+            lane,
+            Arc::default(),
+            Arc::default(),
+        );
+        live.voice = voice;
+        let start = Instant::now();
+        actor.teardown(Box::new(live), DisconnectReason::Shutdown).await;
+        assert_eq!(start.elapsed(), drain, "one deadline for both steps");
+    }
+}

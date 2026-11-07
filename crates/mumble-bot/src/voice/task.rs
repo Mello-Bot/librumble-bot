@@ -1188,6 +1188,70 @@ mod tests {
         assert_eq!(&kinds[14..], ["crypt", "close"], "{kinds:?}");
     }
 
+    /// A link whose task never runs, with its command channel full: 14 ticks and two crypt setups.
+    fn full_link() -> (VoiceLink, VoiceTask) {
+        let setup = crypt_setup();
+        let (lane, _lane_rx) = mpsc::channel(4);
+        let (link, task) = start(
+            AudioChannels::Mono,
+            ConnectionVoice {
+                requested_bandwidth: 72_000,
+                server_bandwidth: None,
+                crypt_setup: Some(&setup),
+                server_version: None,
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
+                raw: None,
+            },
+            lane,
+            Arc::default(),
+            Arc::default(),
+        );
+        for _ in 0..40 {
+            link.notify(VoiceCommand::PingTick);
+        }
+        for _ in 0..4 {
+            link.notify_control(VoiceCommand::CryptSetup(Box::new(setup.clone())));
+        }
+        (link, task.expect("a voice task"))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_waits_for_a_slot_of_a_completely_full_channel() {
+        let (link, mut task) = full_link();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        // A slot frees up halfway to the deadline.
+        let freeing = async {
+            sleep(Duration::from_millis(500)).await;
+            assert!(task.commands.try_recv().is_ok());
+        };
+        tokio::join!(link.close(deadline), freeing);
+        let mut last = None;
+        while let Ok(command) = task.commands.try_recv() {
+            last = Some(command);
+        }
+        assert!(matches!(last, Some(VoiceCommand::Close { .. })), "{last:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_gives_up_at_the_deadline_when_no_slot_frees_up() {
+        let (link, mut task) = full_link();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        link.close(deadline).await;
+        assert_eq!(
+            Instant::now(),
+            deadline,
+            "the wait for a slot lasted until the deadline"
+        );
+        while let Ok(command) = task.commands.try_recv() {
+            assert!(
+                !matches!(command, VoiceCommand::Close { .. }),
+                "no close after the deadline"
+            );
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn close_waits_until_the_deadline_it_is_given_and_no_longer() {
         let setup = crypt_setup();
