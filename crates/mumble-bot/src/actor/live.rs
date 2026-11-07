@@ -117,6 +117,38 @@ impl Live {
         }
     }
 
+    /// A `Live` without tasks or a connection, for tests of the command lanes: commands go to `control`.
+    #[cfg(test)]
+    pub(super) fn detached(
+        config: &crate::config::BotConfig,
+        own: SessionId,
+        control: mpsc::Sender<WriterJob>,
+    ) -> Self {
+        let (_inbound_tx, inbound) = mpsc::channel(1);
+        let period = config.timeouts.ping_interval;
+        Self {
+            connection: ConnectionSeq::new(1),
+            started: Instant::now(),
+            tasks: JoinSet::new(),
+            inbound,
+            control,
+            fifo: crate::correlate::PingFifo::new(),
+            next_ping: 1,
+            unanswered: 0,
+            keepalive: interval_at(Instant::now() + period, period),
+            closing: None,
+            own,
+            lanes: Lanes::default(),
+            bound: BucketBound::new(
+                config.rate_limit.messages_per_second,
+                config.rate_limit.burst,
+                Instant::now(),
+            ),
+            limiter_wake: None,
+            limiter_waiting: false,
+        }
+    }
+
     /// The next ping timestamp; keep-alives and barriers draw from the same counter.
     pub(super) fn next_ping_id(&mut self) -> u64 {
         let id = self.next_ping;

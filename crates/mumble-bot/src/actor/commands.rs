@@ -201,3 +201,154 @@ impl Actor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    use mumble_client::mumble_proto::tcp::UserState;
+    use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+    use super::*;
+    use crate::bot::ConnectionStatus;
+    use crate::budget::ConnectionBudget;
+    use crate::command::{Answer, Wire};
+    use crate::config::{BotConfig, RateLimitConfig, ResourceLimits, ServerAddress};
+    use crate::connect::{ConnectError, Connector, Transport};
+    use crate::ids::SessionId;
+    use crate::state::ServerState;
+    use crate::stats::StatsAtomics;
+
+    struct NeverConnects;
+
+    impl Connector for NeverConnects {
+        fn connect<'a>(
+            &'a self,
+            _server: &'a ServerAddress,
+            _budget: &'a ConnectionBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<Transport, ConnectError>> + Send + 'a>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    type Answers = oneshot::Receiver<Result<Answer, CommandError>>;
+
+    fn actor_with(config: BotConfig) -> (Actor, Arc<BotConfig>) {
+        let config = Arc::new(config);
+        let (_request_tx, requests) = mpsc::channel(1);
+        let (status, _) = watch::channel(ConnectionStatus::Stopped);
+        let (state, _) = watch::channel(Arc::new(ServerState::disconnected(0)));
+        let (events, _) = broadcast::channel(4);
+        let actor = Actor::new(super::super::Args {
+            config: Arc::clone(&config),
+            connector: Arc::new(NeverConnects),
+            requests,
+            status,
+            state,
+            events,
+            stats: Arc::new(StatsAtomics::default()),
+            first: None,
+        });
+        (actor, config)
+    }
+
+    fn self_mute(actor: &mut Actor, live: &mut Live, value: bool) -> Answers {
+        let (reply, answers) = oneshot::channel();
+        actor.accept(live, CommandKind::SetSelfMute(value), reply);
+        answers
+    }
+
+    fn muted(job: WriterJob) -> (bool, u64) {
+        let WriterJob::Command { message, barrier } = job else {
+            panic!("not a command");
+        };
+        let Wire::UserState(UserState {
+            self_mute: Some(value), ..
+        }) = *message
+        else {
+            panic!("not a self mute");
+        };
+        (value, barrier)
+    }
+
+    #[tokio::test]
+    async fn writer_full_keeps_command_at_lane_head() {
+        // The limiter is off, so the commands share the unlimited lane, and the writer's lane holds one job.
+        let limits = ResourceLimits {
+            lane_capacity: 4,
+            ..ResourceLimits::default()
+        };
+        let config = BotConfig::new("mumble.example.org", 64738, "alice")
+            .with_limits(limits)
+            .with_rate_limit(RateLimitConfig {
+                enabled: false,
+                ..RateLimitConfig::default()
+            });
+        let (mut actor, config) = actor_with(config);
+        let (control, mut writer) = mpsc::channel(1);
+        let mut live = Live::detached(&config, SessionId(1), control);
+        let mut answers: Vec<Answers> = (0..4)
+            .map(|index| self_mute(&mut actor, &mut live, index % 2 == 0))
+            .collect();
+        actor.dispatch(&mut live);
+        // One job fits; the rest wait in order, and nothing was registered for them.
+        assert_eq!(live.fifo.len(), 1);
+        let (value, first) = muted(writer.try_recv().unwrap());
+        assert!(value);
+        assert!(writer.try_recv().is_err());
+        for (expected, registered) in [(false, 2), (true, 3), (false, 4)] {
+            actor.dispatch(&mut live);
+            assert_eq!(live.fifo.len(), registered, "the head moved, the others stayed");
+            let (value, barrier) = muted(writer.try_recv().unwrap());
+            assert_eq!(value, expected);
+            assert!(barrier > first, "barriers follow the submission order");
+        }
+        assert!(live.lanes.is_empty());
+        // A fifth command finds room in the lane again.
+        drop(self_mute(&mut actor, &mut live, true));
+        assert!(!live.lanes.is_empty());
+        for answer in &mut answers {
+            assert!(answer.try_recv().is_err(), "nobody was answered, nobody was failed");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_lane_refuses_with_queue_full() {
+        let limits = ResourceLimits {
+            lane_capacity: 2,
+            ..ResourceLimits::default()
+        };
+        let config = BotConfig::new("mumble.example.org", 64738, "alice")
+            .with_limits(limits)
+            .with_rate_limit(RateLimitConfig {
+                enabled: false,
+                ..RateLimitConfig::default()
+            });
+        let (mut actor, config) = actor_with(config);
+        let (control, _writer) = mpsc::channel(1);
+        let mut live = Live::detached(&config, SessionId(1), control);
+        let _first = self_mute(&mut actor, &mut live, true);
+        let _second = self_mute(&mut actor, &mut live, false);
+        let mut third = self_mute(&mut actor, &mut live, true);
+        assert_eq!(third.try_recv().unwrap().unwrap_err(), CommandError::QueueFull);
+    }
+
+    #[tokio::test]
+    async fn cancelled_commands_are_dropped_at_the_head_and_not_sent() {
+        let config = BotConfig::new("mumble.example.org", 64738, "alice");
+        let (mut actor, config) = actor_with(config);
+        let (control, mut writer) = mpsc::channel(8);
+        let mut live = Live::detached(&config, SessionId(1), control);
+        let cancelled = self_mute(&mut actor, &mut live, true);
+        let kept = self_mute(&mut actor, &mut live, false);
+        drop(cancelled);
+        actor.dispatch(&mut live);
+        let (value, _) = muted(writer.try_recv().unwrap());
+        assert!(!value, "the cancelled command was skipped");
+        assert!(writer.try_recv().is_err());
+        assert_eq!(live.fifo.len(), 1);
+        drop(kept);
+    }
+}
