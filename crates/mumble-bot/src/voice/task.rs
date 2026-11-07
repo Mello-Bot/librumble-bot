@@ -56,9 +56,10 @@ const FRAME_10MS: u32 = 2;
 /// The audio target of voice meant for the channel: normal talking.
 const TARGET_NORMAL: u32 = 0;
 
-/// How long the UDP receive pauses after an error. Errors of a connected UDP socket are one-shot reports of ICMP
-/// messages (host or administratively prohibited, unreachable) and the socket keeps working, so receiving goes on;
-/// the pause only keeps an error that never clears from spinning.
+/// How long the UDP receive pauses after an error that repeats. Errors of a connected UDP socket are one-shot reports
+/// of ICMP messages (host or administratively prohibited, unreachable) and the socket keeps working, so the first
+/// error is retried at once and datagrams queued meanwhile are not left to overflow the socket buffer; the pause only
+/// keeps an error that never clears from spinning.
 const RECV_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Room for the longest datagram the server sends; a longer one is cut and fails to decrypt.
@@ -105,8 +106,10 @@ struct UdpState {
     rx: Vec<u8>,
     /// Round trips of the UDP pings of this connection.
     rtt: Welford,
-    /// Set when the socket reported an error: the next receive waits until then, so that an error that persists
-    /// costs one attempt per [`RECV_ERROR_BACKOFF`] instead of a busy loop.
+    /// Whether the last receive failed: a second failure in a row sets `retry_at`.
+    errored: bool,
+    /// Set when the socket reported an error right after another one: the next receive waits until then, so that
+    /// an error that persists costs one attempt per [`RECV_ERROR_BACKOFF`] instead of a busy loop.
     retry_at: Option<Instant>,
 }
 
@@ -115,6 +118,8 @@ impl UdpState {
     async fn recv(&mut self) -> io::Result<usize> {
         if let Some(until) = self.retry_at {
             sleep_until(until).await;
+            // Cleared only after the sleep, so that a cancellation during it keeps the pause.
+            self.retry_at = None;
         }
         self.path.recv(&mut self.rx).await
     }
@@ -211,6 +216,7 @@ impl VoiceTask {
                 known_broken: parts.known_broken,
                 rx: vec![0; DATAGRAM_BUFFER],
                 rtt: Welford::default(),
+                errored: false,
                 retry_at: None,
             }
         });
@@ -443,14 +449,23 @@ impl VoiceTask {
     /// Handles the result of waiting for a datagram.
     fn datagram(&mut self, received: io::Result<usize>) {
         let len = match received {
-            Ok(len) => len,
+            Ok(len) => {
+                if let Some(udp) = self.udp.as_mut() {
+                    udp.errored = false;
+                }
+                len
+            }
             // A one-shot report of an ICMP message about an earlier datagram (a refusal, a prohibition by a firewall,
             // an unreachable host). The socket keeps working: the policy finds out about a path that is really
-            // gone by the missing pongs, and receiving goes on after a pause.
+            // gone by the missing pongs. Receiving goes on at once; only an error that follows an error, with no
+            // datagram in between, waits for the back-off.
             Err(error) => {
                 debug!(%error, "the UDP socket reported an error; receiving goes on");
                 if let Some(udp) = self.udp.as_mut() {
-                    udp.retry_at = Some(Instant::now() + RECV_ERROR_BACKOFF);
+                    if udp.errored {
+                        udp.retry_at = Some(Instant::now() + RECV_ERROR_BACKOFF);
+                    }
+                    udp.errored = true;
                 }
                 return;
             }
@@ -1603,5 +1618,32 @@ mod tests {
         );
         assert!(task.is_none());
         assert!(matches!(link, VoiceLink::Unavailable(VoiceUnavailable::LegacyServer)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_receive_pause_is_cleared_once_it_is_over() {
+        let (path, peer) = crate::voice::datagram::memory_pair();
+        let now = Instant::now();
+        let mut state = UdpState {
+            path,
+            policy: UdpPolicy::new(now, false),
+            resync: ResyncRule::new(now),
+            known_broken: Arc::default(),
+            rx: vec![0; DATAGRAM_BUFFER],
+            rtt: Welford::default(),
+            errored: true,
+            retry_at: Some(now + RECV_ERROR_BACKOFF),
+        };
+        peer.send(&[7; 4]);
+        // Cancelled during the pause: the pause stays.
+        assert!(timeout(Duration::from_millis(500), state.recv()).await.is_err());
+        assert!(state.retry_at.is_some(), "a cancelled wait keeps the pause");
+        let len = state.recv().await.expect("the datagram is received");
+        assert_eq!(len, 4);
+        assert!(
+            state.retry_at.is_none(),
+            "the pause is cleared after it, so no timer is registered again"
+        );
+        assert!(Instant::now() >= now + RECV_ERROR_BACKOFF, "the pause was waited out");
     }
 }

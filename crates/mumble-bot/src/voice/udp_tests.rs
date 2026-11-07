@@ -375,6 +375,46 @@ async fn a_transient_receive_error_does_not_stop_udp_from_recovering() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_single_receive_error_is_retried_at_once() {
+    let mut rig = rig(true, 72_000);
+    // Three pings are outstanding: the one of the connection start and two ticks.
+    for _ in 0..2 {
+        rig.commands.send(VoiceCommand::PingTick).await.unwrap();
+        rig.settle().await;
+    }
+    rig.server.peer.link.fail_next_recv();
+    // The first pong is lost with the error, the other two are read without waiting.
+    assert_eq!(rig.server.answer().len(), 3);
+    rig.settle().await;
+    assert!(!rig.broken(), "two good pongs after the error, within 10 ms");
+    assert_eq!(rig.server.peer.link.pending_recv_failures(), 0);
+    rig.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_receive_errors_are_limited_to_one_attempt_per_second() {
+    let rig = rig(true, 72_000);
+    let link = rig.server.peer.link.clone();
+    link.fail_recvs(100);
+    for _ in 0..5 {
+        rig.server.peer.send(&[0; 8]);
+    }
+    rig.settle().await;
+    assert_eq!(
+        link.pending_recv_failures(),
+        98,
+        "the first error is retried at once, the second pauses"
+    );
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(link.pending_recv_failures(), 98, "nothing is read during the pause");
+    sleep(Duration::from_millis(600)).await;
+    assert_eq!(link.pending_recv_failures(), 97, "one attempt after the pause");
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(link.pending_recv_failures(), 96, "and one per second after that");
+    rig.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_play_whose_caller_is_gone_leaves_the_running_playback_alone() {
     let rig = rig(false, 72_000);
     let mut first = rig.play(100).await;

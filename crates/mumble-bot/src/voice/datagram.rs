@@ -98,7 +98,7 @@ pub(super) fn memory_pair() -> (DatagramPath, memory::MemoryPeer) {
 #[cfg(test)]
 pub(super) mod memory {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use super::{io, mpsc};
 
@@ -109,7 +109,7 @@ pub(super) mod memory {
     #[derive(Debug, Clone, Default)]
     pub(in crate::voice) struct Link {
         cut: Arc<AtomicBool>,
-        recv_error: Arc<AtomicBool>,
+        recv_errors: Arc<AtomicU32>,
     }
 
     impl Link {
@@ -121,7 +121,17 @@ pub(super) mod memory {
         /// Makes the next receive on the task's end fail once with a host-unreachable error, as the kernel reports
         /// an ICMP error on a connected socket. The datagram that wakes the receive is lost with it.
         pub(in crate::voice) fn fail_next_recv(&self) {
-            self.recv_error.store(true, Ordering::Relaxed);
+            self.fail_recvs(1);
+        }
+
+        /// Makes the next `count` receives on the task's end fail, each losing the datagram that woke it.
+        pub(in crate::voice) fn fail_recvs(&self, count: u32) {
+            self.recv_errors.store(count, Ordering::Relaxed);
+        }
+
+        /// The failures of [`Self::fail_recvs`] that have not happened yet.
+        pub(in crate::voice) fn pending_recv_failures(&self) -> u32 {
+            self.recv_errors.load(Ordering::Relaxed)
         }
 
         /// Delivers datagrams again.
@@ -134,7 +144,9 @@ pub(super) mod memory {
         }
 
         fn take_recv_error(&self) -> bool {
-            self.recv_error.swap(false, Ordering::Relaxed)
+            self.recv_errors
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1))
+                .is_ok()
         }
     }
 
