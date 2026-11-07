@@ -9,6 +9,7 @@ use tokio::io::AsyncRead;
 use tokio::sync::mpsc;
 
 use super::inbound::{ByteBudget, Inbound, weight};
+use crate::stats::StatsAtomics;
 
 /// Headroom above the largest image message, for the rest of the message.
 const FRAME_HEADROOM: u64 = 64 * 1024;
@@ -57,16 +58,28 @@ pub(crate) fn adaptive_frame_limit(floor: FrameLimit, image_message_length: Opti
 /// Reads until the connection ends, queueing every message for the actor.
 ///
 /// A message waits for byte-budget permits before it is queued. After a `ServerConfig` the frame limit follows the
-/// announced image message length (see [`adaptive_frame_limit`]). The last item queued is
+/// announced image message length (see [`adaptive_frame_limit`]). Messages that had to be repaired to decode, the
+/// handshake's included, are added to `stats` before the message that followed them is queued. The last item queued is
 /// [`Inbound::ReaderEnded`], and the same value is returned.
 pub(crate) async fn run_reader<R: AsyncRead + Unpin>(
     mut reader: ConnectionReader<R>,
     inbound: mpsc::Sender<Inbound>,
     budget: ByteBudget,
     frame_floor: FrameLimit,
+    stats: Arc<StatsAtomics>,
 ) -> ReaderEnd {
+    // The reader's counter starts at the handshake's count, so each connection is counted once from its first byte.
+    let mut counted = 0;
+    let mut count_repairs = |reader: &ConnectionReader<R>| {
+        let total = reader.repaired_decodes();
+        stats.add_repaired_decodes(total.saturating_sub(counted));
+        counted = total;
+    };
+    count_repairs(&reader);
     let end = loop {
-        match reader.next_event().await {
+        let next = reader.next_event().await;
+        count_repairs(&reader);
+        match next {
             Ok(Event::Message(message)) => {
                 let is_config = matches!(*message, Message::ServerConfig(_));
                 let permit = budget.acquire(weight(&message)).await;
@@ -132,7 +145,13 @@ mod tests {
         let (reader, writer) = connection.into_split();
         let (tx, inbound) = mpsc::channel(256);
         let budget = ByteBudget::new(budget_bytes);
-        let task = tokio::spawn(run_reader(reader, tx, budget.clone(), floor()));
+        let task = tokio::spawn(run_reader(
+            reader,
+            tx,
+            budget.clone(),
+            floor(),
+            Arc::new(StatsAtomics::default()),
+        ));
         Rig {
             server,
             conn,

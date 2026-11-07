@@ -319,7 +319,13 @@ impl Actor {
         };
         self.connection = connection;
         self.state = state;
-        let live = Live::start(link, &self.config, connection, SessionId(outcome.session));
+        let live = Live::start(
+            link,
+            &self.config,
+            connection,
+            SessionId(outcome.session),
+            Arc::clone(&self.stats),
+        );
         self.seq += 1;
         let snapshot = Arc::new(self.state.snapshot(self.seq));
         self.state_tx.send_replace(Arc::clone(&snapshot));

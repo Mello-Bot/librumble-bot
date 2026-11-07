@@ -134,6 +134,9 @@ pub struct BotStats {
     pub events_lagged: u64,
     /// Blobs not written to the on-disk cache because the store's queue was full.
     pub blob_writes_dropped: u64,
+    /// Received messages that held invalid UTF-8 (or another damage the C++ protobuf runtime of Murmur accepts)
+    /// and were repaired to decode, handshakes included, over every connection of the bot.
+    pub repaired_decodes: u64,
 }
 
 /// The shared, lock-free counters behind [`BotStats`].
@@ -153,6 +156,7 @@ pub(crate) struct StatsAtomics {
     voice_underruns: AtomicU64,
     events_lagged: AtomicU64,
     blob_writes_dropped: AtomicU64,
+    repaired_decodes: AtomicU64,
 }
 
 /// A round-trip summary in atomics; the `f32`s are stored as bits.
@@ -239,6 +243,11 @@ impl StatsAtomics {
         self.blob_writes_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Counts `messages` more repaired decodes.
+    pub(crate) fn add_repaired_decodes(&self, messages: u64) {
+        self.repaired_decodes.fetch_add(messages, Ordering::Relaxed);
+    }
+
     /// Reads every counter.
     pub(crate) fn snapshot(&self) -> BotStats {
         BotStats {
@@ -258,6 +267,7 @@ impl StatsAtomics {
             voice_underruns: self.voice_underruns.load(Ordering::Relaxed),
             events_lagged: self.events_lagged.load(Ordering::Relaxed),
             blob_writes_dropped: self.blob_writes_dropped.load(Ordering::Relaxed),
+            repaired_decodes: self.repaired_decodes.load(Ordering::Relaxed),
         }
     }
 }

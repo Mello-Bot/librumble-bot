@@ -4,6 +4,8 @@
 //! the ping FIFO and the keep-alive clock. The actor processes the inbound channel in batches (see
 //! [`Actor::handle_inbound`]) and tears the connection down when anything ends it.
 
+use std::sync::Arc;
+
 use mumble_client::connection::Connection;
 use mumble_client::message::Message;
 use mumble_client::ping::PingStats;
@@ -22,6 +24,7 @@ use crate::ids::{ConnectionSeq, SessionId};
 use crate::io::{ByteBudget, Inbound, ReaderEnd, WriterEnd, WriterJob, run_reader, run_writer};
 use crate::ratelimit::BucketBound;
 use crate::state::{Change, Kicked};
+use crate::stats::StatsAtomics;
 
 /// Capacity of the channel from the reader and writer to the actor.
 const INBOUND_CAPACITY: usize = 256;
@@ -77,6 +80,7 @@ impl Live {
         config: &crate::config::BotConfig,
         connection: ConnectionSeq,
         own: SessionId,
+        stats: Arc<StatsAtomics>,
     ) -> Self {
         let (reader, writer) = link.into_split();
         let (inbound_tx, inbound) = mpsc::channel(INBOUND_CAPACITY);
@@ -90,7 +94,7 @@ impl Live {
         let floor = config.limits.frame_limit;
         tasks.spawn(
             async move {
-                run_reader(reader, reader_inbound, budget, floor).await;
+                run_reader(reader, reader_inbound, budget, floor, stats).await;
             }
             .instrument(span.clone()),
         );
@@ -384,9 +388,9 @@ impl Actor {
     fn keep_blobs(&mut self, changes: &[Change]) {
         for change in changes {
             if let Change::BlobReply { hash, content } = change {
-                self.blobs.insert(hash.clone(), std::sync::Arc::clone(content));
+                self.blobs.insert(hash.clone(), Arc::clone(content));
                 if let Some(store) = &self.store {
-                    store.write(hash.clone(), std::sync::Arc::clone(content));
+                    store.write(hash.clone(), Arc::clone(content));
                 }
             }
         }
@@ -511,7 +515,7 @@ fn event_of(change: Change) -> Option<Event> {
             changes,
         },
         Change::ChannelRemoved { channel } => Event::ChannelRemoved { channel },
-        Change::Text(text) => Event::TextMessage(std::sync::Arc::new(text)),
+        Change::Text(text) => Event::TextMessage(Arc::new(text)),
         Change::InfoChanged { info } => Event::ServerInfoChanged { info },
         // A blob reply fills the blob cache and is no event.
         Change::BlobReply { .. } => return None,
