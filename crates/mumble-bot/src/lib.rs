@@ -25,3 +25,5 @@ mod correlate;
 mod io;
 mod ratelimit;
 mod redact;
+#[cfg(test)]
+mod test_dir;

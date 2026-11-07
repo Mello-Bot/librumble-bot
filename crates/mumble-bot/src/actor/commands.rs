@@ -642,8 +642,8 @@ mod tests {
         actor_with(BotConfig::new("mumble.example.org", 64738, "alice").with_blob_dir(dir))
     }
 
-    fn scratch_dir(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("mumble-bot-actor-{name}-{}", std::process::id()))
+    fn scratch_dir(name: &str) -> crate::test_dir::TestDir {
+        crate::test_dir::TestDir::new(&format!("actor-{name}"))
     }
 
     #[tokio::test]
@@ -795,7 +795,7 @@ mod tests {
         let (mut actor, config) = actor_with(
             BotConfig::new("mumble.example.org", 64738, "alice")
                 .with_limits(limits)
-                .with_blob_dir(&dir),
+                .with_blob_dir(&*dir),
         );
         actor_knowing_bob(&mut actor, None, Some(&[0x56; 20]));
         let (control, _writer) = mpsc::channel(8);

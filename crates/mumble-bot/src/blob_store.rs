@@ -203,15 +203,11 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+    use crate::test_dir::TestDir;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "mumble-bot-blob-{name}-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn temp_dir(name: &str) -> TestDir {
+        let dir = TestDir::new(&format!("blob-{name}"));
+        std::fs::create_dir_all(&*dir).unwrap();
         dir
     }
 
@@ -279,7 +275,6 @@ mod tests {
             read_back(&restarted, hash(&[0x12, 0x34])).await.as_deref(),
             Some(&*content)
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -303,7 +298,6 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["aabb"], "no temporary file is left behind");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -313,7 +307,6 @@ mod tests {
         // A directory where the file belongs cannot be read as one.
         std::fs::create_dir_all(dir.join("mumble.example.org_64738").join("cd").join("cdef")).unwrap();
         assert!(read_back(&store, hash(&[0xcd, 0xef])).await.is_none());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -330,7 +323,6 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["def0"]);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -345,7 +337,6 @@ mod tests {
         assert!(read_back(&b, hash(&[0x55, 0x66])).await.is_none());
         assert!(read_back(&other_port, hash(&[0x55, 0x66])).await.is_none());
         assert!(dir.join("a.example.org_64738").join("55").join("5566").is_file());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -369,6 +360,5 @@ mod tests {
             read_back(&store, hash(&[0x77, 5])).await.is_none(),
             "the dropped writes never happened"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
