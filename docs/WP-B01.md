@@ -537,8 +537,8 @@ Sources: `mumble@08ac9b7:src/murmur/` (the planner's copy) plus, fetched for thi
   whisper/shout contexts, listeners and a volume adjustment are not modelled; receivers are everybody in the channel and the
   linked channels the sender may speak in, minus the sender and the deafened (`AudioReceiverBuffer.cpp:60`); the bandwidth
   record is backdated by one second (see the module docs: virtual time does not move between a login and the first frame).
-- Tests: `selftest_channels` 32, `selftest_traffic` 20 (text 11, blobs 4 plus the unit tests of the reader), `selftest_voice`
-  14, 9 unit tests in `text.rs` and `voice.rs`. `cargo test -p mumble-bot-fake`: 177 passed (111 before), three runs, no
+- Tests: `selftest_channels` 32, `selftest_traffic` 15 (texts and blobs), `selftest_voice` 11, 8 unit tests (5 in `text.rs`, 3
+  in `voice.rs`). `cargo test -p mumble-bot-fake`: 177 passed (111 before), three runs, no
   flake; `cargo test -p mumble-bot` (whole crate) green and unchanged; `cargo clippy -p mumble-bot-fake -p mumble-bot
   --all-targets -D warnings`, `cargo fmt --check` and `RUSTDOCFLAGS='-D warnings' cargo doc -p mumble-bot-fake --no-deps`
   clean. Each of the three commits was also built and tested alone on a scratch copy (143, 163 and 177 tests).
