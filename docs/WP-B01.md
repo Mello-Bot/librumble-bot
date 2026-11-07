@@ -1029,3 +1029,23 @@ From the review fixes (reasons in the "Review fixes" section):
   (informative, D20) was not made.
 - **Owner's call**: the live check against a real server; the choice, recorded at M-3, that the budget key has no port (ADR-0014 D25 amendment) is settled, but the
   unused `MPL-2.0` allowance in `deny.toml` is a warning the owner may want to prune.
+
+## Final review fixes
+
+Findings of `near/docs/plans/WP-B01-librumble-bot.final-review.md`; each fix is one commit with a test that fails without it (scratch copy of `git archive`, own target
+directory).
+
+| Finding | Commit | Fix |
+| --- | --- | --- |
+| F-1 | `5db656b` | Every UDP receive error is transient: a debug log and a one-second pause, then receiving goes on. Test through an error injected on the memory datagram path: the pongs after it are read and voice returns to UDP after two good ones. |
+| F-2 | `f450482` | `VoiceTask::play` sends the reply first and ends the previous playback only when it was delivered; a cancelled play changes nothing. |
+| F-6 | `9d61c8b` | `canonical` rewrites only an IPv4-mapped peer address, so the scope id and flow info of an IPv6 address survive. |
+| F-5 | `9fabb0f` | Two of the 16 slots of the voice command channel are reserved: `Close` (awaited send within the shutdown wait) and `CryptSetup` (`notify_control`) use them, the hot-path commands stay `try_send` and stop two slots early. |
+| F-4 | `7f1e030` | A packet that finds the tunnel queue full counts as dropped only if its sender, read from the wire format without decoding, is in the published snapshot. The `voice_packets_dropped` documentation says what it counts. |
+| n-2 | `86d34b7` | `VoiceLink::close` and the clean close share one deadline; a shutdown takes at most two `shutdown_drain` (the in-flight drain, then one shared wait). Documented on `Timeouts::shutdown_drain`. |
+| Stale blob files | `b4697ef` | The store task removes `*.tmp-*` files last modified more than an hour ago before it serves its queue; stored blobs are never touched. |
+| F-3, n-1, n-3 | `1b8d15a` | README, `UdpMode::Auto` and the policy module give the real bound (first 5 s tick more than 15 s after the last good pong: up to 20 s) and the round-trip limitation; the README says the voice, UDP and raw-receive scenarios have no transcripts. Plan §3.8.1 corrected in `near` (`ea23eb2`). |
+
+Not touched, as instructed: m-4, m-5, m-6, m-9.
+
+Fail-before evidence is in each commit body. The F-6 test was run against the old rebuild placed inside `canonical`; the n-2 test against a `close` that restarts its wait at the call.
