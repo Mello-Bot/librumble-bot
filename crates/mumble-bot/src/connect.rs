@@ -26,7 +26,7 @@ use zeroize::Zeroize;
 use crate::budget::{ConnectMark, ConnectionBudget};
 use crate::config::{BotConfig, ConfigError, ServerAddress, Timeouts};
 use crate::identity::Identity;
-use crate::io::adaptive_frame_limit;
+use crate::io::{adaptive_frame_limit, weight};
 
 #[cfg(test)]
 use mumble_client::tcp::FrameLimit;
@@ -414,13 +414,17 @@ async fn establish_with(
     };
     drop(guard);
 
+    // The messages between `ServerSync` and `ServerConfig` are bounded in count and in bytes (the same budget as
+    // the queue of the running connection): a server that sends more is treated like one without a `ServerConfig`.
     let mut early = Vec::new();
+    let mut early_bytes = 0_usize;
     let mut seen = false;
-    while !seen && early.len() < MAX_EARLY_MESSAGES {
+    while !seen && early.len() < MAX_EARLY_MESSAGES && early_bytes < config.limits.inbound_bytes {
         match timeout_at(deadline, connection.next_event()).await {
             Err(_) => break,
             Ok(Ok(Event::Message(message))) => {
                 seen = matches!(*message, Message::ServerConfig(_));
+                early_bytes = early_bytes.saturating_add(weight(&message));
                 early.push(*message);
             }
             Ok(Ok(Event::Closed)) => {
@@ -835,6 +839,53 @@ mod tests {
         assert_eq!(
             established.connection.frame_limit(),
             crate::config::ResourceLimits::default().frame_limit
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn messages_before_the_server_config_are_bounded_in_bytes() {
+        use mumble_client::mumble_proto::tcp::TextMessage;
+        let server = FakeServer::new();
+        server.hang_next();
+        let connector = Arc::new(FakeConnector::new(server));
+        let mut cfg = config();
+        cfg.limits.inbound_bytes = 300 * 1024;
+        let task = {
+            let connector = Arc::clone(&connector);
+            tokio::spawn(async move { establish(connector.as_ref(), &cfg).await })
+        };
+        settle().await;
+        let sync = ServerSync {
+            session: Some(5),
+            ..ServerSync::default()
+        };
+        connector
+            .server
+            .push(connector.conn(), Message::ServerSync(sync))
+            .unwrap();
+        // 40 messages of 100 KiB, far over the budget, and no ServerConfig.
+        for _ in 0..40 {
+            let text = TextMessage {
+                message: "x".repeat(100 * 1024),
+                ..TextMessage::default()
+            };
+            connector
+                .server
+                .push(connector.conn(), Message::TextMessage(text))
+                .unwrap();
+        }
+        let start = Instant::now();
+        let established = task.await.unwrap().unwrap();
+        assert!(!established.server_config_seen);
+        assert!(
+            (3..=4).contains(&established.early.len()),
+            "stopped at the byte budget: {} messages kept",
+            established.early.len()
+        );
+        assert_eq!(
+            start.elapsed(),
+            Duration::ZERO,
+            "it did not wait for the handshake bound"
         );
     }
 

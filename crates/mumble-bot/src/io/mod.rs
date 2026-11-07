@@ -4,7 +4,7 @@ mod inbound;
 mod reader;
 mod writer;
 
-pub(crate) use inbound::{ByteBudget, Inbound};
+pub(crate) use inbound::{ByteBudget, Inbound, weight};
 pub(crate) use reader::{ReaderEnd, adaptive_frame_limit, run_reader};
 pub(crate) use writer::{VoiceJob, WriterEnd, WriterJob, run_writer};
 
