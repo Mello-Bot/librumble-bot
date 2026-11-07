@@ -307,6 +307,8 @@ pub(crate) async fn remove_channel_cascades_and_moves_users<B: Backend>(backend:
         .applied()
         .unwrap()
         .id;
+    // The target learns of the new channel through the server's broadcast before it can join it.
+    settle().await;
     target.bot.join_channel(child).await.unwrap().applied().unwrap();
     let outcome = admin.bot.remove_channel(parent).await.unwrap();
     assert_eq!(outcome, Outcome::Applied(()));
