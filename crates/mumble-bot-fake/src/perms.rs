@@ -79,8 +79,13 @@ pub mod perm {
         | SELF_REGISTER
         | RESET_USER_CONTENT;
 
-    /// What Murmur's default root ACL grants everybody.
-    pub const DEFAULT_GRANT: u32 = TRAVERSE | ENTER | SPEAK | WHISPER | TEXT_MESSAGE;
+    /// What Murmur's default root ACL grants everybody (`ACL.cpp`, `ChanACL::defaultPermissions`).
+    pub const DEFAULT_GRANT: u32 = TRAVERSE | ENTER | SPEAK | WHISPER | TEXT_MESSAGE | LISTEN;
+
+    /// What `SuperUser` holds in every channel (`ACL.cpp`, `effectivePermissions`: `All & ~(Speak | Whisper)`).
+    ///
+    /// `ServerSync.permissions` is the exception: `Messages.cpp:582` reports [`ALL`] for `SuperUser`.
+    pub const SUPERUSER: u32 = ALL & !(SPEAK | WHISPER);
 }
 
 /// Who a permission is asked for.
@@ -159,7 +164,7 @@ impl State {
     /// [`State::has_permission`] for a subject that is not (yet) in the world, as during authentication.
     pub(crate) fn subject_has_permission(&self, subject: &Subject, channel: u32, flags: u32) -> bool {
         if subject.user_id == Some(0) {
-            return true;
+            return flags & perm::SUPERUSER != 0;
         }
         bits(flags).any(|bit| self.allows(subject, channel, bit))
     }
@@ -187,7 +192,7 @@ impl State {
     /// The bits the user holds in `channel`, as `ServerSync` and `PermissionQuery` carry them.
     pub(crate) fn effective_permissions(&self, subject: &Subject, channel: u32) -> u32 {
         if subject.user_id == Some(0) {
-            return perm::ALL;
+            return perm::SUPERUSER;
         }
         bits(perm::ALL)
             .filter(|bit| self.allows(subject, channel, *bit))
@@ -204,9 +209,16 @@ mod tests {
         assert_eq!(perm::ALL, 0x1f_0fff);
         assert_eq!(
             perm::DEFAULT_GRANT,
-            0x30e,
+            0xb0e,
             "the default sync permissions of the builder"
         );
+    }
+
+    #[test]
+    fn superuser_holds_everything_but_speak_and_whisper() {
+        assert_eq!(perm::SUPERUSER, perm::ALL & !0x108);
+        assert_eq!(perm::SUPERUSER & (perm::SPEAK | perm::WHISPER), 0);
+        assert_eq!(perm::DEFAULT_GRANT & perm::LISTEN, perm::LISTEN);
     }
 
     #[test]

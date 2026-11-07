@@ -258,12 +258,13 @@ pub(crate) fn sha1(data: &[u8]) -> [u8; 20] {
 }
 
 /// Whether `name` passes Murmur's default user-name rule (`Server::validateUserName`, `Server.cpp:2363-2373`):
-/// at most 512 characters, no surrounding whitespace, and a match of `[ -=\w\[\]\{\}\(\)\@\|\.]+` anywhere
-/// (`hasMatch` is unanchored, so one allowed character is enough).
+/// at most 512 characters, no surrounding whitespace, and a match of `[ -=\w\[\]\{\}\(\)\@\|\.]+` of the whole
+/// name (`Server.cpp:494-497`, `:628-631` wrap the pattern in `QRegularExpression::anchoredPattern`).
 pub(crate) fn valid_user_name(name: &str) -> bool {
     name.chars().count() <= 512
         && name == name.trim()
-        && name.chars().any(|c| {
+        && !name.is_empty()
+        && name.chars().all(|c| {
             (' '..='=').contains(&c)
                 || c.is_alphanumeric()
                 || c == '_'
@@ -409,9 +410,11 @@ mod tests {
         assert!(!valid_user_name(""));
         assert!(!valid_user_name(" alice"), "not trimmed");
         assert!(!valid_user_name(&"a".repeat(513)));
-        // The match is unanchored: one allowed character is enough.
-        assert!(valid_user_name("~a~"));
+        // `anchoredPattern`: every character has to be allowed, one is not enough.
+        assert!(!valid_user_name("~a~"));
+        assert!(!valid_user_name("a?"));
         assert!(!valid_user_name("~?~"));
+        assert!(valid_user_name("[a]{b}(c)@d|e.f_g-h"));
     }
 
     fn limits(allow_html: bool, plain: u32, image: u32) -> TextLimits {

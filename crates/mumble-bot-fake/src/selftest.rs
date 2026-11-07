@@ -118,7 +118,7 @@ async fn handshake_sends_the_burst_in_murmur_order() {
     assert_eq!(outcome.session, 2);
     assert_eq!(outcome.max_bandwidth, Some(40_000));
     assert_eq!(outcome.welcome_text.as_deref(), Some("hello"));
-    assert_eq!(outcome.permissions, Some(0x30e));
+    assert_eq!(outcome.permissions, Some(0xb0e));
     let crypt = outcome.crypt_setup.unwrap();
     assert_eq!(
         [

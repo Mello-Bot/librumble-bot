@@ -17,7 +17,7 @@ use tokio::time::sleep;
 use crate::selftest_channels::{channel_state, edit, enter, tree, trio};
 use crate::selftest_traffic::{lobby_pair, say, texts, to_channels};
 use crate::selftest_users::{Peer, command, window};
-use crate::{PermissionPolicy, perm};
+use crate::{FakeServer, PermissionPolicy, perm};
 
 fn packet(target: u32, frame: u64, opus: &[u8], terminator: bool) -> Bytes {
     udp::encode(&UdpMessage::Audio(Audio {
@@ -135,6 +135,27 @@ async fn voice_reaches_linked_channels_the_sender_may_speak_in() {
         "linked, and speaking is allowed there"
     );
     assert!(heard(&window(&mut admin).await).is_empty(), "no `Speak` in channel 3");
+}
+
+#[tokio::test(start_paused = true)]
+async fn superuser_does_not_hold_speak() {
+    // `ACL.cpp` `effectivePermissions`: `All & ~(Speak | Whisper)` for id 0, so its voice is not relayed.
+    let server = FakeServer::builder().superuser_password("secret").build();
+    let (id, client, outcome) = crate::selftest_users::login_as(&server, None, "SuperUser", Some("secret"))
+        .await
+        .unwrap();
+    let mut root = Peer {
+        id,
+        client,
+        session: outcome.session,
+    };
+    let mut carol = crate::selftest_users::join(&server, "carol").await;
+    window(&mut root).await;
+    window(&mut carol).await;
+    speak(&mut root, &packet(0, 1, &[1], false)).await;
+    assert!(heard(&window(&mut carol).await).is_empty(), "SuperUser may not speak");
+    speak(&mut carol, &packet(0, 1, &[1], false)).await;
+    assert_eq!(heard(&window(&mut root).await).len(), 1, "the root channel is shared");
 }
 
 #[tokio::test(start_paused = true)]
