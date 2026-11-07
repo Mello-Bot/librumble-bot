@@ -191,3 +191,53 @@ Plan: `docs/plans/WP-B01-librumble-bot.md` in the `near` repository (revision 5,
   failed 4; reading frames while a script sleeps failed `a_sleeping_connection_does_not_read_ahead`.
 - Not done here (other tasks): `before_frame`, `async_effects`, read-only flag, permission policy, server
   limiter, user/channel/text/blob semantics, tunnel relay (B9, B11).
+
+## B7: connector, establishment, reader, writer and inbound channel
+
+- `io/inbound.rs`: crate-private `Inbound` (`Message` with its byte-budget permit, `Written { id }`, `Rejected { id,
+  error }`, `ReaderEnded`, `WriterEnded`), `ByteBudget` (a semaphore of `inbound_bytes` permits; a message takes
+  its encoded size, a message above the budget takes all of it) and `weight` (the encoded size, taken through
+  `OutgoingMessage`, which every protocol message implements, so `prost` is not a dependency). The report id is the
+  barrier ping's timestamp, as B5's `PingFifo` expects.
+- `io/reader.rs`: `run_reader` (decode, wait for permits, queue; the last item is `ReaderEnded`, also returned),
+  `ReaderEnd` (`Closed`, `Io`, `Protocol`, `Detached`), `adaptive_frame_limit` (§3.12: `max(floor, 3 × length +
+  64 KiB)` capped at the protocol maximum, `None` gives the maximum). After each `ServerConfig` the reader re-derives
+  the limit from the tracked limits and calls `set_frame_limit`.
+- `io/writer.rs`: `run_writer`, `WriterJob` (`Command { message: Box<Wire>, barrier }`, `Ping`, `Close`), `VoiceJob`
+  (`Tunnel(Vec<u8>)`, plaintext packets), `WriterEnd`. A command is sent, reported, then followed by its barrier, also
+  when librumble refuses it. The control lane wins (`biased`) over the voice lane; a refused tunnel payload is dropped.
+  The end is queued as `WriterEnded` after everything else, so the actor sees reports and messages before the end
+  (m-4: an echo that precedes a close is processed first).
+- `connect.rs`: public `AsyncStream`, `BoxStream`, `Transport`, `Connector`, `TcpTlsConnector` (`new(identity,
+  timeout)`, `from_config`), `ConnectError`, and `RejectKind` (the plan names the type but not its definition: one
+  variant per proto reject type plus `Unknown(i32)`, and `is_configuration()` for the reject policy of B8).
+  Crate-private `establish(connector, config)`, `Established { connection, outcome, early, server_config_seen,
+  udp_peer }`, `handshake_bound`, `CredentialsGuard`.
+- Choices where the plan was silent:
+  - `Established.early` holds the messages read after `ServerSync` up to and including the first `ServerConfig`; the
+    actor applies them after `StateMut::from_handshake` (B8). At most 1024 are kept; a server that sends more
+    before its `ServerConfig` is treated like one that sends none.
+  - The handshake bound (D23) covers the Mumble handshake and the `ServerConfig` wait with one deadline that starts
+    when the transport is ready. A timeout inside the handshake is `ConnectError::Timeout`; a timeout while waiting
+    for the `ServerConfig` accepts the connection with a warning, as the plan says.
+  - `max_in_flight_pings == 0` (liveness check disabled) uses the default count of 4 for the handshake bound,
+    otherwise the bound would shrink to one ping interval.
+  - DNS resolution is bounded by the same per-address timeout (the plan names only TCP and TLS); `lookup_host` can
+    block for as long as the system resolver does.
+  - `ClientInfo` carries `hide_os: true`, so no OS data is sent; the release is `BotConfig::release`.
+  - A connection that ends after `ServerSync` but before the `ServerConfig` is `ConnectError::Handshake`.
+  - The guard wipes username, password and tokens. Zeroing cannot be observed without `unsafe`, so a test-only probe
+    records at drop time that every secret field was emptied; the zeroing itself is `zeroize`'s.
+- The private modules carry `#![allow(dead_code, reason = ...)]` until the actor (B8) uses them.
+- Tests: 12 reader (limit arithmetic, routing, byte budget, malformed and oversized frames, limit follows
+  `ServerConfig`, detach), 7 writer (order, report before barrier, rejected command, lanes, close, detach, broken
+  stream), 17 connect (address order, blackholed first address, budget per attempt, handshake bound, reject mapping,
+  `ServerConfig` wait, frame limits, bot client type, password and tokens on the wire, silent server, credentials
+  after success, error, abort and connector failure), 4 loopback sockets in `tests/connect_loopback.rs` (identity
+  presented over a real `TcpListener`, refused connection, TLS that never answers, budget reservation).
+  `cargo test -p mumble-bot`: whole crate green (236 unit, 4 + 2 integration).
+- Fail-before (mutations on a scratch copy): the barrier written before the report failed
+  `report_is_queued_before_the_barrier_is_written`; no barrier after a refused command failed
+  `rejected_command_still_sends_its_barrier`; a zero-size budget failed both byte-budget tests; no `set_frame_limit`
+  failed `the_frame_limit_follows_a_server_config`; no `ServerConfig` wait failed 4 connect tests; a guard that does
+  not wipe failed 4 credential tests; no budget reservation failed 2 budget tests.
