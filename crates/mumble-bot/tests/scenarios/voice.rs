@@ -15,6 +15,7 @@ use mumble_client::codec::packet_channels;
 use mumble_client::connection::Event;
 use mumble_client::message::Message;
 use mumble_client::mumble_proto::udp::Audio;
+use mumble_client::ping::PingStats;
 use mumble_client::udp::{self, UdpMessage};
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
@@ -62,7 +63,21 @@ impl Listener {
         let heard: Arc<Mutex<Vec<Heard>>> = Arc::default();
         let sink = Arc::clone(&heard);
         let task = tokio::spawn(async move {
-            while let Ok(Event::Message(message)) = connection.next_event().await {
+            // Murmur drops a client that sends nothing for 30 seconds.
+            let mut keepalive = tokio::time::interval(Duration::from_secs(5));
+            let mut timestamp = 0;
+            loop {
+                let event = tokio::select! {
+                    event = connection.next_event() => event,
+                    _ = keepalive.tick() => {
+                        timestamp += 1;
+                        if connection.send_ping(timestamp, &PingStats::default()).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                };
+                let Ok(Event::Message(message)) = event else { return };
                 if let Message::UdpTunnel(payload) = *message
                     && let Ok(UdpMessage::Audio(audio)) = udp::decode(&payload)
                 {

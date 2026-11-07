@@ -8,6 +8,12 @@
 //! Murmur bans an address that opens more than 10 connections within 120 seconds; the bots go through the default
 //! connection budget, and a run of all scenarios takes about 13 minutes for that reason. The ban of `ban_applied`
 //! is lifted by the test itself, but a run that fails inside it leaves the address banned: restart the container.
+//! The budget is per process, Murmur's count is per address: two test processes started within 130 seconds of each
+//! other can add up to more than 10 connections, so restart the container between runs (or wait).
+//!
+//! The voice scenarios and the UDP outage tests need the server's UDP port published as well (`-p ...:64738/udp`).
+//! `reconnect_storm_without_a_budget_is_banned` is the control of the storm test; it bans the host, so run it last,
+//! on its own, and restart the container afterwards (`--skip` it for a full run).
 //!
 //! ```text
 //! docker run -d --rm --name mumble-bot-conformance -p 127.0.0.1:64738:64738/tcp -p 127.0.0.1:64738:64738/udp \
@@ -36,6 +42,7 @@
 mod scenarios;
 mod support;
 
+use std::future::Future;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use std::sync::Arc;
@@ -342,4 +349,467 @@ async fn handshake_burst() {
     let backend = MurmurBackend::from_env().await;
     session::handshake_burst(&backend).await;
     record::check("handshake_burst", &backend.transcript(true).await);
+}
+
+/// A stream the test can cut: after [`Gate::cut`] every read and write fails, as if the network had dropped, and the
+/// bot closes its end, which Murmur counts as a lost connection.
+#[derive(Default)]
+struct Gate {
+    cut: std::sync::atomic::AtomicBool,
+    wakers: std::sync::Mutex<Vec<std::task::Waker>>,
+}
+
+impl Gate {
+    fn cut(&self) {
+        self.cut.store(true, Ordering::SeqCst);
+        let wakers = std::mem::take(&mut *self.wakers.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    fn is_cut(&self) -> bool {
+        self.cut.load(Ordering::SeqCst)
+    }
+
+    fn watch(&self, waker: &std::task::Waker) {
+        self.wakers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(waker.clone());
+    }
+}
+
+struct Severable {
+    inner: mumble_bot::connect::BoxStream,
+    gate: Arc<Gate>,
+}
+
+fn dropped() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::ConnectionReset, "the test cut the connection")
+}
+
+impl tokio::io::AsyncRead for Severable {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.gate.is_cut() {
+            return std::task::Poll::Ready(Err(dropped()));
+        }
+        self.gate.watch(cx.waker());
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for Severable {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.gate.is_cut() {
+            return std::task::Poll::Ready(Err(dropped()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Connects like the TCP connector and keeps a [`Gate`] per connection, so that the test can drop all of them at once.
+struct Severing {
+    inner: TcpTlsConnector,
+    gates: std::sync::Mutex<Vec<Arc<Gate>>>,
+    connects: std::sync::Mutex<Vec<std::time::Instant>>,
+}
+
+impl Severing {
+    fn cut_all(&self) {
+        let gates = std::mem::take(&mut *self.gates.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        for gate in gates {
+            gate.cut();
+        }
+    }
+}
+
+impl Connector for Severing {
+    fn connect<'a>(
+        &'a self,
+        server: &'a ServerAddress,
+        budget: &'a ConnectionBudget,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<mumble_bot::connect::Transport, mumble_bot::connect::ConnectError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let mut transport = self.inner.connect(server, budget).await?;
+            self.connects
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(std::time::Instant::now());
+            let gate = Arc::new(Gate::default());
+            self.gates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(Arc::clone(&gate));
+            let stream = std::mem::replace(&mut transport.stream, Box::new(tokio::io::empty()));
+            transport.stream = Box::new(Severable { inner: stream, gate });
+            Ok(transport)
+        })
+    }
+}
+
+/// What a storm of dropped connections produced.
+struct Storm {
+    /// When each TCP connection was made.
+    connects: Vec<std::time::Instant>,
+    /// `Connected` events over all bots.
+    connected: usize,
+    /// `ConnectFailed` events over all bots, with the errors.
+    failures: Vec<String>,
+}
+
+/// Runs `bots` bots that reconnect for `rounds` rounds of 10 seconds, cutting every connection at the end of each round.
+async fn storm(backend: &MurmurBackend, bots: usize, rounds: u32, budget: Option<Arc<ConnectionBudget>>) -> Storm {
+    let connector = Arc::new(Severing {
+        inner: TcpTlsConnector::new(None, std::time::Duration::from_secs(10)),
+        gates: std::sync::Mutex::default(),
+        connects: std::sync::Mutex::default(),
+    });
+    let counts = Arc::new((AtomicU32::new(0), std::sync::Mutex::new(Vec::<String>::new())));
+    let mut running = Vec::new();
+    let mut watchers = Vec::new();
+    for n in 0..bots {
+        let mut config = BotConfig::new(
+            backend.host.clone(),
+            backend.port,
+            format!("storm-{}-{n}", std::process::id()),
+        );
+        if let Some(budget) = &budget {
+            config = config.with_connection_budget(Arc::clone(budget));
+        }
+        let (bot, mut events) = Bot::spawn_with(config, connector.clone()).expect("spawn");
+        let counts = Arc::clone(&counts);
+        watchers.push(tokio::spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(envelope) => match &envelope.event {
+                        mumble_bot::event::Event::Connected { .. } => {
+                            counts.0.fetch_add(1, Ordering::Relaxed);
+                        }
+                        mumble_bot::event::Event::ConnectFailed { error, .. } => {
+                            counts.1.lock().unwrap().push(error.to_string());
+                        }
+                        _ => {}
+                    },
+                    Err(mumble_bot::event::EventsError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
+            }
+        }));
+        running.push(bot);
+    }
+    for _ in 0..rounds {
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        connector.cut_all();
+    }
+    for bot in running {
+        bot.shutdown().await;
+    }
+    for watcher in watchers {
+        let _ = watcher.await;
+    }
+    let connects = connector.connects.lock().unwrap().clone();
+    let failures = counts.1.lock().unwrap().clone();
+    Storm {
+        connects,
+        connected: usize::try_from(counts.0.load(Ordering::Relaxed)).unwrap(),
+        failures,
+    }
+}
+
+/// Twelve bots lose their connection every ten seconds for five minutes and reconnect through the default
+/// connection budget: Murmur's autoban (more than 10 connections from one address within 120 seconds) never triggers.
+/// A raw login at the end proves the address is not banned.
+#[tokio::test]
+#[ignore = "needs a Murmur server, see the module documentation; takes about six minutes"]
+async fn reconnect_storm_respects_attempt_budget() {
+    let backend = MurmurBackend::from_env().await;
+    let storm = storm(&backend, 12, 30, None).await;
+    // A connection the test cut while its handshake was still running fails by design; anything else is the server
+    // refusing the bot.
+    let (cut, refused): (Vec<&String>, Vec<&String>) = storm
+        .failures
+        .iter()
+        .partition(|error| error.contains("the test cut the connection"));
+    assert!(refused.is_empty(), "no attempt was refused: {refused:?}");
+    assert!(
+        storm.connects.len() > 20,
+        "the bots did reconnect: {}",
+        storm.connects.len()
+    );
+    assert_eq!(
+        storm.connected + cut.len(),
+        storm.connects.len(),
+        "every connection either completed its handshake or was cut during it"
+    );
+    for &start in &storm.connects {
+        let in_window = storm
+            .connects
+            .iter()
+            .filter(|&&at| at >= start && at <= start + std::time::Duration::from_mins(2))
+            .count();
+        assert!(in_window <= 8, "{in_window} connections within 120 s");
+    }
+    let mut raw = backend.raw_superuser().await;
+    let _ = raw.shutdown().await;
+}
+
+/// The control of the storm test: the same storm with no budget is banned, so the test above can fail. The ban lasts
+/// five minutes and cannot be lifted by a connection of the same address: restart the container afterwards.
+#[tokio::test]
+#[ignore = "bans the test host from the server; restart the container afterwards"]
+async fn reconnect_storm_without_a_budget_is_banned() {
+    let backend = MurmurBackend::from_env().await;
+    let storm = storm(&backend, 12, 6, Some(ConnectionBudget::unlimited())).await;
+    let refused = storm
+        .failures
+        .iter()
+        .filter(|error| !error.contains("the test cut the connection"))
+        .count();
+    assert!(
+        refused > 0,
+        "the control storm must be banned or the storm test proves nothing: {} connections",
+        storm.connects.len()
+    );
+}
+
+/// A UDP relay between a bot and the server that the test can interrupt: datagrams of both directions are dropped
+/// while it is paused, as if the path had failed.
+#[derive(Default)]
+struct Relay {
+    paused: std::sync::atomic::AtomicBool,
+    /// Datagrams forwarded to the server, and those of them that are too large for a ping (voice).
+    up: AtomicU32,
+    up_voice: AtomicU32,
+    /// Datagrams forwarded to the bot.
+    down: AtomicU32,
+}
+
+impl Relay {
+    fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+    }
+
+    fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    async fn run(self: Arc<Self>, front: tokio::net::UdpSocket, back: tokio::net::UdpSocket) {
+        let mut from_bot = vec![0_u8; 2048];
+        let mut from_server = vec![0_u8; 2048];
+        let mut client = None;
+        loop {
+            tokio::select! {
+                received = front.recv_from(&mut from_bot) => {
+                    let Ok((len, bot)) = received else { continue };
+                    client = Some(bot);
+                    if !self.is_paused() && back.send(&from_bot[..len]).await.is_ok() {
+                        self.up.fetch_add(1, Ordering::Relaxed);
+                        if len > 40 {
+                            self.up_voice.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                received = back.recv(&mut from_server) => {
+                    let Ok(len) = received else { continue };
+                    if let (false, Some(bot)) = (self.is_paused(), client)
+                        && front.send_to(&from_server[..len], bot).await.is_ok()
+                    {
+                        self.down.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Connects like the TCP connector but points the bot's UDP path at a [`Relay`] in front of the server's.
+struct Relayed {
+    inner: TcpTlsConnector,
+    relay: Arc<Relay>,
+}
+
+impl Connector for Relayed {
+    fn connect<'a>(
+        &'a self,
+        server: &'a ServerAddress,
+        budget: &'a ConnectionBudget,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<mumble_bot::connect::Transport, mumble_bot::connect::ConnectError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let mut transport = self.inner.connect(server, budget).await?;
+            if let Some(peer) = transport.udp_peer {
+                let front = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind the relay");
+                let back = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind the relay");
+                back.connect(peer).await.expect("connect the relay");
+                transport.udp_peer = Some(front.local_addr().expect("relay address"));
+                tokio::spawn(Arc::clone(&self.relay).run(front, back));
+            }
+            Ok(transport)
+        })
+    }
+}
+
+/// A fresh playback of 25 frames reaches the listener, complete, with the bot's session.
+async fn plays_to_the_listener(bot: &Bot, listener: &voice::Listener) {
+    let before = listener.heard().len();
+    let mut again = bot
+        .play(
+            std::io::Cursor::new(voice::tone_pcm(25, 2, 8000.0)),
+            mumble_bot::voice::Gain::UNITY,
+        )
+        .await
+        .expect("playback starts");
+    assert!(matches!(
+        again.finished().await,
+        mumble_bot::voice::PlaybackEnd::SourceEnded
+    ));
+    let heard = listener
+        .until("the voice played after the outage", |heard| {
+            heard.len() >= before + 26 && heard.last().is_some_and(|h| h.audio.is_terminator)
+        })
+        .await;
+    assert!(
+        heard[before..]
+            .iter()
+            .all(|h| h.audio.sender_session == bot.state().connection().unwrap().own_session.0)
+    );
+}
+
+/// The speaker's UDP path fails for `outage` while it plays, then heals. Afterwards the server answers the bot's UDP
+/// pings again, whichever transport the bot used meanwhile (a bot falls back to the tunnel after 15 seconds), and voice
+/// played afterwards reaches a listener: the encryption state of the datagrams that were lost has been repaired.
+async fn udp_outage_is_repaired(backend: &MurmurBackend, outage: std::time::Duration) {
+    let relay = Arc::new(Relay::default());
+    let connector = Arc::new(Relayed {
+        inner: TcpTlsConnector::new(None, std::time::Duration::from_secs(10)),
+        relay: Arc::clone(&relay),
+    });
+    let name = format!("outage-{}-{}", std::process::id(), outage.as_secs());
+    let config = BotConfig::new(backend.host.clone(), backend.port, name);
+    let (bot, _events) = Bot::connect_with(config, connector).await.expect("connect");
+    let listener = voice::Listener::join(
+        backend,
+        &format!("listener-{}-{}", std::process::id(), outage.as_secs()),
+    )
+    .await;
+    for _ in 0..200 {
+        if bot.stats().udp_rtt.samples > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(bot.stats().udp_rtt.samples > 0, "no UDP pong within 10 s");
+
+    let seconds = usize::try_from(outage.as_secs()).unwrap() + 10;
+    let mut playback = bot
+        .play(
+            std::io::Cursor::new(voice::tone_pcm(seconds * 50, 2, 8000.0)),
+            mumble_bot::voice::Gain::UNITY,
+        )
+        .await
+        .expect("playback starts");
+    listener
+        .until("audio before the outage", |heard| heard.len() >= 10)
+        .await;
+
+    relay.pause();
+    let start = std::time::Instant::now();
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let during = listener.heard().len();
+    let sent_during = relay.up_voice.load(Ordering::Relaxed);
+    tokio::time::sleep(outage.saturating_sub(std::time::Duration::from_secs(2))).await;
+    let end = listener.heard().len();
+    eprintln!(
+        "outage {outage:?}: heard {during} at 2 s and {end} at the end, udp voice datagrams to the server {sent_during} -> {}, transport udp samples {}",
+        relay.up_voice.load(Ordering::Relaxed),
+        bot.stats().udp_rtt.samples
+    );
+    if outage < std::time::Duration::from_secs(15) {
+        assert_eq!(
+            during, end,
+            "the relay carries nothing while paused, and the bot stays on UDP"
+        );
+    } else {
+        assert!(
+            end > during,
+            "after the grace period the bot tunnels its voice, and the server relays it"
+        );
+    }
+    relay.resume();
+    let healed = start.elapsed();
+    playback.stop();
+    let _ = playback.finished().await;
+    let samples = bot.stats().udp_rtt.samples;
+    let waited = std::time::Instant::now();
+    for _ in 0..600 {
+        if bot.stats().udp_rtt.samples >= samples + 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    eprintln!(
+        "outage {outage:?}: healed at {healed:?}, UDP pongs back after {:?} ({} -> {} samples), down {} up {} voice {}",
+        waited.elapsed(),
+        samples,
+        bot.stats().udp_rtt.samples,
+        relay.down.load(Ordering::Relaxed),
+        relay.up.load(Ordering::Relaxed),
+        relay.up_voice.load(Ordering::Relaxed)
+    );
+    assert!(
+        bot.stats().udp_rtt.samples >= samples + 3,
+        "the server answers UDP pings again within 60 s"
+    );
+
+    plays_to_the_listener(&bot, &listener).await;
+    assert_eq!(bot.stats().reconnects, 0, "the bot kept its connection");
+    bot.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "needs a Murmur server, see the module documentation; takes about a minute"]
+async fn udp_outage_below_the_grace_period_is_repaired() {
+    let backend = MurmurBackend::from_env().await;
+    udp_outage_is_repaired(&backend, std::time::Duration::from_secs(8)).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a Murmur server, see the module documentation; takes about a minute"]
+async fn udp_outage_beyond_the_grace_period_is_repaired() {
+    let backend = MurmurBackend::from_env().await;
+    udp_outage_is_repaired(&backend, std::time::Duration::from_secs(22)).await;
 }
