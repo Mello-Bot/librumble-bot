@@ -36,6 +36,7 @@ on_the_fake!(text:
     text_to_channels_reaches_their_users,
     text_burst_of_20_all_delivered,
     texts_refused_locally,
+    invalid_utf8_text_does_not_disconnect,
 );
 on_the_fake!(blob: user_comment_is_read_inline_fetched_and_empty);
 

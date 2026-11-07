@@ -11,7 +11,7 @@ use std::time::Duration;
 use mumble_bot::bot::{Bot, ConnectionStatus};
 use mumble_bot::budget::ConnectionBudget;
 use mumble_bot::command::CommandError;
-use mumble_bot::config::{BotConfig, ConfigError, ReconnectPolicy, RejectPolicy, ResourceLimits};
+use mumble_bot::config::{BotConfig, ConfigError, FrameLimit, ReconnectPolicy, RejectPolicy, ResourceLimits};
 use mumble_bot::connect::{ConnectError, RejectKind};
 use mumble_bot::event::{DisconnectReason, Event, Events, EventsError};
 use mumble_bot::ids::{ChannelId, SessionId};
@@ -1237,4 +1237,144 @@ async fn commands_after_shutdown_began_are_terminated() {
     assert_eq!(bot.set_self_deaf(true).await.unwrap_err(), CommandError::Terminated);
     stopper.await.unwrap();
     assert!(command.await.unwrap().unwrap().is_applied());
+}
+
+// ---- client type, lenient decoding and the frame limit -------------------------------------------------------
+
+/// A `TextMessage` payload whose `message` (field 5) is `bytes`, which need not be valid UTF-8.
+fn raw_text(bytes: &[u8]) -> Vec<u8> {
+    let mut payload = vec![0x2a, u8::try_from(bytes.len()).unwrap()];
+    payload.extend_from_slice(bytes);
+    payload
+}
+
+const TEXT_MESSAGE: u16 = 11;
+
+async fn text_event(events: &mut Events) -> String {
+    let envelope = event_where(events, |event| matches!(event, Event::TextMessage(_))).await;
+    let Event::TextMessage(text) = &envelope.event else {
+        panic!("{envelope:?}");
+    };
+    text.html.clone()
+}
+
+fn long_text(len: usize) -> Message {
+    Message::TextMessage(TextMessage {
+        message: "a".repeat(len),
+        ..TextMessage::default()
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_type_bot_is_sent() {
+    let (_bot, _events, server, _connector, conn) = connect_fake().await;
+    assert_eq!(server.hello(conn).client_type, Some(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_utf8_text_does_not_disconnect() {
+    let (bot, mut events, server, _connector, conn) = connect_fake().await;
+    connected(&mut events).await;
+    assert_eq!(bot.stats().repaired_decodes, 0);
+    server
+        .push_raw(conn, TEXT_MESSAGE, raw_text(&[b'h', 0xff, 0xfe]))
+        .unwrap();
+    assert_eq!(text_event(&mut events).await, "h\u{fffd}\u{fffd}");
+    assert_eq!(bot.stats().repaired_decodes, 1);
+    // The connection survived: a later message still arrives and no reconnection happened.
+    server.push(conn, long_text(3)).unwrap();
+    assert_eq!(text_event(&mut events).await, "aaa");
+    assert_eq!(bot.stats().repaired_decodes, 1, "a well-formed message is not counted");
+    assert_eq!(bot.stats().reconnects, 0);
+    assert!(matches!(bot.status(), ConnectionStatus::Connected { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_utf8_channel_name_in_handshake_connects() {
+    let server = FakeServer::builder()
+        .channel(1, 0, "x")
+        .channel_name_bytes(1, b"Lob\xffby")
+        .build();
+    let connector = FakeConnector::new(server);
+    let (bot, mut events) = Bot::connect_with(config(), connector.clone()).await.unwrap();
+    connected(&mut events).await;
+    assert_eq!(bot.state().channel(ChannelId(1)).unwrap().name, "Lob\u{fffd}by");
+    assert_eq!(bot.stats().repaired_decodes, 1, "the handshake's repair is counted");
+    assert_eq!(connector.attempts(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn repaired_decodes_add_up_over_reconnections() {
+    let (bot, mut events, server, _connector, conn) = connect_fake().await;
+    connected(&mut events).await;
+    server.push_raw(conn, TEXT_MESSAGE, raw_text(&[0xff])).unwrap();
+    text_event(&mut events).await;
+    server.drop_connection(conn).unwrap();
+    connected(&mut events).await;
+    let second = server.connections().into_iter().max().unwrap();
+    server.push_raw(second, TEXT_MESSAGE, raw_text(&[0xfe])).unwrap();
+    text_event(&mut events).await;
+    assert_eq!(bot.stats().repaired_decodes, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn frame_limit_floor_before_server_config() {
+    // The welcome text arrives in the handshake burst, before the `ServerConfig` can raise the limit: a floor
+    // below its size ends the handshake, a floor above it does not.
+    let server = FakeServer::builder().welcome_text("w".repeat(100 * 1024)).build();
+    let mut small = ResourceLimits::default();
+    small.frame_limit = FrameLimit::MIN;
+    let connector = FakeConnector::new(server.clone());
+    let error = Bot::connect_with(config().with_limits(small), connector)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ConnectError::Handshake(_)), "{error:?}");
+
+    let connector = FakeConnector::new(server);
+    let (_bot, mut events) = Bot::connect_with(config(), connector).await.unwrap();
+    connected(&mut events).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn frame_limit_raised_from_image_message_length() {
+    // Murmur's default of 1 MiB: the limit is 3 MiB + 64 KiB, above the 2 MiB floor.
+    let server = FakeServer::builder().text_limits(true, 5000, 1_048_576).build();
+    let connector = FakeConnector::new(server.clone());
+    let (bot, mut events) = Bot::connect_with(config(), connector).await.unwrap();
+    let conn = connected_conn(&server);
+    connected(&mut events).await;
+    let allowed = 3 * 1_048_576;
+    server.push(conn, long_text(allowed)).unwrap();
+    assert_eq!(text_event(&mut events).await.len(), allowed);
+    server.push(conn, long_text(allowed + 128 * 1024)).unwrap();
+    let gone = disconnected(&mut events).await;
+    assert!(
+        matches!(
+            gone.event,
+            Event::Disconnected {
+                reason: DisconnectReason::Protocol(_),
+                ..
+            }
+        ),
+        "{gone:?}"
+    );
+    drop(bot);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unlimited_image_length_gives_protocol_max() {
+    let server = FakeServer::builder().text_limits(true, 0, 0).build();
+    let connector = FakeConnector::new(server.clone());
+    let (bot, mut events) = Bot::connect_with(config(), connector).await.unwrap();
+    let conn = connected_conn(&server);
+    connected(&mut events).await;
+    let big = 6 * 1_048_576;
+    server.push(conn, long_text(big)).unwrap();
+    assert_eq!(text_event(&mut events).await.len(), big);
+    assert_eq!(bot.stats().reconnects, 0);
+}
+
+/// The only connection of a server that one bot connected to.
+fn connected_conn(server: &FakeServer) -> ConnId {
+    server.connections().into_iter().next().unwrap()
 }

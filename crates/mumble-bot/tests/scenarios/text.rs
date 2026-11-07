@@ -134,3 +134,27 @@ pub(crate) async fn texts_refused_locally<B: Backend>(backend: &B) {
         .unwrap_err();
     assert_eq!(error, CommandError::UserNotPresent(SessionId(u32::MAX)));
 }
+
+/// A text with invalid UTF-8 reaches the bot repaired (U+FFFD) and does not end its connection, as Murmur forwards
+/// such a text unchanged to every recipient.
+pub(crate) async fn invalid_utf8_text_does_not_disconnect<B: Backend>(backend: &B) {
+    let mut target = backend.bot(Role::Target).await;
+    let friend = backend.bot(Role::Target).await;
+    assert_eq!(target.bot.stats().repaired_decodes, 0);
+    backend.raw_text(target.session, &[b'h', 0xff, 0xfe]).await;
+    assert_eq!(next_text(&mut target).await.1, "h\u{fffd}\u{fffd}");
+    assert_eq!(target.bot.stats().repaired_decodes, 1);
+
+    let outcome = friend
+        .bot
+        .send_text(TextTarget::User(target.session), "still here".to_owned())
+        .await
+        .unwrap();
+    assert_eq!(outcome, TextOutcome::NotRefused);
+    assert_eq!(next_text(&mut target).await.1, "still here");
+    assert_eq!(target.bot.stats().reconnects, 0, "the bot never lost its connection");
+    assert!(matches!(
+        target.bot.status(),
+        mumble_bot::bot::ConnectionStatus::Connected { .. }
+    ));
+}

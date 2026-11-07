@@ -24,6 +24,8 @@ use mumble_bot::connect::{ConnectError, Connector, Transport};
 use mumble_bot::event::Events;
 use mumble_bot::ids::{ChannelId, SessionId};
 use mumble_bot_fake::{ConnId, FakeServer, PermissionPolicy, Registration};
+use mumble_client::connection::Connection;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::support::{FakeConnector, config, settle};
 use record::{Participants, Tapped};
@@ -83,6 +85,50 @@ pub(crate) trait Backend {
     fn lobby(&self) -> ChannelId;
     /// A second ordinary channel below the root.
     fn music(&self) -> ChannelId;
+    /// Sends a text to the user `to` over a raw connection that writes `message` into the text without checking
+    /// that it is valid UTF-8, and returns once the server has processed it.
+    async fn raw_text(&self, to: SessionId, message: &[u8]);
+}
+
+/// Writes a `TextMessage` to `to` whose `message` holds `bytes` as they are, then a ping, and waits for its pong, so
+/// the server has processed the text when this returns. The connection ends afterwards.
+pub(crate) async fn deliver_raw_text<S>(connection: Connection<S>, to: SessionId, bytes: &[u8])
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use mumble_client::message::{Message, read_message, write_message};
+    use mumble_client::mumble_proto::tcp::Ping;
+    use mumble_client::tcp::{MessageType, write_frame};
+
+    let mut stream = connection.into_inner();
+    // `session` (field 2) and `message` (field 5), the latter not checked as UTF-8.
+    let mut payload = vec![0x10];
+    let mut session = to.0;
+    while session >= 0x80 {
+        payload.push(u8::try_from(session & 0x7f).unwrap() | 0x80);
+        session >>= 7;
+    }
+    payload.push(u8::try_from(session).unwrap());
+    payload.push(0x2a);
+    payload.push(u8::try_from(bytes.len()).expect("a short text"));
+    payload.extend_from_slice(bytes);
+    write_frame(&mut stream, MessageType::TextMessage.into(), &payload)
+        .await
+        .expect("write the text");
+    let ping = Ping {
+        timestamp: Some(77),
+        ..Ping::default()
+    };
+    write_message(&mut stream, MessageType::Ping, &ping)
+        .await
+        .expect("write the ping");
+    loop {
+        if let Message::Ping(pong) = read_message(&mut stream).await.expect("read until the pong")
+            && pong.timestamp == Some(77)
+        {
+            return;
+        }
+    }
 }
 
 /// The fake server with two channels and one all-powerful user name.
@@ -212,5 +258,19 @@ impl Backend for FakeBackend {
 
     fn music(&self) -> ChannelId {
         ChannelId(2)
+    }
+
+    async fn raw_text(&self, to: SessionId, message: &[u8]) {
+        use mumble_client::handshake::{ClientInfo, Credentials};
+        let (_, stream) = self.server.connect();
+        let credentials = Credentials {
+            username: "raw-sender".to_owned(),
+            password: None,
+            tokens: Vec::new(),
+        };
+        let (connection, _) = Connection::from_stream(stream, &ClientInfo::default(), &credentials)
+            .await
+            .expect("handshake of the raw connection");
+        deliver_raw_text(connection, to, message).await;
     }
 }

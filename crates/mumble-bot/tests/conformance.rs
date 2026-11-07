@@ -177,6 +177,11 @@ impl Backend for MurmurBackend {
     fn music(&self) -> ChannelId {
         self.music
     }
+
+    async fn raw_text(&self, to: SessionId, message: &[u8]) {
+        let connection = self.raw_superuser().await;
+        scenarios::deliver_raw_text(connection, to, message).await;
+    }
 }
 
 /// Runs a scenario on Murmur and records or checks its transcript.
@@ -228,6 +233,15 @@ on_murmur!(text:
     text_burst_of_20_all_delivered,
     texts_refused_locally,
 );
+
+/// Murmur forwards a text with invalid UTF-8 as it is; a bot that receives it carries on. The raw sender makes the
+/// bots' transcripts depend on its join, so the scenario asserts and records nothing.
+#[tokio::test]
+#[ignore = "needs a Murmur server, see the module documentation"]
+async fn invalid_utf8_text_does_not_disconnect() {
+    let backend = MurmurBackend::from_env().await;
+    text::invalid_utf8_text_does_not_disconnect(&backend).await;
+}
 
 on_murmur!(blob: user_comment_is_read_inline_fetched_and_empty);
 
