@@ -111,7 +111,7 @@ async fn handshake_sends_the_burst_in_murmur_order() {
             "PermissionQuery channel=#0 permissions=0x8080b0e",
             "UserState session=#2 name=\"alice\" channel=#0",
             "UserState session=#1 name=\"carol\" channel=#1",
-            "ServerSync session=#2 permissions=0x8080b0e",
+            "ServerSync session=#2 max_bandwidth=40000 permissions=0x8080b0e welcome_text=\"hello\"",
             "ServerConfig message_length=5000 image_message_length=131072 allow_html=true max_users=100",
         ]
     );

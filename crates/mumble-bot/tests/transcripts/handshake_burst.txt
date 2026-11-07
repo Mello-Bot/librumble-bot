@@ -7,7 +7,7 @@ ChannelState channel=Lobby parent=root name="Lobby" position=0 max_users=0
 ChannelState channel=Music parent=root name="Music" position=0 max_users=0
 PermissionQuery channel=root permissions=0x81f0fff
 UserState session=admin1 name="admin1" user_id=<registered> channel=root
-ServerSync session=admin1 permissions=0x81f0fff
+ServerSync session=admin1 max_bandwidth=558000 permissions=0x81f0fff welcome_text="<br />Welcome to this server, running the official Mumble Docker image.<br />Enjoy your stay!<br />"
 ServerConfig message_length=5000 image_message_length=131072 allow_html=true max_users=100
 UserState session=guest1 name="guest1" channel=root
 UserState session=target1 name="target1" channel=root
@@ -21,7 +21,7 @@ ChannelState channel=Music parent=root name="Music" position=0 max_users=0
 PermissionQuery channel=root permissions=0x8080b0e
 UserState session=admin1 name="admin1" user_id=<registered>
 UserState session=guest1 name="guest1" channel=root
-ServerSync session=guest1 permissions=0x8080b0e
+ServerSync session=guest1 max_bandwidth=558000 permissions=0x8080b0e welcome_text="<br />Welcome to this server, running the official Mumble Docker image.<br />Enjoy your stay!<br />"
 ServerConfig message_length=5000 image_message_length=131072 allow_html=true max_users=100
 UserState session=target1 name="target1" channel=root
 ## target1
@@ -35,5 +35,5 @@ PermissionQuery channel=root permissions=0x8080b0e
 UserState session=admin1 name="admin1" user_id=<registered>
 UserState session=guest1 name="guest1"
 UserState session=target1 name="target1" channel=root
-ServerSync session=target1 permissions=0x8080b0e
+ServerSync session=target1 max_bandwidth=558000 permissions=0x8080b0e welcome_text="<br />Welcome to this server, running the official Mumble Docker image.<br />Enjoy your stay!<br />"
 ServerConfig message_length=5000 image_message_length=131072 allow_html=true max_users=100

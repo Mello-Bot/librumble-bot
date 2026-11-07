@@ -185,6 +185,10 @@ pub(crate) fn admin_policy() -> PermissionPolicy {
     })
 }
 
+/// The welcome text of the pinned Murmur image's configuration, which its `ServerSync` carries.
+const WELCOME_TEXT: &str =
+    "<br />Welcome to this server, running the official Mumble Docker image.<br />Enjoy your stay!<br />";
+
 impl FakeBackend {
     pub(crate) fn new() -> Self {
         Self::with(|builder| builder)
@@ -199,6 +203,7 @@ impl FakeBackend {
         let mut builder = FakeServer::builder()
             .channel(1, 0, "Lobby")
             .channel(2, 0, "Music")
+            .welcome_text(WELCOME_TEXT)
             .permission_policy(admin_policy());
         for number in 0..ADMIN_ACCOUNTS {
             builder = builder

@@ -226,7 +226,9 @@ pub fn render_message(message: &Message, names: &Names) -> String {
         Message::ServerSync(m) => {
             let mut line = Line::new("ServerSync");
             line.opt("session", m.session.map(session));
+            line.opt("max_bandwidth", m.max_bandwidth);
             line.opt("permissions", m.permissions.map(|bits| format!("{bits:#x}")));
+            line.text("welcome_text", m.welcome_text.as_ref());
             line.text
         }
         Message::ChannelRemove(m) => format!("ChannelRemove channel={}", channel(m.channel_id)),
@@ -364,6 +366,20 @@ mod tests {
         assert_eq!(
             render_message(&message, &names),
             r#"UserState session=target actor=alice channel=lobby self_mute=true comment="hi \"x\"""#
+        );
+    }
+
+    #[test]
+    fn server_sync_renders_bandwidth_and_welcome_text() {
+        let sync = Message::ServerSync(proto::ServerSync {
+            session: Some(2),
+            max_bandwidth: Some(558_000),
+            welcome_text: Some("hi".to_owned()),
+            permissions: Some(0xb0e),
+        });
+        assert_eq!(
+            render_message(&sync, &Names::new()),
+            "ServerSync session=#2 max_bandwidth=558000 permissions=0xb0e welcome_text=\"hi\""
         );
     }
 
