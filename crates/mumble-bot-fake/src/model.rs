@@ -29,6 +29,9 @@ pub(crate) struct ChannelRecord {
     pub(crate) description: String,
     pub(crate) description_hash: Option<Vec<u8>>,
     pub(crate) links: BTreeSet<u32>,
+    /// The bytes of a name that is not valid UTF-8, announced verbatim in the handshake burst while `name` still
+    /// holds their repaired text.
+    pub(crate) raw_name: Option<Vec<u8>>,
     /// Who created the channel with a `ChannelState` and so holds an ACL on it (`Messages.cpp:1394-1413`).
     pub(crate) owner: Option<Owner>,
 }
@@ -52,6 +55,7 @@ impl ChannelRecord {
             description: String::new(),
             description_hash: None,
             links: BTreeSet::new(),
+            raw_name: None,
             owner: None,
         }
     }

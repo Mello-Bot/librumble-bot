@@ -479,6 +479,21 @@ async fn push_raw_delivers_invalid_utf8_that_librumble_repairs() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_channel_name_that_is_not_utf8_reaches_the_client_in_the_burst() {
+    let server = FakeServer::builder()
+        .channel(1, 0, "x")
+        .channel_name_bytes(1, b"ab\xff")
+        .build();
+    let (_, result) = login_from(&server, crate::DEFAULT_ADDRESS, "alice").await;
+    let (client, _) = result.unwrap();
+    assert_eq!(client.repaired_decodes(), 1, "the handshake repaired the name");
+    assert_eq!(
+        server.channels().iter().find(|c| c.id == 1).map(|c| c.name.clone()),
+        Some("ab\u{fffd}".to_owned())
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn push_bytes_can_cut_a_frame_in_half() {
     let server = FakeServer::new();
     let (id, mut client, _) = login(&server, "alice").await;

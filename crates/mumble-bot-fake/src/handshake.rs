@@ -18,6 +18,7 @@ use mumble_client::handshake::{pack_version_v2, to_legacy_version};
 use mumble_client::message::Message;
 use mumble_client::mumble_proto::tcp as proto;
 use mumble_client::mumble_proto::tcp::reject::RejectType;
+use mumble_client::tcp::{Frame, MessageType};
 
 use crate::model::{UserRecord, valid_user_name};
 use crate::perms::{Subject, perm};
@@ -363,6 +364,35 @@ fn kick_ghost(state: &mut State, old_session: u32, old_conn: Option<ConnId>, new
     state.broadcast(&announced, Some(new_conn));
 }
 
+/// The `ChannelState` of a channel whose name is not valid UTF-8, as raw bytes: id, parent and the name verbatim.
+/// `None` for a channel without such a name, or one that was renamed since.
+fn raw_channel_state(channel_id: u32, channel: &crate::model::ChannelRecord) -> Option<Message> {
+    fn varint(mut value: u32, out: &mut Vec<u8>) {
+        while value >= 0x80 {
+            out.push(u8::try_from(value & 0x7f).unwrap_or(0) | 0x80);
+            value >>= 7;
+        }
+        out.push(u8::try_from(value).unwrap_or(0));
+    }
+    let raw = channel
+        .raw_name
+        .as_ref()
+        .filter(|raw| String::from_utf8_lossy(raw) == channel.name)?;
+    let mut payload = vec![0x08];
+    varint(channel_id, &mut payload);
+    if let Some(parent) = channel.parent {
+        payload.push(0x10);
+        varint(parent, &mut payload);
+    }
+    payload.push(0x1a);
+    varint(u32::try_from(raw.len()).ok()?, &mut payload);
+    payload.extend_from_slice(raw);
+    Some(Message::Other(Frame {
+        type_id: MessageType::ChannelState.into(),
+        payload: payload.into(),
+    }))
+}
+
 /// The messages a new user gets, `CryptSetup` to `ServerConfig`. `permission_queries` are the `PermissionQuery`s
 /// of `userEnterChannel`, which come right before the own `UserState`.
 fn burst(
@@ -417,7 +447,10 @@ fn burst(
         } else if !channel.description.is_empty() {
             message.description = Some(channel.description.clone());
         }
-        out.push(Message::ChannelState(message));
+        match raw_channel_state(channel_id, channel) {
+            Some(raw) => out.push(raw),
+            None => out.push(Message::ChannelState(message)),
+        }
         queue.extend(
             state
                 .channels

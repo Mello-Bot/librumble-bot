@@ -584,6 +584,18 @@ impl FakeServerBuilder {
         self
     }
 
+    /// Names a channel of the builder with bytes that need not be valid UTF-8. The handshake burst carries them
+    /// verbatim, as a server that forwards an unchecked name would; the model keeps the repaired text (invalid
+    /// sequences become U+FFFD, as librumble's decoding reads them).
+    #[must_use]
+    pub fn channel_name_bytes(mut self, id: u32, name: &[u8]) -> Self {
+        if let Some(channel) = self.channels.get_mut(&id) {
+            channel.name = String::from_utf8_lossy(name).into_owned();
+            channel.raw_name = Some(name.to_vec());
+        }
+        self
+    }
+
     /// Limits the users of a channel of the builder (`0` is unlimited).
     #[must_use]
     pub fn channel_max_users(mut self, id: u32, max_users: u32) -> Self {
