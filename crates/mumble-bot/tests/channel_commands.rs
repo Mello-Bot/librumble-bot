@@ -31,6 +31,7 @@ on_the_fake!(
     create_channel_denied_without_permission,
     create_channel_with_a_taken_name_is_denied,
     temporary_channel_create_moves_the_creator_in,
+    channel_ids_follow_the_highest_stored_id,
     rename_channel_applied,
     rename_to_same_name_is_denied_channel_name,
     channel_edits_denied_without_permission,

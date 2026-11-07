@@ -132,6 +132,48 @@ pub(crate) async fn temporary_channel_create_moves_the_creator_in<B: Backend>(ba
     assert!(admin.bot.state().channel(channel.id).is_none());
 }
 
+/// A new channel takes one above the highest stored id, temporary ones included in the rule: the id of a removed
+/// channel comes back only when it was the highest one, and a live channel's id is skipped.
+pub(crate) async fn channel_ids_follow_the_highest_stored_id<B: Backend>(backend: &B) {
+    let admin = backend.bot(Role::Privileged).await;
+    let first = scratch(backend, &admin, "idsa").await;
+    let second = scratch(backend, &admin, "idsb").await;
+    assert_eq!(second.0, first.0 + 1);
+    tidy(&admin, first).await;
+    let third = scratch(backend, &admin, "idsc").await;
+    assert_eq!(
+        third.0,
+        second.0 + 1,
+        "the id of the removed channel is not reused while a higher one exists"
+    );
+    tidy(&admin, third).await;
+    let fourth = scratch(backend, &admin, "idsd").await;
+    assert_eq!(fourth, third, "the highest id is free again");
+    let temporary = admin
+        .bot
+        .create_channel(backend.lobby(), unique("idst"), true)
+        .await
+        .unwrap()
+        .applied()
+        .unwrap();
+    assert_eq!(
+        temporary.id.0,
+        fourth.0 + 1,
+        "a temporary channel takes the next id as well"
+    );
+    admin
+        .bot
+        .join_channel(backend.lobby())
+        .await
+        .unwrap()
+        .applied()
+        .unwrap();
+    settle().await;
+    settle().await;
+    tidy(&admin, fourth).await;
+    tidy(&admin, second).await;
+}
+
 /// Rename, with the new name visible in the returned channel and to others.
 pub(crate) async fn rename_channel_applied<B: Backend>(backend: &B) {
     let admin = backend.bot(Role::Privileged).await;

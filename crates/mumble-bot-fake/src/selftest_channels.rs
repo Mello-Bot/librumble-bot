@@ -214,15 +214,20 @@ async fn creating_a_channel_tells_everybody_including_the_requester() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_persistent_channel_takes_the_smallest_free_id() {
+async fn a_channel_takes_one_above_the_highest_persistent_id() {
+    // `Server::addChannel` of v1.5.939: `SELECT MAX(channel_id)+1`; the id of a removed channel comes back only when
+    // it was the highest one.
     let server = tree().build();
     let (mut admin, _bob, _carol) = trio(&server).await;
     channel_state(&mut admin, create(0, "four")).await;
     channel_state(&mut admin, create(0, "five")).await;
     assert_eq!(channel_remove(&mut admin, 4).await.len(), 1);
+    channel_state(&mut admin, create(0, "six")).await;
+    assert_eq!(channel(&server, 6).name, "six", "4 is free but 5 is the highest");
+    assert!(!has_channel(&server, 4));
+    assert_eq!(channel_remove(&mut admin, 6).await.len(), 1);
     channel_state(&mut admin, create(0, "again")).await;
-    assert_eq!(channel(&server, 4).name, "again", "the freed id comes back");
-    assert_eq!(channel(&server, 5).name, "five");
+    assert_eq!(channel(&server, 6).name, "again", "the highest id is free again");
 }
 
 #[tokio::test(start_paused = true)]
@@ -403,13 +408,14 @@ async fn only_creation_is_rate_limited() {
 
 #[tokio::test(start_paused = true)]
 async fn a_temporary_channel_moves_its_creator_in_and_goes_when_empty() {
-    // `Messages.cpp:1444-1455`; ids count down from `i32::MAX` (`Server.cpp:3258-3265`).
+    // `Messages.cpp:1444-1455`; a temporary channel takes an id like any other, one above the highest persistent one
+    // (`Server::addChannel` of v1.5.939).
     let server = tree().build();
     let (mut admin, mut bob, _carol) = trio(&server).await;
     let mut request = create(0, "pop-up");
     request.temporary = Some(true);
     let own = channel_state(&mut admin, request).await;
-    let top = u32::try_from(i32::MAX).unwrap();
+    let top = 4;
     let kinds: Vec<&str> = own
         .iter()
         .filter_map(|m| match m {
@@ -427,7 +433,7 @@ async fn a_temporary_channel_moves_its_creator_in_and_goes_when_empty() {
     assert_eq!(user_channel(&server, admin.session), top);
     assert_eq!(channel_states(&window(&mut bob).await).len(), 1);
 
-    // A second one counts down, and a temporary channel cannot be a parent.
+    // A second one takes the same id once the first is gone, and a temporary channel cannot be a parent.
     enter(&mut admin, 0).await;
     assert!(!has_channel(&server, top), "left empty, the channel is removed");
     let mut next = create(0, "second");
@@ -436,6 +442,27 @@ async fn a_temporary_channel_moves_its_creator_in_and_goes_when_empty() {
     assert!(has_channel(&server, top), "the freed id is taken again");
     let under_temporary = channel_state(&mut admin, create(top, "child")).await;
     assert_denied(&under_temporary, DenyType::TemporaryChannel);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_persistent_channel_skips_the_id_of_a_live_temporary_one() {
+    // `Server::addChannel`: `while (qhChannels.contains(id)) ++id`, "temporary channels might complicate this".
+    let server = tree().build();
+    let (mut admin, _bob, _carol) = trio(&server).await;
+    let mut request = create(0, "pop-up");
+    request.temporary = Some(true);
+    channel_state(&mut admin, request).await;
+    assert!(channel(&server, 4).temporary);
+    channel_state(&mut admin, create(0, "after")).await;
+    assert_eq!(channel(&server, 5).name, "after", "4 holds the temporary channel");
+    let mut second = create(0, "another");
+    second.temporary = Some(true);
+    channel_state(&mut admin, second).await;
+    assert_eq!(
+        channel(&server, 6).name,
+        "another",
+        "5 is persistent now, so the next temporary id is 6"
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -9,9 +9,10 @@
 //!
 //! Choices where the sources are silent or not among the fetched files:
 //!
-//! - Channel ids: a persistent channel gets the smallest id above 0 that no channel uses (the database's
-//!   `getNextAvailableChannelID`, which is not among the fetched files); a temporary channel gets the largest
-//!   `i32` that is free, counting down (`Server.cpp:3258-3265`).
+//! - Channel ids: a channel, persistent or temporary, gets one above the highest persistent id, skipping the ids live
+//!   channels use (`Server::addChannel` of Murmur v1.5.939, `ServerDB.cpp:1818-1832`, which is what the pinned
+//!   image runs; the development source, `createNewChannel`, allocates temporary ids downwards from `i32::MAX`, which the image
+//!   does not do).
 //! - Children are visited in id order, users in session order. Murmur keeps insertion order (`qlChannels`,
 //!   `qlUsers`), which differs when a channel was moved or an id was reused; only the order of the messages of
 //!   one cascade can differ.
@@ -141,14 +142,18 @@ impl State {
         }
     }
 
-    /// The id of the next channel (`Server::createNewChannel`).
-    fn next_channel_id(&self, temporary: bool) -> Option<u32> {
-        if temporary {
-            let top = u32::try_from(i32::MAX).unwrap_or(u32::MAX);
-            (0..=top).rev().find(|id| !self.channels.contains_key(id))
-        } else {
-            (1..=u32::MAX).find(|id| !self.channels.contains_key(id))
-        }
+    /// The id of the next channel, persistent or temporary alike (`Server::addChannel` of Murmur v1.5.939):
+    /// one above the highest id the database holds, which are the persistent channels, and then upwards past every
+    /// id a live channel uses. The id of a removed channel is only reused when it was the highest.
+    fn next_channel_id(&self) -> Option<u32> {
+        let highest = self
+            .channels
+            .iter()
+            .filter(|(_, record)| !record.temporary)
+            .map(|(id, _)| *id)
+            .max()
+            .unwrap_or(0);
+        (highest.checked_add(1)?..=u32::MAX).find(|id| !self.channels.contains_key(id))
     }
 }
 
@@ -265,7 +270,7 @@ fn create_channel(state: &mut State, ctx: &mut Ctx, src: u32, mut msg: proto::Ch
         return;
     }
 
-    let Some(id) = state.next_channel_id(temporary) else {
+    let Some(id) = state.next_channel_id() else {
         return;
     };
     let mut record = ChannelRecord::new(Some(parent), name);
