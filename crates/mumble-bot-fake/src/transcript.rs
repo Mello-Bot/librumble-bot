@@ -200,7 +200,7 @@ impl Line {
     }
 }
 
-/// The transcript line of one message: its type and the fields command matchers read.
+/// The transcript line of one message: its type and the fields command matchers read, permission bits in hex.
 ///
 /// Ping timestamps, key material and version blobs are left out because they differ between runs.
 #[must_use]
@@ -226,6 +226,7 @@ pub fn render_message(message: &Message, names: &Names) -> String {
         Message::ServerSync(m) => {
             let mut line = Line::new("ServerSync");
             line.opt("session", m.session.map(session));
+            line.opt("permissions", m.permissions.map(|bits| format!("{bits:#x}")));
             line.text
         }
         Message::ChannelRemove(m) => format!("ChannelRemove channel={}", channel(m.channel_id)),
@@ -295,12 +296,20 @@ pub fn render_message(message: &Message, names: &Names) -> String {
         Message::ContextAction(_) => "ContextAction".to_owned(),
         Message::UserList(_) => "UserList".to_owned(),
         Message::VoiceTarget(_) => "VoiceTarget".to_owned(),
-        Message::PermissionQuery(_) => "PermissionQuery".to_owned(),
+        Message::PermissionQuery(m) => render_permission_query(m, names),
         Message::UserStats(_) => "UserStats".to_owned(),
         Message::SuggestConfig(_) => "SuggestConfig".to_owned(),
         Message::PluginDataTransmission(_) => "PluginDataTransmission".to_owned(),
         Message::Other(frame) => format!("Other type={} len={}", frame.type_id, frame.payload.len()),
     }
+}
+
+fn render_permission_query(m: &proto::PermissionQuery, names: &Names) -> String {
+    let mut line = Line::new("PermissionQuery");
+    line.opt("channel", m.channel_id.map(|id| names.channel_name(id)));
+    line.opt("permissions", m.permissions.map(|bits| format!("{bits:#x}")));
+    line.flag("flush", m.flush);
+    line.text
 }
 
 fn render_user_state(m: &proto::UserState, names: &Names) -> String {
@@ -355,6 +364,28 @@ mod tests {
         assert_eq!(
             render_message(&message, &names),
             r#"UserState session=target actor=alice channel=lobby self_mute=true comment="hi \"x\"""#
+        );
+    }
+
+    #[test]
+    fn permission_bits_render_in_hex() {
+        let sync = Message::ServerSync(proto::ServerSync {
+            session: Some(2),
+            permissions: Some(0xb0e),
+            ..Default::default()
+        });
+        assert_eq!(
+            render_message(&sync, &Names::new()),
+            "ServerSync session=#2 permissions=0xb0e"
+        );
+        let query = Message::PermissionQuery(proto::PermissionQuery {
+            channel_id: Some(0),
+            permissions: Some(0x800_0b0e),
+            flush: Some(true),
+        });
+        assert_eq!(
+            render_message(&query, &Names::new().channel(0, "root")),
+            "PermissionQuery channel=root permissions=0x8000b0e flush=true"
         );
     }
 

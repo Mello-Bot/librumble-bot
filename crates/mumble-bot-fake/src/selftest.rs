@@ -108,10 +108,10 @@ async fn handshake_sends_the_burst_in_murmur_order() {
             "ChannelState channel=#1 parent=#0 name=\"Lobby\" position=0 max_users=0",
             "ChannelState channel=#3 parent=#0 name=\"Other\" position=0 max_users=0",
             "ChannelState channel=#2 parent=#1 name=\"Deep\" position=0 max_users=0",
-            "PermissionQuery",
+            "PermissionQuery channel=#0 permissions=0xb0e",
             "UserState session=#2 name=\"alice\" channel=#0",
             "UserState session=#1 name=\"carol\" channel=#1",
-            "ServerSync session=#2",
+            "ServerSync session=#2 permissions=0xb0e",
             "ServerConfig message_length=5000 image_message_length=131072 allow_html=true max_users=100",
         ]
     );

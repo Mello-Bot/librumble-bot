@@ -176,7 +176,7 @@ async fn superuser_gets_every_permission_and_no_permission_query() {
     assert!(
         !crate::selftest::lines(&server, id)
             .iter()
-            .any(|line| line == "PermissionQuery")
+            .any(|line| line.starts_with("PermissionQuery"))
     );
     assert_eq!(outcome.user_states[0].user_id, Some(0));
 }
@@ -788,7 +788,10 @@ async fn a_move_tells_the_user_its_permission_for_the_channel_before_the_echo() 
     // The handshake told bob about the root; the lobby is new, its parent is not.
     assert_eq!(
         show(&w),
-        ["PermissionQuery", "UserState session=bob actor=bob channel=lobby"]
+        [
+            "PermissionQuery channel=lobby permissions=0xb0e",
+            "UserState session=bob actor=bob channel=lobby"
+        ]
     );
     match &w[0] {
         Message::PermissionQuery(query) => {
@@ -808,7 +811,10 @@ async fn a_move_tells_the_user_its_permission_for_the_channel_before_the_echo() 
     .await;
     assert_eq!(
         show(&w),
-        ["PermissionQuery", "UserState session=bob actor=bob channel=deep"]
+        [
+            "PermissionQuery channel=deep permissions=0xb0e",
+            "UserState session=bob actor=bob channel=deep"
+        ]
     );
     // Back in a channel it was told about: no query.
     let w = command(
@@ -894,7 +900,10 @@ async fn moving_another_user_needs_move_in_the_channel_it_leaves() {
     let w = window(&mut peers[2]).await;
     assert_eq!(
         show(&w),
-        ["PermissionQuery", "UserState session=carol actor=admin channel=lobby"]
+        [
+            "PermissionQuery channel=lobby permissions=0xb0e",
+            "UserState session=carol actor=admin channel=lobby"
+        ]
     );
     assert_eq!(user(&server, 3).channel_id, 1);
 }
