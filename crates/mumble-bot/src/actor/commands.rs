@@ -381,6 +381,7 @@ mod tests {
             state,
             events,
             stats: Arc::new(StatsAtomics::default()),
+            voice_packets: None,
             first: None,
         });
         (actor, config)

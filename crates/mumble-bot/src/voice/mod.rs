@@ -9,6 +9,9 @@
 //! Voice goes over UDP, encrypted, while UDP works, and through the plaintext TCP tunnel otherwise; librumble encodes
 //! a tunnel packet without encryption because TCP is already inside TLS. `udp::UdpPolicy` chooses the transport
 //! from UDP pings and pongs (see that module), `datagram::DatagramPath` is the socket behind it.
+//!
+//! With raw receive on, the audio of other users, from UDP datagrams (decrypted) and from the tunnel (plaintext),
+//! goes to the consumer as [`VoicePacket`]s; see `receive`.
 
 mod bitrate;
 mod datagram;
@@ -16,6 +19,8 @@ mod gain;
 mod pacer;
 mod playback;
 mod receive;
+#[cfg(test)]
+mod receive_tests;
 mod source;
 mod task;
 mod udp;
@@ -28,6 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use bytes::Bytes;
 use mumble_client::codec::{Encoder, Preset, SAMPLE_RATE};
 use mumble_client::mumble_proto::tcp::{CryptSetup, Version};
 use mumble_client::voice::{VoiceSession, WireFormat};
@@ -38,7 +44,9 @@ use tracing::{debug, warn};
 
 pub use gain::Gain;
 pub use playback::{Playback, PlaybackEnd};
+pub use receive::{VoicePacket, VoicePackets};
 
+pub(crate) use receive::{RawSink, channel as packet_channel};
 pub(crate) use source::PcmSource;
 pub(crate) use task::VoiceTask;
 
@@ -47,7 +55,7 @@ use crate::io::VoiceJob;
 use crate::stats::{CryptCounters, StatsAtomics};
 
 use datagram::DatagramPath;
-use task::UdpParts;
+use task::{RawParts, UdpParts};
 
 /// Capacity of the actor's command channel to the voice task, and of the channel back.
 const CHANNEL_CAPACITY: usize = 16;
@@ -139,6 +147,8 @@ pub(crate) enum VoiceLink {
     Running {
         commands: mpsc::Sender<VoiceCommand>,
         from_task: mpsc::Receiver<VoiceToActor>,
+        /// Carries the packets the server sent through the TCP tunnel; `None` without raw receive.
+        tunnel: Option<mpsc::Sender<Bytes>>,
     },
 }
 
@@ -152,6 +162,8 @@ pub(crate) struct ConnectionVoice<'a> {
     /// Whether UDP was found broken on an earlier connection of the bot (kept in memory only, never persisted); the
     /// voice task keeps it up to date.
     pub(crate) known_broken: &'a Arc<AtomicBool>,
+    /// Where received audio goes; `None` unless the bot receives raw voice.
+    pub(crate) raw: Option<&'a RawSink>,
     /// The bandwidth the bot asks for, in bits per second.
     pub(crate) requested_bandwidth: u32,
     /// The bandwidth the server allows.
@@ -200,6 +212,7 @@ fn start_with_path(
         crypt_setup,
         server_version,
         known_broken,
+        raw,
         udp_mode: _,
         udp_peer: _,
     } = connection;
@@ -211,6 +224,19 @@ fn start_with_path(
         Ok(session) => {
             let (commands, command_rx) = mpsc::channel(CHANNEL_CAPACITY);
             let (to_actor, from_task) = mpsc::channel(CHANNEL_CAPACITY);
+            let (tunnel, raw) = match raw {
+                Some(sink) => {
+                    let (tunnel, packets) = mpsc::channel(sink.capacity());
+                    (
+                        Some(tunnel),
+                        Some(RawParts {
+                            sink: sink.clone(),
+                            tunnel: packets,
+                        }),
+                    )
+                }
+                None => (None, None),
+            };
             let task = VoiceTask::new(task::TaskParts {
                 session,
                 commands: command_rx,
@@ -222,11 +248,19 @@ fn start_with_path(
                     path,
                     known_broken: Arc::clone(known_broken),
                 }),
+                raw,
                 channels: channel_count(channels),
                 requested_bandwidth,
                 server_bandwidth,
             });
-            (VoiceLink::Running { commands, from_task }, Some(task))
+            (
+                VoiceLink::Running {
+                    commands,
+                    from_task,
+                    tunnel,
+                },
+                Some(task),
+            )
         }
     }
 }
@@ -291,6 +325,18 @@ impl VoiceLink {
             && let Err(error) = commands.try_send(command)
         {
             warn!(%error, "the voice task did not take a command");
+        }
+    }
+
+    /// Hands a packet the server sent through the TCP tunnel to the voice task, which forwards it when it is audio
+    /// of a known session. A full queue drops the packet and counts it; without raw receive nothing is queued.
+    pub(crate) fn tunnel_packet(&self, packet: Bytes, stats: &StatsAtomics) {
+        if let Self::Running {
+            tunnel: Some(tunnel), ..
+        } = self
+            && let Err(mpsc::error::TrySendError::Full(_)) = tunnel.try_send(packet)
+        {
+            stats.add_voice_packet_dropped();
         }
     }
 

@@ -5,7 +5,7 @@
 //! When the last handle is dropped the bot shuts down as if [`Bot::shutdown`] had been called.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 use tokio::io::AsyncRead;
@@ -15,13 +15,13 @@ use tracing::{Instrument as _, info_span};
 
 use crate::actor::{self, Request};
 use crate::command::{Answer, CommandError, CommandKind, CommandResult, Outcome, Payload, TextOutcome, TextTarget};
-use crate::config::{BotConfig, ConfigError};
+use crate::config::{BotConfig, ConfigError, VoiceReceive};
 use crate::connect::{ConnectError, Connector, TcpTlsConnector};
 use crate::event::Events;
 use crate::ids::{ChannelId, ConnectionSeq, SessionId};
 use crate::state::{Channel, ServerState, User};
 use crate::stats::{BotStats, OutcomeKind, StatsAtomics};
-use crate::voice::{Gain, PlayError, PlayRequest, Playback};
+use crate::voice::{self, Gain, PlayError, PlayRequest, Playback, VoicePackets};
 
 /// Where a bot stands in its connection cycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +70,8 @@ struct Shared {
     /// as long as any handle exists, and [`Events::recv`] would never report `Closed`.
     events: broadcast::WeakSender<Arc<crate::event::EventEnvelope>>,
     stats: Arc<StatsAtomics>,
+    /// The raw voice queue until a consumer takes it; `None` without raw receive.
+    voice_packets: Mutex<Option<VoicePackets>>,
 }
 
 impl fmt::Debug for Bot {
@@ -147,6 +149,13 @@ impl Bot {
         let (state_tx, state_rx) = watch::channel(Arc::new(ServerState::disconnected(0)));
         let (events_tx, events_rx) = broadcast::channel(config.limits.event_capacity);
         let stats = Arc::new(StatsAtomics::default());
+        let (voice_sender, voice_packets) = match config.voice.receive {
+            VoiceReceive::Raw => {
+                let (sender, packets) = voice::packet_channel(config.limits.voice_packet_queue);
+                (Some(sender), Some(packets))
+            }
+            _ => (None, None),
+        };
         let label = config.label.clone();
         let span = info_span!("mumble_bot", bot = %label);
         let args = actor::Args {
@@ -157,6 +166,7 @@ impl Bot {
             state: state_tx,
             events: events_tx.clone(),
             stats: Arc::clone(&stats),
+            voice_packets: voice_sender,
             first,
         };
         // The actor reports its end through the status, so the join handle is not kept.
@@ -169,6 +179,7 @@ impl Bot {
                 state: state_rx,
                 events: events_tx.downgrade(),
                 stats: Arc::clone(&stats),
+                voice_packets: Mutex::new(voice_packets),
             }),
         };
         Ok((bot, Events::new(events_rx, stats)))
@@ -518,7 +529,8 @@ impl Bot {
     ///
     /// One playback runs at a time: a second call ends the first with [`PlaybackEnd::Replaced`](crate::voice::PlaybackEnd::Replaced). Dropping the
     /// returned [`Playback`] does not stop it; the playback also ends with [`PlaybackEnd::Disconnected`](crate::voice::PlaybackEnd::Disconnected) when the
-    /// connection ends. Voice goes through the TCP tunnel.
+    /// connection ends. Voice goes over UDP while UDP works and through the TCP tunnel otherwise
+    /// ([`UdpMode`](crate::config::UdpMode)).
     ///
     /// The server silently drops the audio of a user who is muted, suppressed or self-muted, and the bot does not
     /// check: the playback runs, nobody hears it.
@@ -572,6 +584,21 @@ impl Bot {
             .await
             .map_err(|_| CommandError::Terminated)?;
         answer.await.map_err(|_| CommandError::Terminated)
+    }
+
+    /// The queue of raw voice packets of other users, with [`VoiceReceive::Raw`].
+    ///
+    /// Returns the queue the first time and `None` afterwards, and always `None` while receive is off: one consumer
+    /// reads it. Packets are queued from the start, whether or not this has been called, until
+    /// `ResourceLimits::voice_packet_queue` is reached; later ones are dropped and counted in
+    /// [`BotStats::voice_packets_dropped`](crate::stats::BotStats::voice_packets_dropped). Only audio of sessions in
+    /// [`Bot::state`] is delivered, and nothing is decoded. The queue lasts across reconnects.
+    pub fn voice_packets(&self) -> Option<VoicePackets> {
+        self.shared
+            .voice_packets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// Shuts the bot down and waits until it has stopped. Idempotent.

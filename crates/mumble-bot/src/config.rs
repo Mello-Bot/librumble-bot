@@ -117,7 +117,11 @@ pub enum VoiceReceive {
     /// Incoming audio is discarded (the default).
     #[default]
     Off,
-    /// Incoming audio from known sessions is forwarded as raw Opus packets.
+    /// Incoming audio from sessions in the state cache is forwarded as raw Opus packets, fetched with
+    /// [`Bot::voice_packets`](crate::bot::Bot::voice_packets); nothing is decoded.
+    ///
+    /// Needs voice on the connection (a usable `CryptSetup` and a server of Mumble 1.5 or later); without it no
+    /// packet arrives.
     Raw,
 }
 
@@ -260,6 +264,9 @@ pub struct ResourceLimits {
     pub max_in_flight: usize,
     /// Bytes of incoming messages queued for the actor (default 16 MiB).
     pub inbound_bytes: usize,
+    /// Capacity of the queue of raw voice packets, and of the queue that carries tunnelled packets to the voice
+    /// task, with [`VoiceReceive::Raw`] (default 256). A packet that finds a queue full is dropped and counted.
+    pub voice_packet_queue: usize,
 }
 
 /// The largest `event_capacity`, `request_queue` and `lane_capacity` accepted: far above any useful size, and
@@ -279,6 +286,7 @@ impl Default for ResourceLimits {
             lane_capacity: 256,
             max_in_flight: 32,
             inbound_bytes: 16 * 1024 * 1024,
+            voice_packet_queue: 256,
         }
     }
 }
@@ -527,6 +535,7 @@ impl ResourceLimits {
             ("limits.lane_capacity", self.lane_capacity),
             ("limits.max_in_flight", self.max_in_flight),
             ("limits.inbound_bytes", self.inbound_bytes),
+            ("limits.voice_packet_queue", self.voice_packet_queue),
         ];
         if let Some((name, _)) = positive.into_iter().find(|&(_, value)| value == 0) {
             return Err(ConfigError::InvalidLimit(name));
@@ -536,6 +545,7 @@ impl ResourceLimits {
             ("limits.event_capacity", self.event_capacity),
             ("limits.request_queue", self.request_queue),
             ("limits.lane_capacity", self.lane_capacity),
+            ("limits.voice_packet_queue", self.voice_packet_queue),
         ];
         match bounded.into_iter().find(|&(_, value)| value > MAX_QUEUE_CAPACITY) {
             Some((name, _)) => Err(ConfigError::InvalidLimit(name)),
@@ -751,7 +761,7 @@ mod tests {
     #[test]
     fn zero_limits_are_refused_by_name() {
         type Setter = fn(&mut ResourceLimits);
-        let cases: [(&str, Setter); 7] = [
+        let cases: [(&str, Setter); 8] = [
             ("limits.max_users", |l| l.max_users = 0),
             ("limits.max_channels", |l| l.max_channels = 0),
             ("limits.event_capacity", |l| l.event_capacity = 0),
@@ -759,6 +769,7 @@ mod tests {
             ("limits.lane_capacity", |l| l.lane_capacity = 0),
             ("limits.max_in_flight", |l| l.max_in_flight = 0),
             ("limits.inbound_bytes", |l| l.inbound_bytes = 0),
+            ("limits.voice_packet_queue", |l| l.voice_packet_queue = 0),
         ];
         for (name, set) in cases {
             let mut config = valid();
@@ -770,10 +781,11 @@ mod tests {
     #[test]
     fn queue_capacities_above_the_maximum_are_refused_so_that_spawn_cannot_panic() {
         type Setter = fn(&mut ResourceLimits, usize);
-        let cases: [(&str, Setter); 3] = [
+        let cases: [(&str, Setter); 4] = [
             ("limits.event_capacity", |l, v| l.event_capacity = v),
             ("limits.request_queue", |l, v| l.request_queue = v),
             ("limits.lane_capacity", |l, v| l.lane_capacity = v),
+            ("limits.voice_packet_queue", |l, v| l.voice_packet_queue = v),
         ];
         for (name, set) in cases {
             for too_big in [MAX_QUEUE_CAPACITY + 1, usize::MAX >> 1, usize::MAX] {

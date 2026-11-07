@@ -30,7 +30,7 @@ use crate::event::{Event, EventEnvelope};
 use crate::ids::{ConnectionSeq, SessionId};
 use crate::state::{ServerState, StateError, StateLimits, StateMut};
 use crate::stats::{StatsAtomics, Welford};
-use crate::voice::{ConnectionVoice, PlayError, PlayRequest};
+use crate::voice::{ConnectionVoice, PlayError, PlayRequest, RawSink, VoicePacket};
 
 /// What a [`Bot`](crate::bot::Bot) handle asks of the actor.
 #[derive(Debug)]
@@ -76,6 +76,8 @@ pub(crate) struct Args {
     pub(crate) state: watch::Sender<Arc<ServerState>>,
     pub(crate) events: broadcast::Sender<Arc<EventEnvelope>>,
     pub(crate) stats: Arc<StatsAtomics>,
+    /// The queue of raw voice packets; `None` unless the bot receives raw voice.
+    pub(crate) voice_packets: Option<mpsc::Sender<VoicePacket>>,
     /// Answers `Bot::connect`: the first attempt's result. With it, a failed first attempt ends the bot.
     pub(crate) first: Option<oneshot::Sender<Result<ConnectionSeq, ConnectError>>>,
 }
@@ -116,6 +118,7 @@ struct Actor {
     state_tx: watch::Sender<Arc<ServerState>>,
     events: broadcast::Sender<Arc<EventEnvelope>>,
     stats: Arc<StatsAtomics>,
+    voice_packets: Option<mpsc::Sender<VoicePacket>>,
     first: Option<oneshot::Sender<Result<ConnectionSeq, ConnectError>>>,
     backoff: Backoff,
     state: StateMut,
@@ -153,6 +156,7 @@ impl Actor {
             state,
             events,
             stats,
+            voice_packets,
             first,
         } = args;
         let limits = StateLimits::from(&config.limits);
@@ -174,6 +178,7 @@ impl Actor {
             state_tx: state,
             events,
             stats,
+            voice_packets,
             first,
             seq: 0,
             connection: ConnectionSeq::new(0),
@@ -353,10 +358,15 @@ impl Actor {
         };
         self.connection = connection;
         self.state = state;
+        let raw = self
+            .voice_packets
+            .as_ref()
+            .map(|packets| RawSink::new(packets.clone(), self.state_tx.subscribe(), Arc::clone(&self.stats)));
         let voice = ConnectionVoice {
             udp_mode: self.config.voice.udp,
             udp_peer,
             known_broken: &self.udp_broken,
+            raw: raw.as_ref(),
             requested_bandwidth: self.bandwidth,
             server_bandwidth,
             crypt_setup: outcome.crypt_setup.as_ref(),

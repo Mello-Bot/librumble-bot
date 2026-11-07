@@ -2,12 +2,15 @@
 //!
 //! The task owns the [`VoiceSession`] (single owner, no lock). Its select loop waits for a command of the actor, a
 //! stop request, the first frame of a new playback, the next 20 ms deadline and, last, a datagram from the server;
-//! every arm is cancel-safe. The datagram arm is last so that a flood of incoming voice never delays the pacing.
+//! every arm is cancel-safe. The two arms for incoming voice come last, the datagram first (its pongs decide the
+//! transport), so that a flood of incoming voice never delays the pacing.
 //!
 //! Which transport carries voice is decided by [`UdpPolicy`] from the UDP pings the task sends with every ping tick
 //! of the actor and the pongs it receives. Every datagram is decrypted, so that the crypt state stays in step with
 //! the server and the counters of the TCP pings are accurate; a datagram that does not decrypt may ask the server,
-//! through the actor, to resynchronise ([`ResyncRule`]). Tunnelled packets are never decrypted.
+//! through the actor, to resynchronise ([`ResyncRule`]). Tunnelled packets are never decrypted: the tunnel is
+//! inside TLS and carries the plain packet (ADR-0015), so decrypting one would fail and skew the crypt counters.
+//! With raw receive on, the audio of both paths goes to the [`RawSink`].
 //!
 //! A playback starts when the source has delivered its first frame, so a slow reader does not count as underruns.
 //! From then on one frame is due every 20 ms ([`Pacer`]): a ready frame is amplified, encoded and sent; a tick
@@ -21,7 +24,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use mumble_client::codec::Bitrate;
 use mumble_client::ping::PingStats;
 use mumble_client::voice::{
@@ -36,6 +39,7 @@ use super::bitrate::{BandwidthTooLow, VoiceTransport, plan_bitrate};
 use super::datagram::DatagramPath;
 use super::pacer::{FrameCounter, Pacer};
 use super::playback::{EndGuard, Playback, PlaybackEnd, PlaybackShared};
+use super::receive::RawSink;
 use super::source::{self, FRAME_SAMPLES, Source, SourceItem};
 use super::udp::{ResyncRule, UdpPolicy};
 use super::{PlayError, PlayRequest, VoiceCommand, VoiceToActor, VoiceUnavailable};
@@ -61,6 +65,13 @@ pub(super) struct UdpParts {
     pub(super) known_broken: Arc<AtomicBool>,
 }
 
+/// The raw receive side of a connection's voice.
+pub(super) struct RawParts {
+    pub(super) sink: RawSink,
+    /// The packets the actor read from the TCP tunnel.
+    pub(super) tunnel: mpsc::Receiver<Bytes>,
+}
+
 /// What the voice task is built from.
 pub(super) struct TaskParts {
     pub(super) session: VoiceSession,
@@ -71,6 +82,8 @@ pub(super) struct TaskParts {
     pub(super) crypt: Arc<CryptCounters>,
     /// `None` in tunnel-only mode, without a peer address, or when the socket could not be set up.
     pub(super) udp: Option<UdpParts>,
+    /// `None` unless the bot receives raw voice.
+    pub(super) raw: Option<RawParts>,
     pub(super) channels: usize,
     pub(super) requested_bandwidth: u32,
     pub(super) server_bandwidth: Option<u32>,
@@ -105,6 +118,7 @@ pub(crate) struct VoiceTask {
     stats: Arc<StatsAtomics>,
     crypt: Arc<CryptCounters>,
     udp: Option<UdpState>,
+    raw: Option<RawParts>,
     channels: usize,
     requested: u32,
     server_max: Option<u32>,
@@ -141,6 +155,8 @@ enum Wake {
     Tick,
     /// A datagram of `len` bytes is in the receive buffer, or the socket failed.
     Datagram(io::Result<usize>),
+    /// A packet from the TCP tunnel (`None`: the actor dropped its end).
+    Tunnel(Option<Bytes>),
 }
 
 /// What a tick decided.
@@ -169,6 +185,7 @@ impl VoiceTask {
             stats,
             crypt,
             udp,
+            raw,
             channels,
             requested_bandwidth,
             server_bandwidth,
@@ -199,6 +216,7 @@ impl VoiceTask {
             stats,
             crypt,
             udp,
+            raw,
             channels,
             requested: requested_bandwidth,
             server_max: server_bandwidth,
@@ -226,12 +244,13 @@ impl VoiceTask {
                         return;
                     }
                 }
-                // The actor is gone: its connection tasks are being aborted.
-                Wake::Command(None) => return,
+                // The actor is gone: its connection tasks are being aborted. Its end of the tunnel closes with it.
+                Wake::Command(None) | Wake::Tunnel(None) => return,
                 Wake::Stop => self.stop(),
                 Wake::Primed(item) => self.prime(item),
                 Wake::Tick => self.tick(),
                 Wake::Datagram(received) => self.datagram(received),
+                Wake::Tunnel(Some(packet)) => self.tunnel(&packet),
             }
         }
     }
@@ -246,7 +265,11 @@ impl VoiceTask {
             None => (None, false, None),
         };
         let Self {
-            commands, active, udp, ..
+            commands,
+            active,
+            udp,
+            raw,
+            ..
         } = self;
         tokio::select! {
             biased;
@@ -275,6 +298,12 @@ impl VoiceTask {
                     _ => pending().await,
                 }
             } => Wake::Datagram(received),
+            packet = async {
+                match raw.as_mut() {
+                    Some(raw) => raw.tunnel.recv().await,
+                    None => pending().await,
+                }
+            } => Wake::Tunnel(packet),
         }
     }
 
@@ -427,6 +456,8 @@ impl VoiceTask {
                 udp.resync.on_good(now);
                 if let RawVoiceEvent::Ping { timestamp } = event {
                     pong = Some(udp.policy.on_pong(timestamp, now));
+                } else if let Some(raw) = &self.raw {
+                    raw.sink.deliver(event);
                 }
             }
             Err(VoiceSessionError::Decrypt(_)) => {
@@ -453,6 +484,20 @@ impl VoiceTask {
         }
         if let Some(to) = pong.switch {
             self.switched(to);
+        }
+    }
+
+    /// Handles a packet from the TCP tunnel: plaintext, so it is parsed and never decrypted, which leaves the crypt
+    /// state and its counters alone. Only audio is of use; a tunnelled ping is ignored, as the official client does.
+    fn tunnel(&mut self, packet: &Bytes) {
+        let Some(raw) = &self.raw else {
+            return;
+        };
+        match self.session.decode_tunnel_packet_raw(packet) {
+            Ok(event) => {
+                raw.sink.deliver(event);
+            }
+            Err(error) => debug!(?error, len = packet.len(), "a tunnelled voice packet was not usable"),
         }
     }
 
@@ -691,12 +736,16 @@ mod tests {
                 udp_mode: crate::config::UdpMode::Auto,
                 udp_peer: None,
                 known_broken: &Arc::default(),
+                raw: None,
             },
             lane,
             Arc::clone(&stats),
             Arc::default(),
         );
-        let VoiceLink::Running { commands, from_task } = link else {
+        let VoiceLink::Running {
+            commands, from_task, ..
+        } = link
+        else {
             panic!("voice is unavailable");
         };
         let heard: Heard = Arc::default();
@@ -1094,6 +1143,7 @@ mod tests {
                 udp_mode: crate::config::UdpMode::Auto,
                 udp_peer: None,
                 known_broken: &Arc::default(),
+                raw: None,
             },
             lane,
             stats,
@@ -1406,6 +1456,7 @@ mod tests {
                 udp_mode: crate::config::UdpMode::Auto,
                 udp_peer: None,
                 known_broken: &Arc::default(),
+                raw: None,
             },
             mpsc::channel(1).0,
             Arc::default(),
@@ -1432,6 +1483,7 @@ mod tests {
                 udp_mode: crate::config::UdpMode::Auto,
                 udp_peer: None,
                 known_broken: &Arc::default(),
+                raw: None,
             },
             mpsc::channel(1).0,
             Arc::default(),
@@ -1458,6 +1510,7 @@ mod tests {
                 udp_mode: crate::config::UdpMode::Auto,
                 udp_peer: None,
                 known_broken: &Arc::default(),
+                raw: None,
             },
             mpsc::channel(1).0,
             Arc::default(),

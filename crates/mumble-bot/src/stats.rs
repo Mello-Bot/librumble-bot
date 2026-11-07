@@ -134,6 +134,10 @@ pub struct BotStats {
     pub voice_frames_dropped: u64,
     /// Ticks at which playback had no frame ready.
     pub voice_underruns: u64,
+    /// Raw voice packets queued for [`Bot::voice_packets`](crate::bot::Bot::voice_packets).
+    pub voice_packets_received: u64,
+    /// Raw voice packets dropped because a receive queue was full.
+    pub voice_packets_dropped: u64,
     /// Events subscribers missed because they lagged.
     pub events_lagged: u64,
     /// Blobs not written to the on-disk cache because the store's queue was full.
@@ -225,6 +229,8 @@ pub(crate) struct StatsAtomics {
     voice_frames_sent: AtomicU64,
     voice_frames_dropped: AtomicU64,
     voice_underruns: AtomicU64,
+    voice_packets_received: AtomicU64,
+    voice_packets_dropped: AtomicU64,
     events_lagged: AtomicU64,
     blob_writes_dropped: AtomicU64,
     repaired_decodes: AtomicU64,
@@ -302,6 +308,14 @@ impl StatsAtomics {
         self.voice_underruns.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn add_voice_packet_received(&self) {
+        self.voice_packets_received.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_voice_packet_dropped(&self) {
+        self.voice_packets_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn add_events_lagged(&self, events: u64) {
         self.events_lagged.fetch_add(events, Ordering::Relaxed);
     }
@@ -332,6 +346,8 @@ impl StatsAtomics {
             voice_frames_sent: self.voice_frames_sent.load(Ordering::Relaxed),
             voice_frames_dropped: self.voice_frames_dropped.load(Ordering::Relaxed),
             voice_underruns: self.voice_underruns.load(Ordering::Relaxed),
+            voice_packets_received: self.voice_packets_received.load(Ordering::Relaxed),
+            voice_packets_dropped: self.voice_packets_dropped.load(Ordering::Relaxed),
             events_lagged: self.events_lagged.load(Ordering::Relaxed),
             blob_writes_dropped: self.blob_writes_dropped.load(Ordering::Relaxed),
             repaired_decodes: self.repaired_decodes.load(Ordering::Relaxed),
@@ -405,6 +421,9 @@ mod tests {
         stats.add_voice_frames_sent(50);
         stats.add_voice_frames_dropped(3);
         stats.add_voice_underrun();
+        stats.add_voice_packet_received();
+        stats.add_voice_packet_received();
+        stats.add_voice_packet_dropped();
         stats.add_events_lagged(7);
         stats.add_events_lagged(1);
         stats.add_blob_write_dropped();
@@ -427,6 +446,10 @@ mod tests {
                 snapshot.voice_underruns
             ),
             (50, 3, 1)
+        );
+        assert_eq!(
+            (snapshot.voice_packets_received, snapshot.voice_packets_dropped),
+            (2, 1)
         );
         assert_eq!(snapshot.events_lagged, 8);
         assert_eq!(snapshot.blob_writes_dropped, 1);

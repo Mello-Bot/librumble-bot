@@ -22,14 +22,14 @@ use crate::config::{AudioChannels, UdpMode};
 use crate::io::VoiceJob;
 use crate::stats::{CryptCounters, StatsAtomics};
 
-const KEY: [u8; 16] = [1; 16];
-const CLIENT_NONCE: [u8; 16] = [2; 16];
-const SERVER_NONCE: [u8; 16] = [3; 16];
+pub(super) const KEY: [u8; 16] = [1; 16];
+pub(super) const CLIENT_NONCE: [u8; 16] = [2; 16];
+pub(super) const SERVER_NONCE: [u8; 16] = [3; 16];
 
 /// Samples of one 20 ms mono frame.
 const FRAME: usize = 960;
 
-fn crypt_setup() -> CryptSetup {
+pub(super) fn crypt_setup() -> CryptSetup {
     CryptSetup {
         key: Some(KEY.to_vec()),
         client_nonce: Some(CLIENT_NONCE.to_vec()),
@@ -38,8 +38,8 @@ fn crypt_setup() -> CryptSetup {
 }
 
 /// The server's end of the datagram pair: it decrypts with the nonces the other way round.
-struct Server {
-    peer: MemoryPeer,
+pub(super) struct Server {
+    pub(super) peer: MemoryPeer,
     crypt: VoiceCryptState,
     seen: Vec<(Instant, UdpMessage)>,
     /// Datagrams that did not decrypt.
@@ -47,7 +47,7 @@ struct Server {
 }
 
 impl Server {
-    fn new(peer: MemoryPeer) -> Self {
+    pub(super) fn new(peer: MemoryPeer) -> Self {
         Self {
             peer,
             crypt: VoiceCryptState::new(&KEY, SERVER_NONCE, CLIENT_NONCE),
@@ -57,7 +57,7 @@ impl Server {
     }
 
     /// Reads and decrypts what the bot sent; returns the new messages.
-    fn collect(&mut self) -> Vec<UdpMessage> {
+    pub(super) fn collect(&mut self) -> Vec<UdpMessage> {
         let mut fresh = Vec::new();
         while let Some(datagram) = self.peer.try_recv() {
             match self.crypt.decrypt(&datagram) {
@@ -70,12 +70,12 @@ impl Server {
         fresh
     }
 
-    fn send(&mut self, message: &UdpMessage) {
+    pub(super) fn send(&mut self, message: &UdpMessage) {
         let datagram = self.crypt.encrypt(&udp::encode(message)).expect("encryptable");
         self.peer.send(&datagram);
     }
 
-    fn pong(&mut self, timestamp: u64) {
+    pub(super) fn pong(&mut self, timestamp: u64) {
         self.send(&UdpMessage::Ping(Ping {
             timestamp,
             ..Ping::default()
@@ -154,13 +154,17 @@ fn rig_with_flag(known_broken: Arc<AtomicBool>, requested: u32) -> Rig {
             udp_mode: UdpMode::Auto,
             udp_peer: None,
             known_broken: &known_broken,
+            raw: None,
         },
         Some(path),
         lane,
         Arc::clone(&stats),
         Arc::clone(&crypt),
     );
-    let VoiceLink::Running { commands, from_task } = link else {
+    let VoiceLink::Running {
+        commands, from_task, ..
+    } = link
+    else {
         panic!("voice is unavailable");
     };
     let tunnel: Arc<Mutex<Vec<Audio>>> = Arc::default();

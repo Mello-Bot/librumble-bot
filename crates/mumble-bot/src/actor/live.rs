@@ -373,7 +373,7 @@ impl Actor {
                         pong = Some(ping.timestamp);
                         break;
                     }
-                    forward_to_voice(live, &message);
+                    forward_to_voice(live, &message, &self.stats);
                     match self.state.apply(&message) {
                         Ok(changes) => {
                             self.keep_blobs(&changes);
@@ -506,9 +506,12 @@ impl Actor {
     }
 }
 
-/// Tells the voice task about the messages it cares for: `CryptSetup` and the server's bandwidth.
-fn forward_to_voice(live: &Live, message: &Message) {
+/// Tells the voice task about the messages it cares for: `CryptSetup`, the server's bandwidth and, with raw receive,
+/// the packets of the TCP tunnel.
+fn forward_to_voice(live: &Live, message: &Message, stats: &StatsAtomics) {
     match message {
+        // A reference-counted handle, not a copy of the bytes.
+        Message::UdpTunnel(packet) => live.voice.tunnel_packet(packet.clone(), stats),
         Message::CryptSetup(setup) => live.voice.notify(VoiceCommand::CryptSetup(Box::new(setup.clone()))),
         Message::ServerConfig(config) => {
             if let Some(bandwidth) = config.max_bandwidth {
