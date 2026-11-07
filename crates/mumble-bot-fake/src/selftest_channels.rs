@@ -521,7 +521,7 @@ async fn long_descriptions_travel_as_a_hash_and_short_ones_inline() {
     let made = channel_state(&mut admin, with_hash).await;
     let state = channel_states(&made)[0].clone();
     assert_eq!(state.description, None);
-    assert_eq!(state.description_hash.as_ref().map(Vec::len), Some(40));
+    assert_eq!(state.description_hash.as_ref().map(Vec::len), Some(20));
     assert_eq!(channel(&server, 5).description, long, "the server keeps the text");
     assert_eq!(channel_states(&window(&mut bob).await)[0].description, None);
 

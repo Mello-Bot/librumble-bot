@@ -1085,7 +1085,7 @@ async fn a_short_comment_is_inline_and_a_long_one_travels_as_a_hash() {
         },
     )
     .await;
-    assert_eq!(show(&w), ["UserState session=bob actor=bob comment_hash=<40 bytes>"]);
+    assert_eq!(show(&w), ["UserState session=bob actor=bob comment_hash=<20 bytes>"]);
     assert_eq!(
         show(&window(&mut peers[0]).await),
         show(&w),
@@ -1218,7 +1218,7 @@ async fn the_quirk_broadcasts_the_targets_comment_hash_in_place_of_the_empty_com
         },
     )
     .await;
-    assert_eq!(show(&w), ["UserState session=bob actor=admin comment_hash=<40 bytes>"]);
+    assert_eq!(show(&w), ["UserState session=bob actor=admin comment_hash=<20 bytes>"]);
     assert_eq!(user(&server, 2).comment.len(), 200);
 }
 
@@ -1247,7 +1247,7 @@ async fn textures_follow_the_same_inline_and_hash_rules_and_the_image_limit() {
         },
     )
     .await;
-    assert_eq!(show(&w), ["UserState session=bob actor=bob texture_hash=<40 bytes>"]);
+    assert_eq!(show(&w), ["UserState session=bob actor=bob texture_hash=<20 bytes>"]);
     assert_eq!(user(&server, 2).texture, big);
     let w = command(
         &mut peers[1],

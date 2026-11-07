@@ -5,10 +5,9 @@
 //! message: how long a text may be, when a comment travels as a hash, which names are valid, how a hash is
 //! computed.
 //!
-//! The hash of a comment or texture is the SHA-1 of its bytes, written as 40 lower-case hex digits (as Murmur's
-//! `sha1()` helper does, to the best of the fetched sources: `Server::hashAssign`, `Server.cpp:2481-2495`, assigns
-//! its result straight to the `*_hash` fields, and the helper itself is not among the fetched files). It is
-//! computed here rather than taken from a crate because the fake adds no dependencies.
+//! The hash of a comment, description or texture is the SHA-1 of its bytes as the 20 raw digest bytes, which is
+//! the form a real Murmur puts into the `*_hash` fields (recorded in `tests/transcripts/own_comment_applied.txt` of
+//! `mumble-bot`). It is computed here rather than taken from a crate because the fake adds no dependencies.
 
 use std::collections::BTreeSet;
 
@@ -190,22 +189,12 @@ pub(crate) fn utf16_len(text: &str) -> usize {
 
 /// The hash of a text of at least [`BLOB_INLINE_LIMIT`] units, `None` below it (`Server::hashAssign`).
 pub(crate) fn text_hash(text: &str) -> Option<Vec<u8>> {
-    (utf16_len(text) >= BLOB_INLINE_LIMIT).then(|| hex_sha1(text.as_bytes()))
+    (utf16_len(text) >= BLOB_INLINE_LIMIT).then(|| sha1(text.as_bytes()).to_vec())
 }
 
 /// The hash of a blob of at least [`BLOB_INLINE_LIMIT`] bytes, `None` below it.
 pub(crate) fn bytes_hash(bytes: &[u8]) -> Option<Vec<u8>> {
-    (bytes.len() >= BLOB_INLINE_LIMIT).then(|| hex_sha1(bytes))
-}
-
-fn hex_sha1(bytes: &[u8]) -> Vec<u8> {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = Vec::with_capacity(40);
-    for byte in sha1(bytes) {
-        out.push(DIGITS[usize::from(byte >> 4)]);
-        out.push(DIGITS[usize::from(byte & 0x0f)]);
-    }
-    out
+    (bytes.len() >= BLOB_INLINE_LIMIT).then(|| sha1(bytes).to_vec())
 }
 
 /// SHA-1 (RFC 3174) of `data`.
@@ -386,7 +375,7 @@ mod tests {
     fn hashes_start_at_128_units() {
         assert_eq!(text_hash(&"a".repeat(127)), None);
         let hash = text_hash(&"a".repeat(128)).unwrap();
-        assert_eq!(hash.len(), 40, "forty hex digits");
+        assert_eq!(hash.len(), 20, "the raw digest, not its hex form");
         assert_eq!(bytes_hash(&[0; 127]), None);
         assert!(bytes_hash(&[0; 128]).is_some());
     }
