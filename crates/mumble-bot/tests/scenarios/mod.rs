@@ -6,6 +6,9 @@
 #![allow(dead_code, reason = "every test file uses a different subset of the scenarios")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "test code")]
 
+pub(crate) mod blob;
+pub(crate) mod channel;
+pub(crate) mod text;
 pub(crate) mod user;
 
 use std::sync::Arc;
@@ -14,9 +17,16 @@ use mumble_bot::bot::Bot;
 use mumble_bot::config::BotConfig;
 use mumble_bot::event::Events;
 use mumble_bot::ids::{ChannelId, SessionId};
-use mumble_bot_fake::{ConnId, FakeServer, PermissionPolicy, perm};
+use mumble_bot_fake::{ConnId, FakeServer, PermissionPolicy, Registration, perm};
 
 use crate::support::{FakeConnector, config, settle};
+
+/// A name that no other run, process or scenario of this one uses, for channels a scenario creates.
+pub(crate) fn unique(prefix: &str) -> String {
+    static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let number = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}-{}-{number}", std::process::id())
+}
 
 /// What a bot of a scenario may do on the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +80,14 @@ pub(crate) struct FakeBackend {
     pub(crate) server: FakeServer,
     pub(crate) connector: Arc<FakeConnector>,
     counter: std::sync::atomic::AtomicU32,
+    privileged: std::sync::atomic::AtomicU32,
 }
+
+/// The password of the registered accounts of the privileged bots.
+pub(crate) const ADMIN_PASSWORD: &str = "admin-secret";
+
+/// How many registered privileged accounts (`admin0`, `admin1`, ...) the fake has.
+const ADMIN_ACCOUNTS: u32 = 16;
 
 /// The user name the fake's policy grants every permission.
 pub(crate) const ADMIN_PREFIX: &str = "admin";
@@ -91,16 +108,23 @@ impl FakeBackend {
     pub(crate) fn with(
         tune: impl FnOnce(mumble_bot_fake::FakeServerBuilder) -> mumble_bot_fake::FakeServerBuilder,
     ) -> Self {
-        let builder = FakeServer::builder()
+        // Creating a channel needs a registered user or a certificate (`Messages.cpp:1394-1413`), so the
+        // privileged bots log in to registered accounts, as the conformance backend's admin does.
+        let mut builder = FakeServer::builder()
             .channel(1, 0, "Lobby")
             .channel(2, 0, "Music")
             .permission_policy(admin_policy());
+        for number in 0..ADMIN_ACCOUNTS {
+            builder = builder
+                .register(Registration::new(number + 1, format!("{ADMIN_PREFIX}{number}")).password(ADMIN_PASSWORD));
+        }
         let server = tune(builder).build();
         let connector = FakeConnector::new(server.clone());
         Self {
             server,
             connector,
             counter: std::sync::atomic::AtomicU32::new(0),
+            privileged: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -125,10 +149,20 @@ impl FakeBackend {
 impl Backend for FakeBackend {
     async fn bot(&self, role: Role) -> TestBot {
         let number = self.counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if role == Role::Privileged {
+            let account = self.privileged.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert!(
+                account < ADMIN_ACCOUNTS,
+                "the fake has {ADMIN_ACCOUNTS} privileged accounts"
+            );
+            let name = format!("{ADMIN_PREFIX}{account}");
+            return self
+                .bot_with(&name, |config| config.with_password(ADMIN_PASSWORD))
+                .await;
+        }
         let name = match role {
-            Role::Privileged => format!("{ADMIN_PREFIX}{number}"),
             Role::Unprivileged => format!("guest{number}"),
-            Role::Target => format!("target{number}"),
+            _ => format!("target{number}"),
         };
         self.bot_with(&name, |config| config).await
     }

@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use mumble_bot::bot::Bot;
 use mumble_bot::config::BotConfig;
 use mumble_bot::ids::{ChannelId, SessionId};
-use scenarios::{Backend, Role, TestBot, user};
+use scenarios::{Backend, Role, TestBot, blob, channel, text, user};
 
 struct MurmurBackend {
     host: String,
@@ -92,18 +92,18 @@ impl Backend for MurmurBackend {
 }
 
 macro_rules! on_murmur {
-    ($($name:ident),* $(,)?) => {
+    ($module:ident: $($name:ident),* $(,)?) => {
         $(
             #[tokio::test]
             #[ignore = "needs a Murmur server, see the module documentation"]
             async fn $name() {
-                user::$name(&MurmurBackend::from_env().await).await;
+                $module::$name(&MurmurBackend::from_env().await).await;
             }
         )*
     };
 }
 
-on_murmur!(
+on_murmur!(user:
     move_user_applied,
     move_user_denied_without_permission,
     move_user_already_there_is_no_effect,
@@ -116,3 +116,26 @@ on_murmur!(
     ban_applied,
     kick_and_ban_denied_without_permission,
 );
+
+on_murmur!(channel:
+    create_channel_applied,
+    create_channel_denied_without_permission,
+    create_channel_with_a_taken_name_is_denied,
+    temporary_channel_create_moves_the_creator_in,
+    rename_channel_applied,
+    rename_to_same_name_is_denied_channel_name,
+    channel_edits_denied_without_permission,
+    channel_description_applied,
+    move_channel_applied,
+    channel_max_users_applied,
+    remove_channel_cascades_and_moves_users,
+);
+
+on_murmur!(text:
+    text_to_a_user_is_received,
+    text_to_channels_reaches_their_users,
+    text_burst_of_20_all_delivered,
+    texts_refused_locally,
+);
+
+on_murmur!(blob: user_comment_is_read_inline_fetched_and_empty);
