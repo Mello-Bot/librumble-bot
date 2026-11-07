@@ -153,6 +153,8 @@ pub(crate) enum VoiceLink {
         from_task: mpsc::Receiver<VoiceToActor>,
         /// Carries the packets the server sent through the TCP tunnel; `None` without raw receive.
         tunnel: Option<mpsc::Sender<Bytes>>,
+        /// The sink of raw receive, to tell which dropped tunnel packets would have counted.
+        sink: Option<RawSink>,
     },
 }
 
@@ -228,6 +230,7 @@ fn start_with_path(
         Ok(session) => {
             let (commands, command_rx) = mpsc::channel(CHANNEL_CAPACITY);
             let (to_actor, from_task) = mpsc::channel(CHANNEL_CAPACITY);
+            let sink = raw.cloned();
             let (tunnel, raw) = match raw {
                 Some(sink) => {
                     let (tunnel, packets) = mpsc::channel(sink.capacity());
@@ -262,6 +265,7 @@ fn start_with_path(
                     commands,
                     from_task,
                     tunnel,
+                    sink,
                 },
                 Some(task),
             )
@@ -349,12 +353,16 @@ impl VoiceLink {
     }
 
     /// Hands a packet the server sent through the TCP tunnel to the voice task, which forwards it when it is audio
-    /// of a known session. A full queue drops the packet and counts it; without raw receive nothing is queued.
+    /// of a known session. A full queue drops the packet and counts it when it is audio of a known sender; without raw
+    /// receive nothing is queued.
     pub(crate) fn tunnel_packet(&self, packet: Bytes, stats: &StatsAtomics) {
         if let Self::Running {
-            tunnel: Some(tunnel), ..
+            tunnel: Some(tunnel),
+            sink,
+            ..
         } = self
-            && let Err(mpsc::error::TrySendError::Full(_)) = tunnel.try_send(packet)
+            && let Err(mpsc::error::TrySendError::Full(packet)) = tunnel.try_send(packet)
+            && sink.as_ref().is_some_and(|sink| sink.would_count(&packet))
         {
             stats.add_voice_packet_dropped();
         }

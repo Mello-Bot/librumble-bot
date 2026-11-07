@@ -120,6 +120,12 @@ impl RawSink {
         self.packets.max_capacity()
     }
 
+    /// Whether [`RawSink::deliver`] would take the plaintext tunnel `packet` into account: it is audio whose sender
+    /// is in the published snapshot. Reads the sender from the wire format without decoding or allocating.
+    pub(crate) fn would_count(&self, packet: &[u8]) -> bool {
+        peek_sender_session(packet).is_some_and(|sender| self.snapshots.borrow().user(SessionId(sender)).is_some())
+    }
+
     /// Forwards an audio packet of a known session to the consumer.
     ///
     /// The sender is checked against the latest published snapshot, so a user whose arrival the actor has not
@@ -162,12 +168,120 @@ impl RawSink {
     }
 }
 
+/// The type byte of an audio packet in the protobuf wire format.
+const AUDIO_TYPE: u8 = 0;
+
+/// The field number of `sender_session` in `Audio`.
+const SENDER_SESSION_FIELD: u64 = 3;
+
+/// Reads a protobuf varint from the start of `bytes`; returns it with the bytes after it.
+fn varint(bytes: &[u8]) -> Option<(u64, &[u8])> {
+    let mut value = 0_u64;
+    for (index, &byte) in bytes.iter().enumerate().take(10) {
+        value |= u64::from(byte & 0x7f) << (7 * index);
+        if byte & 0x80 == 0 {
+            return Some((value, &bytes[index + 1..]));
+        }
+    }
+    None
+}
+
+/// The `sender_session` of a plaintext protobuf-format audio packet, found by walking the fields; `None` for a packet
+/// that is not audio, has no sender or is malformed. Allocates nothing.
+fn peek_sender_session(packet: &[u8]) -> Option<u32> {
+    let (&type_byte, mut rest) = packet.split_first()?;
+    if type_byte != AUDIO_TYPE {
+        return None;
+    }
+    while !rest.is_empty() {
+        let (tag, after) = varint(rest)?;
+        rest = after;
+        match tag & 7 {
+            0 => {
+                let (value, after) = varint(rest)?;
+                rest = after;
+                if tag >> 3 == SENDER_SESSION_FIELD {
+                    return u32::try_from(value).ok();
+                }
+            }
+            1 => rest = rest.get(8..)?,
+            2 => {
+                let (len, after) = varint(rest)?;
+                rest = after.get(usize::try_from(len).ok()?..)?;
+            }
+            5 => rest = rest.get(4..)?,
+            _ => return None,
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use mumble_client::mumble_proto::tcp::UserState;
 
     use super::*;
     use crate::state::{StateLimits, StateMut};
+
+    fn encoded(audio: &mumble_client::mumble_proto::udp::Audio) -> Vec<u8> {
+        mumble_client::udp::encode(&mumble_client::udp::UdpMessage::Audio(audio.clone())).to_vec()
+    }
+
+    #[test]
+    fn the_sender_is_peeked_from_the_wire_format() {
+        use mumble_client::mumble_proto::udp::{Audio, audio::Header};
+        for sender in [1_u32, 5, 127, 128, 300, 70_000, u32::MAX] {
+            let packet = encoded(&Audio {
+                header: Some(Header::Context(2)),
+                sender_session: sender,
+                frame_number: 123_456,
+                opus_data: vec![9; 40],
+                positional_data: vec![1.0, 2.0, 3.0],
+                volume_adjustment: 0.5,
+                is_terminator: true,
+            });
+            assert_eq!(peek_sender_session(&packet), Some(sender));
+        }
+        let no_sender = encoded(&Audio {
+            opus_data: vec![1],
+            ..Audio::default()
+        });
+        assert_eq!(
+            peek_sender_session(&no_sender),
+            None,
+            "an unset sender is not a session"
+        );
+    }
+
+    #[test]
+    fn peeking_refuses_what_is_not_audio_or_is_cut_short() {
+        use mumble_client::mumble_proto::udp::{Audio, Ping};
+        use mumble_client::udp::{UdpMessage, encode};
+        assert_eq!(peek_sender_session(&[]), None);
+        assert_eq!(peek_sender_session(&encode(&UdpMessage::Ping(Ping::default()))), None);
+        let packet = encoded(&Audio {
+            sender_session: 300,
+            opus_data: vec![1; 8],
+            ..Audio::default()
+        });
+        // Every prefix either has the sender or is refused; none panics, and a cut inside the length-delimited
+        // field is refused.
+        for end in 0..packet.len() {
+            let _ = peek_sender_session(&packet[..end]);
+        }
+        assert_eq!(peek_sender_session(&[0, 0x18]), None, "a varint without its value");
+        assert_eq!(
+            peek_sender_session(&[0, 0x2a, 0x7f, 1]),
+            None,
+            "a length beyond the packet"
+        );
+        assert_eq!(peek_sender_session(&[0, 0x1b]), None, "a group wire type");
+        assert_eq!(
+            peek_sender_session(&[0, 0x18, 0xff, 0xff, 0xff, 0xff, 0xff]),
+            None,
+            "an unterminated varint"
+        );
+    }
 
     fn audio(sender: u32, frame_number: u64) -> RawVoiceEvent {
         RawVoiceEvent::Audio {

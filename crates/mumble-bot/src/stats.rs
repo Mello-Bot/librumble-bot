@@ -136,7 +136,9 @@ pub struct BotStats {
     pub voice_underruns: u64,
     /// Raw voice packets queued for [`Bot::voice_packets`](crate::bot::Bot::voice_packets).
     pub voice_packets_received: u64,
-    /// Raw voice packets dropped because a receive queue was full.
+    /// Raw voice packets that would have been delivered but were dropped because a receive queue was full: the queue
+    /// of [`Bot::voice_packets`](crate::bot::Bot::voice_packets) or the internal queue that carries tunnelled packets.
+    /// Audio of senders the state does not know and packets that are not audio are not counted.
     pub voice_packets_dropped: u64,
     /// Events subscribers missed because they lagged.
     pub events_lagged: u64,

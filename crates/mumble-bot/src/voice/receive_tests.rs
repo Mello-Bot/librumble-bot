@@ -108,6 +108,7 @@ fn rig(queue: usize) -> Rig {
         commands,
         from_task,
         tunnel,
+        ..
     } = link
     else {
         panic!("voice is unavailable");
@@ -329,10 +330,22 @@ async fn a_full_tunnel_queue_drops_and_counts() {
         Arc::clone(&stats),
         Arc::default(),
     );
-    for _ in 0..5 {
-        link.tunnel_packet(Bytes::from_static(&[1, 2, 3]), &stats);
+    let audio = |sender, frame| udp::encode(&UdpMessage::Audio(relayed(sender, frame, &[1, 2, 3])));
+    for frame in 0..5 {
+        link.tunnel_packet(audio(KNOWN, frame), &stats);
     }
     assert_eq!(stats.snapshot().voice_packets_dropped, 3, "two fit, three do not");
+    // What the sink would not deliver is not counted when the queue is full: audio of an unknown session, a ping,
+    // a packet that does not parse.
+    link.tunnel_packet(audio(STRANGER, 9), &stats);
+    link.tunnel_packet(udp::encode(&UdpMessage::Ping(Ping::default())), &stats);
+    link.tunnel_packet(Bytes::from_static(&[0, 0xff, 0xff]), &stats);
+    link.tunnel_packet(Bytes::new(), &stats);
+    assert_eq!(
+        stats.snapshot().voice_packets_dropped,
+        3,
+        "only packets of known senders count"
+    );
 }
 
 #[tokio::test(start_paused = true)]
