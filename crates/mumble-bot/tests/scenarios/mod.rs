@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use mumble_bot::bot::Bot;
 use mumble_bot::budget::ConnectionBudget;
-use mumble_bot::config::{BotConfig, ServerAddress};
+use mumble_bot::config::{BotConfig, ServerAddress, UdpMode, VoiceConfig, VoiceReceive};
 use mumble_bot::connect::{BoxStream, ConnectError, Connector, Transport};
 use mumble_bot::event::Events;
 use mumble_bot::ids::{ChannelId, SessionId};
@@ -92,6 +92,16 @@ pub(crate) trait Backend {
     /// Logs in as `name` over a raw librumble connection (no bot, no certificate, no password) that sends nothing
     /// by itself: the server therefore relays voice to it through the TCP tunnel.
     async fn raw_connection(&self, name: &str) -> Connection<BoxStream>;
+    /// Connects a bot of the target role that receives raw voice, with `udp` as its voice transport.
+    async fn receiver(&self, udp: UdpMode) -> TestBot;
+}
+
+/// The voice configuration of a bot that receives raw voice.
+pub(crate) fn receiving(udp: UdpMode) -> VoiceConfig {
+    let mut voice = VoiceConfig::default();
+    voice.udp = udp;
+    voice.receive = VoiceReceive::Raw;
+    voice
 }
 
 /// Writes a `TextMessage` to `to` whose `message` holds `bytes` as they are, then a ping, and waits for its pong, so
@@ -276,6 +286,11 @@ impl Backend for FakeBackend {
             .await
             .expect("handshake of the raw connection");
         deliver_raw_text(connection, to, message).await;
+    }
+
+    async fn receiver(&self, udp: UdpMode) -> TestBot {
+        self.bot_with(&unique("receiver"), |config| config.with_voice(receiving(udp)))
+            .await
     }
 
     async fn raw_connection(&self, name: &str) -> Connection<BoxStream> {

@@ -85,6 +85,14 @@ impl UdpServer {
         message
     }
 
+    /// Sends `audio` to the bot, encrypted, as the server relays another user's voice over UDP. The first datagram of
+    /// the bot must have been read with [`UdpServer::next`] so that the address and the crypt state are known.
+    async fn relay(&mut self, audio: Audio) {
+        let crypt = self.crypt.as_mut().expect("a datagram was read first");
+        let datagram = crypt.encrypt(&udp::encode(&UdpMessage::Audio(audio))).unwrap();
+        self.socket.send_to(&datagram, self.client.unwrap()).await.unwrap();
+    }
+
     /// Whether any datagram arrives within `wait`.
     async fn silent_for(&self, wait: Duration) -> bool {
         let mut buffer = [0_u8; 2048];
@@ -216,4 +224,54 @@ async fn a_bot_without_a_udp_address_uses_the_tunnel() {
     })
     .await;
     timeout(LIMIT, speaker.bot.shutdown()).await.unwrap();
+}
+
+fn relayed(sender: u32, frame_number: u64) -> Audio {
+    Audio {
+        header: Some(mumble_client::mumble_proto::udp::audio::Header::Context(0)),
+        sender_session: sender,
+        frame_number,
+        opus_data: vec![1, 2, 3],
+        ..Audio::default()
+    }
+}
+
+#[tokio::test]
+async fn raw_receive_over_a_real_udp_socket() {
+    let backend = FakeBackend::new();
+    let mut server = UdpServer::bind().await;
+    // The speaker connects first and has no UDP path; only the receiver talks to the test's socket.
+    let speaker = backend.bot(Role::Target).await;
+    backend.connector.set_udp_peer(Some(server.addr()));
+    let receiver = backend
+        .bot_with("udp-receiver", |config| {
+            quick_pings(config, Duration::from_millis(100)).with_voice(scenarios::receiving(UdpMode::Auto))
+        })
+        .await;
+    let session = receiver.session.0;
+    let mut packets = receiver.bot.voice_packets().unwrap();
+    assert!(matches!(server.next(session).await, UdpMessage::Ping(_)));
+
+    // A user in the state is heard; a session the state does not know is not, although its datagram decrypts.
+    server.relay(relayed(speaker.session.0, 0)).await;
+    server.relay(relayed(9_999, 2)).await;
+    server.relay(relayed(speaker.session.0, 4)).await;
+    until("two forwarded packets", || {
+        receiver.bot.stats().voice_packets_received == 2
+    })
+    .await;
+    let heard: Vec<_> = std::iter::from_fn(|| packets.try_recv()).collect();
+    let numbers: Vec<(u32, u64)> = heard.iter().map(|p| (p.sender.0, p.frame_number)).collect();
+    assert_eq!(numbers, [(speaker.session.0, 0), (speaker.session.0, 4)]);
+    assert_eq!(&heard[0].opus[..], &[1, 2, 3]);
+    // The stranger's datagram was decrypted all the same: the TCP pings report every good datagram (the ping's
+    // pong and the three relayed ones).
+    until("the crypt counter", || {
+        tcp_pings(&backend.server, receiver.conn.unwrap())
+            .iter()
+            .any(|ping| ping.good.is_some_and(|good| good >= 4))
+    })
+    .await;
+    assert_eq!(receiver.bot.stats().voice_packets_dropped, 0);
+    timeout(LIMIT, receiver.bot.shutdown()).await.unwrap();
 }

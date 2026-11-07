@@ -1,13 +1,16 @@
 //! Voice scenarios: each runs on any [`Backend`].
 //!
-//! The oracle is a raw librumble connection that listens: it never opens a UDP path, so the server relays voice to
-//! it through the TCP tunnel, and reads the tunnelled packets it receives. (Raw receive on a bot is a later task.)
+//! Two oracles listen. A raw librumble connection never opens a UDP path, so the server relays voice to it through the
+//! TCP tunnel, and it reads the tunnelled packets it receives. A bot in `VoiceReceive::Raw` reads the packets its own
+//! receive path forwards, over the tunnel or over UDP; its scenarios check that path against what the server relays,
+//! the session numbers included.
 
 use std::io::Cursor;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use mumble_bot::voice::{Gain, PlaybackEnd};
+use mumble_bot::config::UdpMode;
+use mumble_bot::voice::{Gain, PlaybackEnd, VoicePacket, VoicePackets};
 use mumble_client::codec::packet_channels;
 use mumble_client::connection::Event;
 use mumble_client::message::Message;
@@ -190,4 +193,83 @@ pub(crate) async fn stopped_playback_ends_with_a_terminator<B: Backend>(backend:
     sleep(Duration::from_millis(300)).await;
     assert_eq!(listener.heard().len(), heard.len());
     drop(writer);
+}
+
+/// Waits for the packets of one talk spurt, up to its terminator; fails the test after 30 seconds.
+async fn packets_until_terminator(packets: &mut VoicePackets) -> Vec<VoicePacket> {
+    timeout(Duration::from_secs(30), async {
+        let mut heard = Vec::new();
+        loop {
+            let packet = packets.recv().await.expect("the bot ended");
+            let end = packet.is_terminator;
+            heard.push(packet);
+            if end {
+                return heard;
+            }
+        }
+    })
+    .await
+    .expect("no terminator within 30 s")
+}
+
+/// What a receiver must have been handed for a speaker that played 25 frames of stereo audio.
+fn assert_spurt(heard: &[VoicePacket], speaker: mumble_bot::ids::SessionId) {
+    assert_eq!(heard.len(), 26, "25 frames and the terminator");
+    let numbers: Vec<u64> = heard.iter().map(|packet| packet.frame_number).collect();
+    let expected: Vec<u64> = (0..26).map(|n| n * 2).collect();
+    assert_eq!(numbers, expected, "increasing in steps of two, from zero");
+    assert!(heard[..25].iter().all(|packet| !packet.is_terminator));
+    assert!(heard[25].is_terminator, "the terminator closes the talk spurt");
+    for packet in heard {
+        assert_eq!(packet.sender, speaker, "the id is the speaker's session number");
+        assert_eq!(packet.context, 0, "normal speech");
+        assert_eq!(packet_channels(&packet.opus).unwrap(), 2, "the speaker encodes stereo");
+    }
+}
+
+/// A bot that receives raw voice over the TCP tunnel is handed the packets of a speaker in its channel, in order, with
+/// the speaker's session number, and then the terminator.
+pub(crate) async fn raw_receive_over_the_tunnel<B: Backend>(backend: &B) {
+    let speaker = backend.bot(Role::Target).await;
+    let receiver = backend.receiver(UdpMode::TunnelOnly).await;
+    let mut packets = receiver.bot.voice_packets().expect("raw receive is on");
+    assert!(packets.try_recv().is_none());
+    let mut playback = speaker
+        .bot
+        .play(Cursor::new(tone_pcm(25, 2, 8000.0)), Gain::UNITY)
+        .await
+        .expect("playback starts");
+    assert!(matches!(playback.finished().await, PlaybackEnd::SourceEnded));
+    let heard = packets_until_terminator(&mut packets).await;
+    assert_spurt(&heard, speaker.session);
+    let stats = receiver.bot.stats();
+    assert_eq!(stats.voice_packets_received, 26);
+    assert_eq!(stats.voice_packets_dropped, 0);
+    assert_eq!(stats.udp_rtt.samples, 0, "the receiver has no UDP path");
+}
+
+/// Like [`raw_receive_over_the_tunnel`] with a receiver that has a UDP path: once the server has seen its datagrams
+/// it relays voice to it over UDP, encrypted, which the receiver decrypts. Only a backend that has a UDP path to the
+/// bot can run it (the fake server has none).
+pub(crate) async fn raw_receive_over_udp<B: Backend>(backend: &B) {
+    let speaker = backend.bot(Role::Target).await;
+    let receiver = backend.receiver(UdpMode::Auto).await;
+    let mut packets = receiver.bot.voice_packets().expect("raw receive is on");
+    // A pong proves that the server knows the receiver's UDP address, so it sends voice there.
+    for _ in 0..200 {
+        if receiver.bot.stats().udp_rtt.samples > 0 {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(receiver.bot.stats().udp_rtt.samples > 0, "no UDP pong within 10 s");
+    let mut playback = speaker
+        .bot
+        .play(Cursor::new(tone_pcm(25, 2, 8000.0)), Gain::UNITY)
+        .await
+        .expect("playback starts");
+    assert!(matches!(playback.finished().await, PlaybackEnd::SourceEnded));
+    let heard = packets_until_terminator(&mut packets).await;
+    assert_spurt(&heard, speaker.session);
+    assert_eq!(receiver.bot.stats().voice_packets_dropped, 0);
 }

@@ -143,8 +143,9 @@ impl MurmurBackend {
     }
 }
 
-impl Backend for MurmurBackend {
-    async fn bot(&self, role: Role) -> TestBot {
+impl MurmurBackend {
+    /// Connects a bot in `role` with the configuration `tune` produces from the default one.
+    async fn bot_tuned(&self, role: Role, tune: impl FnOnce(BotConfig) -> BotConfig) -> TestBot {
         let number = self.counter.fetch_add(1, Ordering::Relaxed);
         let (name, password) = match role {
             Role::Privileged => (self.admin.0.clone(), self.admin.1.clone()),
@@ -158,6 +159,7 @@ impl Backend for MurmurBackend {
         if role == Role::Privileged {
             config = config.with_identity(Identity::from_pem(ADMIN_IDENTITY).expect("the fixture identity"));
         }
+        let config = tune(config);
         let connector = Arc::new(Tapped::new(Arc::new(TcpTlsConnector::from_config(&config))));
         let (bot, events) = Bot::connect_with(config, connector.clone())
             .await
@@ -174,6 +176,17 @@ impl Backend for MurmurBackend {
             name,
             conn: None,
         }
+    }
+}
+
+impl Backend for MurmurBackend {
+    async fn bot(&self, role: Role) -> TestBot {
+        self.bot_tuned(role, |config| config).await
+    }
+
+    async fn receiver(&self, udp: mumble_bot::config::UdpMode) -> TestBot {
+        self.bot_tuned(Role::Target, |config| config.with_voice(scenarios::receiving(udp)))
+            .await
     }
 
     async fn transcript(&self, full: bool) -> String {
@@ -280,7 +293,9 @@ macro_rules! on_murmur_unrecorded {
 on_murmur_unrecorded!(
     voice: tunnel_voice_is_relayed,
     stopped_playback_ends_with_a_terminator,
-    udp_voice_is_relayed
+    udp_voice_is_relayed,
+    raw_receive_over_the_tunnel,
+    raw_receive_over_udp
 );
 
 /// The bots of every scenario connect from one address, so a ban removes the whole test host from the server. A raw

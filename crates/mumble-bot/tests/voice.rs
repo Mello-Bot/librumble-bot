@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use mumble_bot::bot::{Bot, ConnectionStatus};
 use mumble_bot::command::CommandError;
+use mumble_bot::config::UdpMode;
 use mumble_bot::voice::{Gain, PlayError, PlaybackEnd, VoiceUnavailable};
 use mumble_bot_fake::FakeServer;
 use mumble_client::codec::Decoder;
@@ -20,7 +21,7 @@ use mumble_client::mumble_proto::udp::{Audio, audio::Header};
 use mumble_client::udp::{self, UdpMessage};
 use mumble_client::voice::MAX_UDP_PACKET_SIZE;
 use scenarios::voice::{FRAME_SAMPLES, Listener, tone_pcm};
-use scenarios::{Backend, FakeBackend, Role, unique, voice};
+use scenarios::{Backend, FakeBackend, Role, receiving, unique, voice};
 use support::{FakeConnector, config, connected, event_where, settle};
 use tokio::io::AsyncWriteExt;
 use tokio::time::{sleep, timeout};
@@ -36,7 +37,7 @@ macro_rules! on_the_fake {
     };
 }
 
-on_the_fake!(voice: tunnel_voice_is_relayed, stopped_playback_ends_with_a_terminator);
+on_the_fake!(voice: tunnel_voice_is_relayed, stopped_playback_ends_with_a_terminator, raw_receive_over_the_tunnel);
 
 // ---- helpers ------------------------------------------------------------------------------------------------
 
@@ -303,4 +304,89 @@ async fn an_empty_crypt_setup_from_the_server_is_answered_with_the_decrypt_iv() 
     assert_eq!(replies[0].client_nonce.as_ref().map(Vec::len), Some(16));
     assert!(replies[0].key.is_none() && replies[0].server_nonce.is_none());
     stop(&bot.bot).await;
+}
+
+// ---- raw receive ---------------------------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn raw_receive_is_off_by_default_and_the_queue_is_handed_out_once() {
+    let backend = FakeBackend::new();
+    let plain = backend.bot(Role::Target).await;
+    assert!(plain.bot.voice_packets().is_none(), "receive is off by default");
+    let receiver = backend.receiver(UdpMode::TunnelOnly).await;
+    assert!(receiver.bot.voice_packets().is_some());
+    assert!(receiver.bot.voice_packets().is_none(), "one consumer reads the queue");
+    // A bot that does not receive drops what the server tunnels to it: no queue, nothing counted.
+    let speaker = backend.bot(Role::Target).await;
+    let mut playback = speaker.bot.play(pcm(5), Gain::UNITY).await.unwrap();
+    playback.finished().await;
+    settle().await;
+    let stats = plain.bot.stats();
+    assert_eq!((stats.voice_packets_received, stats.voice_packets_dropped), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_receiver_that_never_reads_costs_drops_not_memory() {
+    let backend = FakeBackend::new();
+    let speaker = backend.bot(Role::Target).await;
+    let receiver = backend
+        .bot_with(&unique("receiver"), |config| {
+            let mut limits = mumble_bot::config::ResourceLimits::default();
+            limits.voice_packet_queue = 4;
+            config.with_voice(receiving(UdpMode::TunnelOnly)).with_limits(limits)
+        })
+        .await;
+    let mut packets = receiver.bot.voice_packets().unwrap();
+    let mut playback = speaker.bot.play(pcm(25), Gain::UNITY).await.unwrap();
+    playback.finished().await;
+    settle().await;
+    let stats = receiver.bot.stats();
+    assert_eq!(stats.voice_packets_received, 4, "the queue holds four");
+    assert_eq!(
+        stats.voice_packets_dropped, 22,
+        "the other 22 of 26 are dropped and counted"
+    );
+    let numbers: Vec<u64> = std::iter::from_fn(|| packets.try_recv())
+        .map(|packet| packet.frame_number)
+        .collect();
+    assert_eq!(numbers, [0, 2, 4, 6], "the oldest are kept, in order");
+    // Reading makes room again.
+    let mut playback = speaker.bot.play(pcm(2), Gain::UNITY).await.unwrap();
+    playback.finished().await;
+    settle().await;
+    assert_eq!(packets.try_recv().map(|packet| packet.sender), Some(speaker.session));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_speaker_who_joins_later_is_heard_once_the_state_knows_them() {
+    let backend = FakeBackend::new();
+    let receiver = backend.receiver(UdpMode::TunnelOnly).await;
+    let mut packets = receiver.bot.voice_packets().unwrap();
+    let speaker = backend.bot(Role::Target).await;
+    // The receiver's state learned of the speaker from the server's broadcast.
+    assert!(receiver.user(speaker.session).is_some());
+    let mut playback = speaker.bot.play(pcm(3), Gain::UNITY).await.unwrap();
+    playback.finished().await;
+    settle().await;
+    let senders: Vec<_> = std::iter::from_fn(|| packets.try_recv()).map(|p| p.sender).collect();
+    assert_eq!(senders, [speaker.session; 4], "three frames and the terminator");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_raw_queue_lasts_across_a_reconnect() {
+    let backend = FakeBackend::new();
+    let speaker = backend.bot(Role::Target).await;
+    let mut receiver = backend.receiver(UdpMode::TunnelOnly).await;
+    let mut packets = receiver.bot.voice_packets().unwrap();
+    backend.server.drop_connection(receiver.conn.unwrap()).unwrap();
+    // The first `Connected` of the stream is the original connection.
+    connected(&mut receiver.events).await;
+    connected(&mut receiver.events).await;
+    settle().await;
+    let mut playback = speaker.bot.play(pcm(3), Gain::UNITY).await.unwrap();
+    playback.finished().await;
+    settle().await;
+    let heard: Vec<_> = std::iter::from_fn(|| packets.try_recv()).collect();
+    assert_eq!(heard.len(), 4, "the queue the consumer holds serves the new connection");
+    assert!(heard.iter().all(|packet| packet.sender == speaker.session));
 }
