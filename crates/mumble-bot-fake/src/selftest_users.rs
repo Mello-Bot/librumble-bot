@@ -1390,7 +1390,10 @@ async fn registering_oneself_needs_a_certificate_and_the_permission() {
     assert_eq!(denied.r#type, Some(DenyType::MissingCertificate as i32));
     assert_eq!(denied.session, Some(anonymous.session));
 
-    let plain = FakeServer::new();
+    // Murmur's default ACL lets everybody register at the root; a server whose policy withholds it reports the cause.
+    let plain = FakeServer::builder()
+        .permission_policy(PermissionPolicy::new(|_, _, bit| perm::DEFAULT_GRANT & bit != 0))
+        .build();
     let mut peers = join_all(&plain, &["admin"]).await;
     let w = command(
         &mut peers[0],

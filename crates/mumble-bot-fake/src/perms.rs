@@ -13,8 +13,7 @@
 //! `PermissionQuery` and `ServerSync` carry the `Cached` marker bit ([`perm::CACHED`]), as the transcripts recorded
 //! from Murmur show (`ChanACL::effectivePermissions` stores `granted | Cached`).
 //!
-//! The default policy is Murmur's default root ACL for every user: traverse, enter, speak, whisper and text
-//! message.
+//! The default policy is Murmur's default root ACL, see [`PermissionPolicy::default`].
 
 use std::fmt;
 use std::sync::Arc;
@@ -130,9 +129,16 @@ impl PermissionPolicy {
 }
 
 impl Default for PermissionPolicy {
-    /// Murmur's default root ACL: [`perm::DEFAULT_GRANT`] for everybody, in every channel.
+    /// Murmur's default root ACL: [`perm::DEFAULT_GRANT`] for everybody in every channel, `SelfRegister` for
+    /// everybody at the root (the `all` rule that applies there only) and `MakeTempChannel` for registered users
+    /// (the `auth` rule). The `admin` group, empty by default, holds `Write`. The rules are read from the ACL a
+    /// fresh Murmur v1.5.939-0 answers for its root channel.
     fn default() -> Self {
-        Self::new(|_, _, permission| perm::DEFAULT_GRANT & permission != 0)
+        Self::new(|subject, channel, permission| {
+            perm::DEFAULT_GRANT & permission != 0
+                || (permission == perm::SELF_REGISTER && channel == 0)
+                || (permission == perm::MAKE_TEMP_CHANNEL && subject.user_id.is_some())
+        })
     }
 }
 
@@ -263,5 +269,29 @@ mod tests {
         assert!(!policy.allows(&alice, 0, perm::MOVE));
         assert!(!policy.allows(&alice, 0, perm::KICK));
         assert!(!policy.allows(&alice, 0, perm::MUTE_DEAFEN));
+    }
+
+    #[test]
+    fn default_policy_has_the_self_registration_and_temp_channel_rules_of_the_root_acl() {
+        let policy = PermissionPolicy::default();
+        let guest = Subject {
+            session: 1,
+            name: "guest".into(),
+            user_id: None,
+            certificate: None,
+        };
+        let member = Subject {
+            user_id: Some(4),
+            ..guest.clone()
+        };
+        assert!(
+            policy.allows(&guest, 0, perm::SELF_REGISTER),
+            "the `all` rule applies at the root"
+        );
+        assert!(!policy.allows(&guest, 3, perm::SELF_REGISTER), "and only there");
+        assert!(!policy.allows(&guest, 0, perm::MAKE_TEMP_CHANNEL));
+        assert!(policy.allows(&member, 0, perm::MAKE_TEMP_CHANNEL), "the `auth` rule");
+        assert!(policy.allows(&member, 3, perm::MAKE_TEMP_CHANNEL));
+        assert!(!policy.allows(&member, 0, perm::MAKE_CHANNEL));
     }
 }
