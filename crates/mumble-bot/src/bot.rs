@@ -7,17 +7,18 @@
 use std::fmt;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{Instrument as _, info_span};
 
 use crate::actor::{self, Request};
-use crate::command::{Answer, CommandError, CommandKind, CommandResult, Outcome, Payload};
+use crate::command::{Answer, CommandError, CommandKind, CommandResult, Outcome, Payload, TextOutcome, TextTarget};
 use crate::config::{BotConfig, ConfigError};
 use crate::connect::{ConnectError, Connector, TcpTlsConnector};
 use crate::event::Events;
 use crate::ids::{ChannelId, ConnectionSeq, SessionId};
-use crate::state::{ServerState, User};
+use crate::state::{Channel, ServerState, User};
 use crate::stats::{BotStats, OutcomeKind, StatsAtomics};
 
 /// Where a bot stands in its connection cycle.
@@ -274,15 +275,167 @@ impl Bot {
     }
 
     async fn removal(&self, user: SessionId, reason: Option<String>, ban: bool) -> CommandResult<()> {
+        self.unit_command(CommandKind::RemoveUser { user, reason, ban }).await
+    }
+
+    // ---- channel commands -----------------------------------------------------------------------------------
+
+    /// Creates the channel `name` below `parent`; `temporary` channels disappear when they are empty.
+    ///
+    /// `Applied` carries the new channel as the state holds it after the command. A temporary channel moves its
+    /// creator in. A name the server refuses (invalid, or taken by a sibling) is `Denied(ChannelName)`. Two
+    /// bots creating the same name concurrently: the one the server processes second is denied.
+    pub async fn create_channel(
+        &self,
+        parent: ChannelId,
+        name: String,
+        temporary: bool,
+    ) -> CommandResult<Arc<Channel>> {
+        self.channel_command(CommandKind::CreateChannel {
+            parent,
+            name,
+            temporary,
+        })
+        .await
+    }
+
+    /// Renames `channel`.
+    ///
+    /// Renaming a channel to the name it has is `Denied(ChannelName)`: the server's sibling check includes the
+    /// channel itself.
+    pub async fn rename_channel(&self, channel: ChannelId, name: String) -> CommandResult<Arc<Channel>> {
+        self.channel_command(CommandKind::RenameChannel { channel, name }).await
+    }
+
+    /// Sets the description (HTML) of `channel`.
+    pub async fn set_channel_description(&self, channel: ChannelId, html: String) -> CommandResult<Arc<Channel>> {
+        self.channel_command(CommandKind::SetChannelDescription {
+            channel,
+            description: html,
+        })
+        .await
+    }
+
+    /// Moves `channel` below `parent`. A channel already below `parent` gives `NoEffect(AlreadyInState)`.
+    pub async fn move_channel(&self, channel: ChannelId, parent: ChannelId) -> CommandResult<Arc<Channel>> {
+        self.channel_command(CommandKind::MoveChannel { channel, parent }).await
+    }
+
+    /// Sets the user limit of `channel`; 0 removes the limit.
+    pub async fn set_channel_max_users(&self, channel: ChannelId, max_users: u32) -> CommandResult<Arc<Channel>> {
+        self.channel_command(CommandKind::SetChannelMaxUsers { channel, max_users })
+            .await
+    }
+
+    /// Removes `channel` with its sub-channels; the users in them move to the nearest parent they may enter.
+    ///
+    /// A channel message carries no actor, so a removal of the same channel by someone else inside this
+    /// command's window is reported as `Applied` too: the state is as requested either way. The same holds
+    /// for the other channel commands.
+    pub async fn remove_channel(&self, channel: ChannelId) -> CommandResult<()> {
+        self.unit_command(CommandKind::RemoveChannel(channel)).await
+    }
+
+    // ---- text and blobs -------------------------------------------------------------------------------------
+
+    /// Sends `html` to one target.
+    ///
+    /// One target per call: the server drops a message with several targets entirely when it denies one.
+    /// [`TextTarget::CurrentChannel`] is the channel the bot's latest snapshot shows it in. The server does not
+    /// echo a text to its sender, so delivery is never claimed: [`TextOutcome::NotRefused`] means no denial
+    /// came back and the target still exists, which also holds for a text the server dropped silently (rate
+    /// limit, filtering). Texts go through the rate-limited lane, so a burst is delayed, not dropped. Splitting a
+    /// long message is the caller's job: a text above the server's limits is refused locally
+    /// ([`CommandError::Rejected`]), an empty one is [`CommandError::InvalidArgument`].
+    pub async fn send_text(&self, target: TextTarget, html: String) -> Result<TextOutcome, CommandError> {
+        let current = match target {
+            TextTarget::CurrentChannel => {
+                self.own_session()?;
+                self.state()
+                    .own_user()
+                    .map(|user| user.channel)
+                    .ok_or(CommandError::NotConnected)?
+            }
+            _ => ChannelId(0),
+        };
         let result = self
-            .send(CommandKind::RemoveUser { user, reason, ban })
+            .send_answer(CommandKind::Text {
+                to: target.resolve(current),
+                message: html,
+            })
+            .await
+            .and_then(|answer| match answer {
+                Answer::Text(outcome) => Ok(outcome),
+                Answer::Outcome(_) => Err(CommandError::CorrelationLost),
+            });
+        let kind = match &result {
+            Ok(TextOutcome::NotRefused) => OutcomeKind::Applied,
+            Ok(TextOutcome::Denied(_)) => OutcomeKind::Denied,
+            Ok(TextOutcome::TargetGone) => OutcomeKind::NoEffect,
+            Err(_) => OutcomeKind::Failed,
+        };
+        self.shared.stats.count_outcome(kind);
+        result
+    }
+
+    /// The comment (HTML) of `user`.
+    ///
+    /// Answered from the state when the server sent it inline, from the in-memory or on-disk cache when the
+    /// content was seen before, otherwise by asking the server. A user without a comment gives
+    /// `NoEffect(Empty)`; one that left meanwhile `NoEffect(TargetGone)`.
+    pub async fn user_comment(&self, user: SessionId) -> CommandResult<Arc<str>> {
+        self.text_command(CommandKind::UserComment(user)).await
+    }
+
+    /// The texture (an image) of `user`; see [`Bot::user_comment`] for where the content comes from.
+    pub async fn user_texture(&self, user: SessionId) -> CommandResult<Bytes> {
+        let result = self
+            .send(CommandKind::UserTexture(user))
             .await
             .and_then(|outcome| match outcome {
-                Outcome::Applied(Payload::Unit) => Ok(Outcome::Applied(())),
+                Outcome::Applied(Payload::Bytes(bytes)) => Ok(Outcome::Applied(bytes)),
                 Outcome::Applied(_) => Err(CommandError::CorrelationLost),
                 Outcome::Denied(denial) => Ok(Outcome::Denied(denial)),
                 Outcome::NoEffect(reason) => Ok(Outcome::NoEffect(reason)),
             });
+        self.count(&result);
+        result
+    }
+
+    /// The description (HTML) of `channel`; see [`Bot::user_comment`] for where the content comes from.
+    pub async fn channel_description(&self, channel: ChannelId) -> CommandResult<Arc<str>> {
+        self.text_command(CommandKind::ChannelDescription(channel)).await
+    }
+
+    async fn unit_command(&self, kind: CommandKind) -> CommandResult<()> {
+        let result = self.send(kind).await.and_then(|outcome| match outcome {
+            Outcome::Applied(Payload::Unit) => Ok(Outcome::Applied(())),
+            Outcome::Applied(_) => Err(CommandError::CorrelationLost),
+            Outcome::Denied(denial) => Ok(Outcome::Denied(denial)),
+            Outcome::NoEffect(reason) => Ok(Outcome::NoEffect(reason)),
+        });
+        self.count(&result);
+        result
+    }
+
+    async fn channel_command(&self, kind: CommandKind) -> CommandResult<Arc<Channel>> {
+        let result = self.send(kind).await.and_then(|outcome| match outcome {
+            Outcome::Applied(Payload::Channel(channel)) => Ok(Outcome::Applied(channel)),
+            Outcome::Applied(_) => Err(CommandError::CorrelationLost),
+            Outcome::Denied(denial) => Ok(Outcome::Denied(denial)),
+            Outcome::NoEffect(reason) => Ok(Outcome::NoEffect(reason)),
+        });
+        self.count(&result);
+        result
+    }
+
+    async fn text_command(&self, kind: CommandKind) -> CommandResult<Arc<str>> {
+        let result = self.send(kind).await.and_then(|outcome| match outcome {
+            Outcome::Applied(Payload::Text(text)) => Ok(Outcome::Applied(text)),
+            Outcome::Applied(_) => Err(CommandError::CorrelationLost),
+            Outcome::Denied(denial) => Ok(Outcome::Denied(denial)),
+            Outcome::NoEffect(reason) => Ok(Outcome::NoEffect(reason)),
+        });
         self.count(&result);
         result
     }
@@ -303,6 +456,14 @@ impl Bot {
     /// Dropping the future before the command is written sends nothing; after that the command completes on the
     /// server and its window is consumed all the same.
     async fn send(&self, kind: CommandKind) -> CommandResult<Payload> {
+        match self.send_answer(kind).await? {
+            Answer::Outcome(outcome) => Ok(outcome),
+            // A text answer to a non-text command cannot be matched to it.
+            Answer::Text(_) => Err(CommandError::CorrelationLost),
+        }
+    }
+
+    async fn send_answer(&self, kind: CommandKind) -> Result<Answer, CommandError> {
         let (reply, answer) = oneshot::channel();
         self.shared
             .requests
@@ -310,11 +471,7 @@ impl Bot {
             .await
             .map_err(|_| CommandError::Terminated)?;
         // The actor dropped the reply sender: it ended without answering.
-        match answer.await.unwrap_or(Err(CommandError::Terminated))? {
-            Answer::Outcome(outcome) => Ok(outcome),
-            // A text answer to a non-text command cannot be matched to it.
-            Answer::Text(_) => Err(CommandError::CorrelationLost),
-        }
+        answer.await.unwrap_or(Err(CommandError::Terminated))
     }
 
     fn count<T>(&self, result: &CommandResult<T>) {

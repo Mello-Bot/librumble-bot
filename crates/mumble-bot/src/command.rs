@@ -19,7 +19,7 @@ use thiserror::Error;
 use tokio::sync::oneshot;
 
 use crate::ids::{ChannelId, Permissions, SessionId};
-use crate::state::{Change, Channel, StateMut, User};
+use crate::state::{BlobField, Change, Channel, StateMut, User};
 
 /// The result of a command: `Ok` is the server's definite answer, `Err` is "no answer".
 pub type CommandResult<T> = Result<Outcome<T>, CommandError>;
@@ -225,7 +225,6 @@ pub enum TextTarget {
 
 impl TextTarget {
     /// Replaces [`TextTarget::CurrentChannel`] with the bot's channel.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by the text method"))]
     pub(crate) fn resolve(self, current: ChannelId) -> Recipient {
         match self {
             Self::CurrentChannel => Recipient::Channel(current),
@@ -239,11 +238,8 @@ impl TextTarget {
 /// A resolved text target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Recipient {
-    #[cfg_attr(not(test), expect(dead_code, reason = "constructed by the text method"))]
     User(SessionId),
-    #[cfg_attr(not(test), expect(dead_code, reason = "constructed by the text method"))]
     Channel(ChannelId),
-    #[cfg_attr(not(test), expect(dead_code, reason = "constructed by the text method"))]
     Tree(ChannelId),
 }
 
@@ -342,71 +338,34 @@ pub(crate) enum CommandKind {
         reason: Option<String>,
         ban: bool,
     },
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "constructed by the channel, text and blob methods")
-    )]
     CreateChannel {
         parent: ChannelId,
         name: String,
         temporary: bool,
     },
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "constructed by the channel, text and blob methods")
-    )]
     RenameChannel {
         channel: ChannelId,
         name: String,
     },
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "constructed by the channel, text and blob methods")
-    )]
     SetChannelDescription {
         channel: ChannelId,
         description: String,
     },
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "constructed by the channel, text and blob methods")
-    )]
     MoveChannel {
         channel: ChannelId,
         parent: ChannelId,
     },
-    #[allow(dead_code, reason = "constructed by the channel methods")]
     SetChannelMaxUsers {
         channel: ChannelId,
         max_users: u32,
     },
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "constructed by the channel, text and blob methods")
-    )]
     RemoveChannel(ChannelId),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "constructed by the channel, text and blob methods")
-    )]
     Text {
         to: Recipient,
         message: String,
     },
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "constructed by the channel, text and blob methods")
-    )]
     UserComment(SessionId),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "constructed by the channel, text and blob methods")
-    )]
     UserTexture(SessionId),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "constructed by the channel, text and blob methods")
-    )]
     ChannelDescription(ChannelId),
 }
 
@@ -441,6 +400,26 @@ impl CommandKind {
         match self {
             Self::Text { message, .. } if message.is_empty() => Err(InvalidArgument::EmptyText),
             _ => Ok(()),
+        }
+    }
+
+    /// The blob field a blob command asks for, as the state holds it; `None` for any other command and for a
+    /// target that is not in the state.
+    pub(crate) fn blob_field(&self, state: &StateMut) -> Option<BlobField> {
+        match self {
+            Self::UserComment(user) => state.user(*user).map(|user| user.comment.clone()),
+            Self::UserTexture(user) => state.user(*user).map(|user| user.texture.clone()),
+            Self::ChannelDescription(channel) => state.channel(*channel).map(|channel| channel.description.clone()),
+            _ => None,
+        }
+    }
+
+    /// The payload a blob command answers with, from the content of the blob: text for a comment or a
+    /// description (invalid UTF-8 is repaired, as the server's own decoding would be), bytes for a texture.
+    pub(crate) fn blob_payload(&self, content: &[u8]) -> Payload {
+        match self {
+            Self::UserTexture(_) => Payload::Bytes(Bytes::copy_from_slice(content)),
+            _ => Payload::Text(Arc::from(String::from_utf8_lossy(content).as_ref())),
         }
     }
 

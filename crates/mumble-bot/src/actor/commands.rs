@@ -10,8 +10,13 @@
 //!
 //! The actor only ever `try_send`s to the writer. A full control lane leaves the command at the head of its lane
 //! and the next event (a pong frees a slot) dispatches again.
+//!
+//! A blob command (`user_comment`, `user_texture`, `channel_description`) is answered without the server when the
+//! content is inline, empty or in the in-memory cache. When only the on-disk cache can have it, the command is
+//! parked while the blob store reads the file, and joins the unlimited lane as a `RequestBlob` on a miss.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::Instant;
@@ -19,9 +24,12 @@ use tracing::{debug, error};
 
 use super::Actor;
 use super::live::Live;
-use crate::command::{CommandError, CommandKind, Matcher, Reply, Wire};
+use crate::blob_store::BlobRead;
+use crate::command::{Answer, CommandError, CommandKind, Matcher, NoEffectReason, Outcome, Reply, Wire};
 use crate::correlate::InFlight;
+use crate::ids::BlobHash;
 use crate::io::WriterJob;
+use crate::state::BlobField;
 
 /// A command that passed the local checks and waits for its turn on a lane.
 #[derive(Debug)]
@@ -31,17 +39,26 @@ struct Queued {
     reply: Reply,
 }
 
-/// The two queues of accepted commands that have not been written yet.
+/// A blob command that waits for the blob store to read its file.
+#[derive(Debug)]
+struct Parked {
+    id: u64,
+    kind: CommandKind,
+    reply: Reply,
+}
+
+/// The two queues of accepted commands that have not been written yet, and the commands parked on a disk read.
 #[derive(Debug, Default)]
 pub(super) struct Lanes {
     limited: VecDeque<Queued>,
     unlimited: VecDeque<Queued>,
+    parked: Vec<Parked>,
 }
 
 impl Lanes {
-    /// Whether nothing waits on either lane.
+    /// Whether nothing waits on either lane or on the blob store.
     pub(super) fn is_empty(&self) -> bool {
-        self.limited.is_empty() && self.unlimited.is_empty()
+        self.limited.is_empty() && self.unlimited.is_empty() && self.parked.is_empty()
     }
 
     fn lane(&mut self, limited: bool) -> &mut VecDeque<Queued> {
@@ -64,7 +81,20 @@ impl Lanes {
         for queued in self.unlimited.drain(..).chain(self.limited.drain(..)) {
             let _ = queued.reply.send(Err(CommandError::ConnectionLost { written: false }));
         }
+        for parked in self.parked.drain(..) {
+            let _ = parked.reply.send(Err(CommandError::ConnectionLost { written: false }));
+        }
     }
+}
+
+/// What the cheapest source of a blob command's content is.
+enum BlobRoute {
+    /// Answered without the server or the disk.
+    Answered(Answer),
+    /// Only the disk cache may have it.
+    Disk(BlobHash),
+    /// The server has to be asked.
+    Server,
 }
 
 /// What sending the head of a lane came to.
@@ -91,6 +121,13 @@ impl Actor {
                 return;
             }
         };
+        if let Some((kind, reply)) = self.route_blob(live, kind, reply) {
+            self.enqueue(live, wire, kind, reply);
+        }
+    }
+
+    /// Puts an accepted command on its lane, or refuses it when the lane is full.
+    fn enqueue(&self, live: &mut Live, wire: Wire, kind: CommandKind, reply: Reply) {
         let limited = self.config.rate_limit.enabled && kind.is_limited(live.own);
         let lane = live.lanes.lane(limited);
         if lane.len() >= self.config.limits.lane_capacity {
@@ -102,6 +139,80 @@ impl Actor {
             kind,
             reply,
         });
+    }
+
+    /// Answers or parks a blob command that the server need not be asked for. Any other command, and a blob
+    /// command that needs the server, is handed back.
+    fn route_blob(&mut self, live: &mut Live, kind: CommandKind, reply: Reply) -> Option<(CommandKind, Reply)> {
+        let Some(route) = self.blob_route(&kind) else {
+            return Some((kind, reply));
+        };
+        match route {
+            BlobRoute::Answered(answer) => {
+                let _ = reply.send(Ok(answer));
+                None
+            }
+            BlobRoute::Server => Some((kind, reply)),
+            BlobRoute::Disk(hash) => {
+                if live.lanes.parked.len() >= self.config.limits.lane_capacity {
+                    let _ = reply.send(Err(CommandError::QueueFull));
+                    return None;
+                }
+                let Some(store) = &self.store else {
+                    return Some((kind, reply));
+                };
+                let id = live.next_read_id();
+                if store.try_read(id, hash, live.blob_sender()) {
+                    live.lanes.parked.push(Parked { id, kind, reply });
+                    None
+                } else {
+                    // A full queue is a miss.
+                    Some((kind, reply))
+                }
+            }
+        }
+    }
+
+    /// Where the content of a blob command can come from; `None` for a command that is not a blob command.
+    fn blob_route(&mut self, kind: &CommandKind) -> Option<BlobRoute> {
+        let field = kind.blob_field(&self.state)?;
+        let applied =
+            |content: &[u8]| BlobRoute::Answered(Answer::Outcome(Outcome::Applied(kind.blob_payload(content))));
+        Some(match field {
+            BlobField::Inline(content) => applied(&content),
+            BlobField::Empty => BlobRoute::Answered(Answer::Outcome(Outcome::NoEffect(NoEffectReason::Empty))),
+            BlobField::Hash(hash) => match self.blobs.get(&hash) {
+                Some(content) => applied(&content),
+                None if self.store.is_some() => BlobRoute::Disk(hash),
+                None => BlobRoute::Server,
+            },
+        })
+    }
+
+    /// The blob store answered a read: the parked command is answered from the file, or goes to the server on a
+    /// miss.
+    pub(super) fn blob_read(&mut self, live: &mut Live, read: BlobRead) {
+        let Some(position) = live.lanes.parked.iter().position(|parked| parked.id == read.id) else {
+            return;
+        };
+        let Parked { kind, reply, .. } = live.lanes.parked.swap_remove(position);
+        if reply.is_closed() {
+            debug!(?kind, "blob command cancelled while its file was read");
+            return;
+        }
+        let hash = kind.blob_field(&self.state).and_then(|field| field.hash().cloned());
+        if let (Some(content), Some(hash)) = (read.content, hash) {
+            self.blobs.insert(hash, Arc::clone(&content));
+            let answer = match kind.check_present(&self.state) {
+                Ok(()) => Outcome::Applied(kind.blob_payload(&content)),
+                Err(_) => Outcome::NoEffect(NoEffectReason::TargetGone),
+            };
+            let _ = reply.send(Ok(Answer::Outcome(answer)));
+        } else {
+            // A miss, or a field that no longer holds a hash: ask the server, which answers either way.
+            let wire = kind.wire(live.own);
+            self.enqueue(live, wire, kind, reply);
+        }
     }
 
     /// The local checks of the plan's accept step; the state is read as of the last message received.
@@ -208,13 +319,14 @@ mod tests {
     use std::pin::Pin;
     use std::sync::Arc;
 
+    use mumble_client::message::Message;
     use mumble_client::mumble_proto::tcp::UserState;
     use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
     use super::*;
     use crate::bot::ConnectionStatus;
     use crate::budget::ConnectionBudget;
-    use crate::command::{Answer, Wire};
+    use crate::command::{Answer, Payload, Wire};
     use crate::config::{BotConfig, RateLimitConfig, ResourceLimits, ServerAddress};
     use crate::connect::{ConnectError, Connector, Transport};
     use crate::ids::SessionId;
@@ -391,5 +503,231 @@ mod tests {
         assert!(muted(writer.try_recv().unwrap()).0);
         assert!(writer.try_recv().is_err());
         drop(kept);
+    }
+
+    // ---- blob commands -------------------------------------------------------------------------------------
+
+    use mumble_client::handshake::HandshakeOutcome;
+    use mumble_client::mumble_proto::tcp::{ChannelState, UserState as ProtoUserState};
+
+    use crate::ids::ConnectionSeq;
+    use crate::state::{StateLimits, StateMut};
+
+    const BOB: SessionId = SessionId(2);
+
+    /// The actor's state with the root, the bot (session 1) and `bob` (session 2) holding `comment` (inline when
+    /// short, announced as a hash when long).
+    fn actor_knowing_bob(actor: &mut Actor, comment: Option<&str>, hash: Option<&[u8]>) {
+        let outcome = HandshakeOutcome {
+            session: 1,
+            ..HandshakeOutcome::default()
+        };
+        let limits = StateLimits {
+            max_users: 10,
+            max_channels: 10,
+        };
+        let mut state = StateMut::from_handshake(&outcome, ConnectionSeq::new(1), limits).unwrap();
+        let mut feed = |message: Message| state.apply(&message).unwrap();
+        feed(Message::ChannelState(ChannelState {
+            channel_id: Some(0),
+            name: Some("root".into()),
+            ..ChannelState::default()
+        }));
+        for (session, name) in [(1, "alice"), (2, "bob")] {
+            feed(Message::UserState(ProtoUserState {
+                session: Some(session),
+                name: Some(name.into()),
+                channel_id: Some(0),
+                ..ProtoUserState::default()
+            }));
+        }
+        feed(Message::UserState(ProtoUserState {
+            session: Some(BOB.0),
+            comment: comment.map(str::to_owned),
+            comment_hash: hash.map(<[u8]>::to_vec),
+            ..ProtoUserState::default()
+        }));
+        actor.state = state;
+    }
+
+    fn comment_of_bob(actor: &mut Actor, live: &mut Live) -> Answers {
+        let (reply, answers) = oneshot::channel();
+        actor.accept(live, CommandKind::UserComment(BOB), reply);
+        answers
+    }
+
+    fn text_of(answer: Answer) -> String {
+        match answer {
+            Answer::Outcome(Outcome::Applied(Payload::Text(text))) => text.to_string(),
+            other => panic!("not an applied text: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_inline_comment_is_answered_without_a_lane_or_a_message() {
+        let (mut actor, config) = actor_with(BotConfig::new("mumble.example.org", 64738, "alice"));
+        actor_knowing_bob(&mut actor, Some("<b>hi</b>"), None);
+        let (control, mut writer) = mpsc::channel(8);
+        let mut live = Live::detached(&config, SessionId(1), control);
+        let mut answers = comment_of_bob(&mut actor, &mut live);
+        assert_eq!(text_of(answers.try_recv().unwrap().unwrap()), "<b>hi</b>");
+        assert!(live.lanes.is_empty());
+        actor.dispatch(&mut live);
+        assert!(writer.try_recv().is_err(), "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn a_missing_comment_is_answered_empty() {
+        let (mut actor, config) = actor_with(BotConfig::new("mumble.example.org", 64738, "alice"));
+        actor_knowing_bob(&mut actor, None, None);
+        let (control, _writer) = mpsc::channel(8);
+        let mut live = Live::detached(&config, SessionId(1), control);
+        let mut answers = comment_of_bob(&mut actor, &mut live);
+        assert_eq!(
+            answers.try_recv().unwrap().unwrap(),
+            Answer::Outcome(Outcome::NoEffect(NoEffectReason::Empty))
+        );
+        assert!(live.lanes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cached_blob_is_answered_and_an_unknown_one_is_requested() {
+        let (mut actor, config) = actor_with(BotConfig::new("mumble.example.org", 64738, "alice"));
+        actor_knowing_bob(&mut actor, None, Some(&[0xab; 20]));
+        let (control, mut writer) = mpsc::channel(8);
+        let mut live = Live::detached(&config, SessionId(1), control);
+        // Unknown hash: a `RequestBlob` on the unlimited lane, written at dispatch.
+        let mut requested = comment_of_bob(&mut actor, &mut live);
+        assert!(requested.try_recv().is_err(), "not answered yet");
+        actor.dispatch(&mut live);
+        let WriterJob::Command { message, .. } = writer.try_recv().unwrap() else {
+            panic!("not a command");
+        };
+        let Wire::RequestBlob(request) = *message else {
+            panic!("not a blob request");
+        };
+        assert_eq!(request.session_comment, [BOB.0]);
+        assert_eq!(live.bound.in_flight(), 0, "a blob request does not touch the limiter");
+        // The same hash, once the content is cached: answered at once, nothing more is sent.
+        actor
+            .blobs
+            .insert(BlobHash::new(&[0xab; 20]), Arc::from(&b"<p>long</p>"[..]));
+        let mut cached = comment_of_bob(&mut actor, &mut live);
+        assert_eq!(text_of(cached.try_recv().unwrap().unwrap()), "<p>long</p>");
+        actor.dispatch(&mut live);
+        assert!(writer.try_recv().is_err());
+    }
+
+    fn actor_with_store(dir: &std::path::Path) -> (Actor, Arc<BotConfig>) {
+        actor_with(BotConfig::new("mumble.example.org", 64738, "alice").with_blob_dir(dir))
+    }
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("mumble-bot-actor-{name}-{}", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn a_blob_is_parked_while_its_file_is_read_and_answered_from_it() {
+        let dir = scratch_dir("parked");
+        let (mut actor, config) = actor_with_store(&dir);
+        actor_knowing_bob(&mut actor, None, Some(&[0xcd; 20]));
+        let (control, mut writer) = mpsc::channel(8);
+        let mut live = Live::detached(&config, SessionId(1), control);
+        let mut answers = comment_of_bob(&mut actor, &mut live);
+        assert!(!live.lanes.is_empty(), "parked");
+        actor.dispatch(&mut live);
+        assert!(writer.try_recv().is_err(), "nothing is written while the file is read");
+        assert!(answers.try_recv().is_err());
+        let id = live.lanes.parked[0].id;
+        actor.blob_read(
+            &mut live,
+            BlobRead {
+                id,
+                content: Some(Arc::from(&b"from disk"[..])),
+            },
+        );
+        assert_eq!(text_of(answers.try_recv().unwrap().unwrap()), "from disk");
+        assert!(live.lanes.is_empty());
+        // The content is in memory now.
+        let mut again = comment_of_bob(&mut actor, &mut live);
+        assert_eq!(text_of(again.try_recv().unwrap().unwrap()), "from disk");
+        assert!(live.lanes.parked.is_empty(), "no second read");
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_sends_the_parked_blob_to_the_server() {
+        let dir = scratch_dir("miss");
+        let (mut actor, config) = actor_with_store(&dir);
+        actor_knowing_bob(&mut actor, None, Some(&[0xef; 20]));
+        let (control, mut writer) = mpsc::channel(8);
+        let mut live = Live::detached(&config, SessionId(1), control);
+        let mut answers = comment_of_bob(&mut actor, &mut live);
+        let id = live.lanes.parked[0].id;
+        actor.blob_read(&mut live, BlobRead { id, content: None });
+        assert!(answers.try_recv().is_err(), "the server answers it now");
+        actor.dispatch(&mut live);
+        let WriterJob::Command { message, .. } = writer.try_recv().unwrap() else {
+            panic!("not a command");
+        };
+        assert!(matches!(*message, Wire::RequestBlob(_)));
+        // A result nobody waits for any more is ignored.
+        actor.blob_read(&mut live, BlobRead { id, content: None });
+        assert!(writer.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_command_cancelled_while_its_file_is_read_is_dropped() {
+        let dir = scratch_dir("cancelled");
+        let (mut actor, config) = actor_with_store(&dir);
+        actor_knowing_bob(&mut actor, None, Some(&[0x12; 20]));
+        let (control, mut writer) = mpsc::channel(8);
+        let mut live = Live::detached(&config, SessionId(1), control);
+        let answers = comment_of_bob(&mut actor, &mut live);
+        let id = live.lanes.parked[0].id;
+        drop(answers);
+        actor.blob_read(&mut live, BlobRead { id, content: None });
+        assert!(live.lanes.is_empty(), "neither parked nor queued");
+        actor.dispatch(&mut live);
+        assert!(writer.try_recv().is_err(), "a cancelled blob request is not sent");
+    }
+
+    #[tokio::test]
+    async fn parked_blobs_fail_when_the_connection_ends_and_hold_the_drain() {
+        let dir = scratch_dir("teardown");
+        let (mut actor, config) = actor_with_store(&dir);
+        actor_knowing_bob(&mut actor, None, Some(&[0x34; 20]));
+        let (control, _writer) = mpsc::channel(8);
+        let mut live = Live::detached(&config, SessionId(1), control);
+        let mut answers = comment_of_bob(&mut actor, &mut live);
+        assert!(
+            !live.lanes.is_empty(),
+            "a parked command keeps the shutdown drain waiting"
+        );
+        live.lanes.fail_all();
+        assert_eq!(
+            answers.try_recv().unwrap().unwrap_err(),
+            CommandError::ConnectionLost { written: false }
+        );
+    }
+
+    #[tokio::test]
+    async fn parked_blobs_are_bounded_by_the_lane_capacity() {
+        let dir = scratch_dir("bounded");
+        let limits = ResourceLimits {
+            lane_capacity: 2,
+            ..ResourceLimits::default()
+        };
+        let (mut actor, config) = actor_with(
+            BotConfig::new("mumble.example.org", 64738, "alice")
+                .with_limits(limits)
+                .with_blob_dir(&dir),
+        );
+        actor_knowing_bob(&mut actor, None, Some(&[0x56; 20]));
+        let (control, _writer) = mpsc::channel(8);
+        let mut live = Live::detached(&config, SessionId(1), control);
+        let _first = comment_of_bob(&mut actor, &mut live);
+        let _second = comment_of_bob(&mut actor, &mut live);
+        let mut third = comment_of_bob(&mut actor, &mut live);
+        assert_eq!(third.try_recv().unwrap().unwrap_err(), CommandError::QueueFull);
     }
 }

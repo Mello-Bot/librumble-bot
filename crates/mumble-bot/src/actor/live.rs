@@ -14,6 +14,7 @@ use tracing::{Instrument as _, debug, info, info_span, warn};
 
 use super::commands::Lanes;
 use super::{Actor, Phase, Request};
+use crate::blob_store::BlobRead;
 use crate::connect::BoxStream;
 use crate::correlate::{InFlight, PongResult};
 use crate::event::{DisconnectReason, Event};
@@ -24,6 +25,9 @@ use crate::state::{Change, Kicked};
 
 /// Capacity of the channel from the reader and writer to the actor.
 const INBOUND_CAPACITY: usize = 256;
+
+/// Capacity of the channel on which the blob store reports finished reads.
+const BLOB_READ_CAPACITY: usize = 16;
 
 /// Capacity of the writer's voice lane.
 const VOICE_LANE_CAPACITY: usize = 16;
@@ -59,6 +63,11 @@ pub(super) struct Live {
     pub(super) limiter_wake: Option<Instant>,
     /// Whether the current wait for the bucket has been counted in the statistics.
     pub(super) limiter_waiting: bool,
+    /// The sender the blob store reports finished reads on; the store holds clones, so a read that outlives
+    /// the connection finds the receiver gone.
+    blob_reads: mpsc::Sender<BlobRead>,
+    blob_results: mpsc::Receiver<BlobRead>,
+    next_read: u64,
 }
 
 impl Live {
@@ -91,6 +100,7 @@ impl Live {
             }
             .instrument(span),
         );
+        let (blob_reads, blob_results) = mpsc::channel(BLOB_READ_CAPACITY);
         let period = config.timeouts.ping_interval;
         let mut keepalive = interval_at(Instant::now() + period, period);
         keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -114,6 +124,9 @@ impl Live {
             ),
             limiter_wake: None,
             limiter_waiting: false,
+            blob_reads,
+            blob_results,
+            next_read: 0,
         }
     }
 
@@ -125,6 +138,7 @@ impl Live {
         control: mpsc::Sender<WriterJob>,
     ) -> Self {
         let (_inbound_tx, inbound) = mpsc::channel(1);
+        let (blob_reads, blob_results) = mpsc::channel(BLOB_READ_CAPACITY);
         let period = config.timeouts.ping_interval;
         Self {
             connection: ConnectionSeq::new(1),
@@ -146,7 +160,21 @@ impl Live {
             ),
             limiter_wake: None,
             limiter_waiting: false,
+            blob_reads,
+            blob_results,
+            next_read: 0,
         }
+    }
+
+    /// The id of the next blob read.
+    pub(super) fn next_read_id(&mut self) -> u64 {
+        self.next_read += 1;
+        self.next_read
+    }
+
+    /// A sender for the result of a blob read.
+    pub(super) fn blob_sender(&self) -> mpsc::Sender<BlobRead> {
+        self.blob_reads.clone()
     }
 
     /// The next ping timestamp; keep-alives and barriers draw from the same counter.
@@ -171,6 +199,7 @@ enum LiveEvent {
     Task(Result<(), JoinError>),
     DrainElapsed,
     LimiterDue,
+    BlobRead(Option<BlobRead>),
 }
 
 impl Actor {
@@ -183,6 +212,7 @@ impl Actor {
         let event = tokio::select! {
             request = self.requests.recv(), if self.requests_open => LiveEvent::Request(request),
             item = live.inbound.recv() => LiveEvent::Inbound(item),
+            read = live.blob_results.recv() => LiveEvent::BlobRead(read),
             _ = live.keepalive.tick() => LiveEvent::Keepalive,
             Some(joined) = live.tasks.join_next() => LiveEvent::Task(joined),
             () = sleep_until(drain_deadline.unwrap_or_else(Instant::now)), if drain_deadline.is_some() => {
@@ -206,6 +236,13 @@ impl Actor {
             // The limiter's wake-up only needs the dispatch that follows every event.
             LiveEvent::Task(_) | LiveEvent::LimiterDue => Flow::Continue,
             LiveEvent::DrainElapsed => Flow::Teardown(DisconnectReason::Shutdown),
+            LiveEvent::BlobRead(read) => {
+                // The live connection holds a sender, so the channel stays open.
+                if let Some(read) = read {
+                    self.blob_read(&mut live, read);
+                }
+                Flow::Continue
+            }
         };
         let flow = match flow {
             Flow::Continue => {
@@ -300,6 +337,7 @@ impl Actor {
                     }
                     match self.state.apply(&message) {
                         Ok(changes) => {
+                            self.keep_blobs(&changes);
                             if let Some(denial) = live.fifo.observe(&message, &changes) {
                                 events.push(Event::UnattributedDenial(denial));
                             }
@@ -339,6 +377,18 @@ impl Actor {
         match self.state.take_kicked() {
             Some(kicked) => Flow::Teardown(kicked_reason(kicked)),
             None => Flow::Continue,
+        }
+    }
+
+    /// Keeps the content of the blob replies among `changes` in the caches.
+    fn keep_blobs(&mut self, changes: &[Change]) {
+        for change in changes {
+            if let Change::BlobReply { hash, content } = change {
+                self.blobs.insert(hash.clone(), std::sync::Arc::clone(content));
+                if let Some(store) = &self.store {
+                    store.write(hash.clone(), std::sync::Arc::clone(content));
+                }
+            }
         }
     }
 

@@ -132,6 +132,8 @@ pub struct BotStats {
     pub voice_underruns: u64,
     /// Events subscribers missed because they lagged.
     pub events_lagged: u64,
+    /// Blobs not written to the on-disk cache because the store's queue was full.
+    pub blob_writes_dropped: u64,
 }
 
 /// The shared, lock-free counters behind [`BotStats`].
@@ -150,6 +152,7 @@ pub(crate) struct StatsAtomics {
     voice_frames_dropped: AtomicU64,
     voice_underruns: AtomicU64,
     events_lagged: AtomicU64,
+    blob_writes_dropped: AtomicU64,
 }
 
 /// A round-trip summary in atomics; the `f32`s are stored as bits.
@@ -232,6 +235,10 @@ impl StatsAtomics {
         self.events_lagged.fetch_add(events, Ordering::Relaxed);
     }
 
+    pub(crate) fn add_blob_write_dropped(&self) {
+        self.blob_writes_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Reads every counter.
     pub(crate) fn snapshot(&self) -> BotStats {
         BotStats {
@@ -250,6 +257,7 @@ impl StatsAtomics {
             voice_frames_dropped: self.voice_frames_dropped.load(Ordering::Relaxed),
             voice_underruns: self.voice_underruns.load(Ordering::Relaxed),
             events_lagged: self.events_lagged.load(Ordering::Relaxed),
+            blob_writes_dropped: self.blob_writes_dropped.load(Ordering::Relaxed),
         }
     }
 }
@@ -322,6 +330,7 @@ mod tests {
         stats.add_voice_underrun();
         stats.add_events_lagged(7);
         stats.add_events_lagged(1);
+        stats.add_blob_write_dropped();
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.reconnects, 2);
         assert_eq!(
@@ -343,6 +352,7 @@ mod tests {
             (50, 3, 1)
         );
         assert_eq!(snapshot.events_lagged, 8);
+        assert_eq!(snapshot.blob_writes_dropped, 1);
     }
 
     #[test]

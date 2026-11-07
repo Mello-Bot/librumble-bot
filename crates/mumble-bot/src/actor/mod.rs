@@ -18,6 +18,8 @@ use tracing::{debug, info, warn};
 
 use self::live::Live;
 use crate::backoff::Backoff;
+use crate::blob::BlobCache;
+use crate::blob_store::BlobStore;
 use crate::bot::ConnectionStatus;
 use crate::command::{CommandError, CommandKind, Reply};
 use crate::config::{BotConfig, RejectPolicy};
@@ -119,6 +121,10 @@ struct Actor {
     requests_open: bool,
     /// Set once a shutdown has begun, so that the end of the connection does not schedule a retry.
     stopping: bool,
+    /// Blob content by hash, across connections.
+    blobs: BlobCache,
+    /// The on-disk blob cache, when the configuration names a directory.
+    store: Option<BlobStore>,
     phase: Phase,
 }
 
@@ -135,7 +141,13 @@ impl Actor {
             first,
         } = args;
         let limits = StateLimits::from(&config.limits);
+        let store = config
+            .blob_dir
+            .as_deref()
+            .map(|dir| BlobStore::spawn(dir, &config.server, Arc::clone(&stats)));
         Self {
+            blobs: BlobCache::new(config.limits.blob_cache_bytes),
+            store,
             backoff: Backoff::new(&config.reconnect),
             state: StateMut::disconnected(limits),
             config,
