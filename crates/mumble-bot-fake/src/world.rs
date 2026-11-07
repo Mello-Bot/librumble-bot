@@ -359,7 +359,7 @@ impl Default for FakeServerBuilder {
                 version: (1, 5, 735),
                 release: "fake-murmur".to_owned(),
                 welcome_text: String::new(),
-                max_bandwidth: 72_000,
+                max_bandwidth: 558_000,
                 max_users: 100,
                 allow_html: true,
                 message_length: 5000,
@@ -420,7 +420,7 @@ impl FakeServerBuilder {
         self
     }
 
-    /// `ServerSync.max_bandwidth` in bits per second (default 72 000).
+    /// `ServerSync.max_bandwidth` in bits per second (default 558 000, Murmur's own).
     #[must_use]
     pub fn max_bandwidth(mut self, bits_per_second: u32) -> Self {
         self.config.max_bandwidth = bits_per_second;
