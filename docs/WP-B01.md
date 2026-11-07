@@ -833,3 +833,56 @@ Deferred, with the reason:
 Gate: `cargo fmt --check`, `cargo clippy -p mumble-bot -p mumble-bot-fake --all-targets -- -D warnings`, rustdoc with `-D warnings`, the whole
 `mumble-bot` and `mumble-bot-fake` suites and `cargo deny check`. A clippy failure in the tests of `6452e33` was committed by mistake (the gate
 step was chained with `;`) and fixed in `5212545`.
+
+## Budget key without the port (`bb56b17`, ADR-0014 D25 amendment in `near`, `9d20211`)
+
+Murmur's autoban is process-wide per source address (`Meta::banCheck`, `qhAttempts[addr]` on the `Meta` singleton, shared by all virtual servers on
+any port; v1.5.735, `Meta.cpp:775-797`). The budget is keyed by the resolved IP only, IPv4-mapped IPv6 still folded onto IPv4; the signature of
+`reserve_address(SocketAddr)` is unchanged. This resolves the owner question left in the M-3 entry above. Fail-before: `ports_of_one_host_share_a_budget`
+fails on a scratch copy with the port in the key.
+
+## B15 - voice II (UDP)
+
+- Built: `voice/datagram.rs` (`DatagramPath`: a connected UDP socket bound to the peer's family, or a `cfg(test)` in-memory pair whose `Link` can be
+  cut and healed); `voice/udp.rs` (`UdpPolicy`, pure: optimistic start unless known broken, loss after more than 15 s without a good pong on UDP,
+  recovery after two consecutive good pongs, an unanswered ping or an unknown pong resets the run, the last 4 pings outstanding, timestamps in
+  milliseconds since the connection and strictly increasing; `ResyncRule`: upstream's 5 s rule); `voice/task.rs` (UDP send, a datagram arm last in
+  the select so that incoming voice never delays the pacing, every datagram decrypted, pong handling, switch with bitrate recompute, resync request
+  to the actor, crypt counters published); `VoiceCommand::PingTick` sent by the actor with each keep-alive tick; the voice task sends the first
+  UDP ping when it starts. `ConnectionVoice` carries `udp_mode`, `udp_peer` and the per-bot `known_broken` flag (an `Arc<AtomicBool>` of the actor,
+  in memory only). `UdpMode::TunnelOnly`, a transport without an address and a socket that cannot be bound give no UDP at all.
+- Stats feed: `stats::CryptCounters` (per connection, written by the voice task) and `stats::PingSource` build the TCP `Ping` with the crypt counters
+  and the TCP and UDP round-trip statistics (`udp_packets` and `tcp_packets` are the numbers of round trips measured, the variances are the squared
+  deviations). **Deviation from the plan:** the writer builds the ping from a shared `PingSource` instead of the actor, because the barrier pings
+  are built by the writer and Murmur stores what any ping reports (a zeroed barrier ping would overwrite the counters of the keep-alives).
+  `WriterJob::Ping` carries the timestamp only. `BotStats::udp_rtt` describes the current connection (reset when the voice task starts).
+- Finding while writing the tests: tokio's `UdpSocket::try_send` answers `WouldBlock` on a fresh socket until its driver has reported it writable,
+  so the first ping and the first frames could be dropped. The socket therefore sends through a duplicate non-blocking descriptor
+  (`try_clone`) and tokio is used for receiving.
+- Not done in B15, by decision: `tunnel_packets_from_others_are_not_decrypted`. Incoming tunnel packets do not reach the voice task yet (the actor
+  ignores `UdpTunnel`), so nothing could decrypt them; the test belongs with their routing in B16 (raw receive), where it guards the invariant.
+  Also not done: a bot-level resync test over a real socket (the 5 s rule needs real seconds); the rule and the path to the actor are tested on
+  the voice task (`resync_request_follows_upstream_5s_rule`, `a_long_outage_is_repaired_by_the_resync_through_the_actor`, which plays the server
+  and the actor), and the actor's forwarding of `SendCryptSetup` is the B14 path (`an_empty_crypt_setup_from_the_server_is_answered_with_the_decrypt_iv`).
+- Residual allocations: librumble's `encode_audio_frame`, `encode_ping` and `decrypt` allocate per datagram (the accepted residual of the plan,
+  m-10); this crate allocates nothing per packet on the UDP path (reused receive buffer, no per-datagram `Vec`).
+- Tests: `voice::udp` 13 (policy and resync rule), `voice::datagram` 5 (loopback round trip, only the server is heard, family match incl. IPv4-mapped,
+  oversized datagram, memory link), `voice::udp_tests` 17 on the voice task under paused time (`udp_used_from_the_start`, `no_fallback_within_15s_grace`,
+  `falls_back_after_15s_without_good_pong_at_start`, `mid_connection_break_falls_back_and_recovers`, `udp_pings_continue_while_on_tunnel`,
+  `single_pong_on_lossy_path_does_not_switch_back`, `mismatched_pong_resets_consecutive_good`,
+  `known_broken_server_starts_on_tunnel_after_reconnect_and_recovers`, `known_broken_is_not_persisted`, `bitrate_recomputed_on_transport_switch`,
+  the crypt-counter, resync and outage tests), `io::writer` 1 (`keepalive_and_barrier_pings_carry_the_crypt_and_rtt_statistics`),
+  `tests/voice_udp.rs` 3 on a real loopback socket (`udp_loopback_round_trip`, `tunnel_only_has_no_udp_socket_and_no_udp_ping`, a bot without a UDP
+  address tunnels). `udp_voice_is_relayed` is registered `#[ignore]` in `conformance.rs` for CR2 (the fake has no UDP path); it waits for a UDP pong
+  before the speaker plays. No test leaves files in `/tmp`.
+- Fail-before (scratch copy, own target directory, script with `set -euo pipefail` and a check that it runs inside the copy, deleted afterwards): loss
+  threshold 10 s fails 4 tests; recovery after one pong fails 7; no reset on an unknown pong fails 2; no reset on an unanswered ping fails 3; no pings
+  while on the tunnel fails 7; no bitrate recompute on a switch fails `bitrate_recomputed_on_transport_switch`; the known-broken flag not kept fails 5;
+  voice always on the tunnel fails 6; counters not published fails `crypt_counters_and_rtt_are_published_for_the_pings`; resync without spacing,
+  without the quiet period or without noting good datagrams fails the resync tests (2 to 4 each); a zeroed ping statistic fails the writer test. A first
+  attempt at the bitrate mutation was wrong (the real `replan` call stayed) and passed; the corrected mutation fails as listed.
+- Gate: fmt, clippy `-p mumble-bot -p mumble-bot-fake --all-targets -- -D warnings`, rustdoc `-D warnings`, whole `cargo test -p mumble-bot` (364 unit,
+  33 ignored conformance, 18 + 4 + 2 + 54 + 25 + 33 + 32 + 12 + 3 integration/transcripts) and `cargo test -p mumble-bot-fake` (185) green. `Cargo.lock`
+  unchanged, so no `cargo deny`.
+- Not verified on Murmur: `udp_voice_is_relayed` and the whole UDP path against a real server (CR2). In particular the nonce behaviour after a long
+  UDP outage during playback rests on the fake crypt peer of the tests.
