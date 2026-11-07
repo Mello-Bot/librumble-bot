@@ -978,3 +978,19 @@ fails on a scratch copy with the port in the key.
   re-recorded and the old-format path removed, `46dc291` test(bot) storm, control and outage tests.
 - Gate: `cargo fmt --check`, `cargo clippy -p mumble-bot -p mumble-bot-fake --all-targets -- -D warnings`, rustdoc with `-D warnings`, whole `cargo test -p mumble-bot` (378 unit, 18 +
   39 ignored conformance + 4 + 2 + 54 + 25 + 31 transcripts + 32 + 17 + 4 integration) and `cargo test -p mumble-bot-fake` (186) green. `Cargo.lock` unchanged.
+
+## B17: live check, README, crate documentation
+
+- `crates/mumble-bot/examples/live_check.rs` (`1465a52`): the manual, read-only check of the plan. Environment `MUMBLE_TEST_HOST` (required), `MUMBLE_TEST_PORT`
+  (default 64738), `MUMBLE_TEST_USERNAME` (default `mumble-bot-check`), `MUMBLE_TEST_PASSWORD` (optional, never printed: the configuration is never formatted).
+  Steps: `Bot::connect` (default process budget; `BotConfig::validate` refuses `SuperUser`, the example does not duplicate that), snapshot, `send_text` to the bot's own
+  session (`NotRefused` expected), `user_comment` of itself (`Applied` or `NoEffect(Empty)` are both fine), `play` of one second of a generated square wave
+  (about 436 Hz, amplitude 3000, `PlaybackEnd::SourceEnded` expected), `shutdown`. Every step is bounded by 30 s; a failure prints a message on the standard error stream and
+  exits with 1. No `unwrap`/`expect`. Checked without a server only: a missing host and the user name `SuperUser` both fail before any connection is made. It was not run
+  against any server (the owner's call).
+- `README.md`: overview of `mumble-bot` (the `Bot` handle, configuration, commands and typed outcomes/errors, snapshots and events, playback and raw receive, the UDP/tunnel
+  policy, the connection budget and why, the blob cache, statistics) and of `mumble-bot-fake`, how to run the tests, the conformance tests (restart the container between test
+  processes, the ban control last and alone) and the live check. Every snippet is a doc test: `crates/mumble-bot/src/lib.rs` includes the README under `#[cfg(doctest)]`, the
+  snippets are `no_run` except the fake-server one, which runs. Compiling them caught a real mistake in a first draft (a match on the non-exhaustive `EventsError`).
+- `lib.rs` crate documentation lists the modules; the module and item documentation the README relies on was already complete.
+- `CLAUDE.md`: commands block gains the rustdoc gate, the live check and the conformance commands.
