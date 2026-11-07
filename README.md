@@ -190,9 +190,11 @@ bitrate follows at once.
 
 `UdpMode::Auto` (the default) starts a connection on UDP, as the official client does, and falls back to the TCP tunnel
 when UDP fails: the bot pings over UDP with every keep-alive, also while on the tunnel, and decides on recent pongs.
-Voice falls back to the tunnel when no UDP pong has arrived for more than 15 s and returns to UDP after two consecutive
-pongs; up to 15 s of voice can be lost on a path that is broken from the start or breaks mid-connection. A crypt-nonce
-resync after a longer outage is answered automatically. `UdpMode::TunnelOnly` never opens a UDP socket. A transport
+Voice falls back to the tunnel at the first keep-alive tick (5 s apart) that finds no UDP pong for more than 15 s, and
+returns to UDP after two consecutive pongs; up to 20 s of voice (15 s plus one tick) can be lost on a path that is
+broken from the start or breaks mid-connection. A path whose round trip is longer than the 5 s tick never recovers
+UDP, because a ping still unanswered at the next tick resets the count of consecutive pongs; such a path is useless for
+voice anyway. A crypt-nonce resync after a longer outage is answered automatically. `UdpMode::TunnelOnly` never opens a UDP socket. A transport
 without a server address (an in-memory connector) has no UDP path.
 
 ### The connection budget
@@ -279,9 +281,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The fake's fidelity is enforced by transcripts recorded from a real Murmur: the fake run of every conformance scenario
-compares the frames it exchanged with the committed transcript in `crates/mumble-bot/tests/transcripts/`, so a
-divergence fails a test that runs on every build.
+The fake's fidelity is enforced by transcripts recorded from a real Murmur: the fake run of every recorded conformance
+scenario compares the frames it exchanged with the committed transcript in `crates/mumble-bot/tests/transcripts/`, so a
+divergence in those scenarios fails a test that runs on every build. The voice, UDP and raw-receive scenarios are not
+recorded (the fake has no UDP path), so the fake's voice relay is pinned only by the fake's own tests.
 
 ## Developing
 

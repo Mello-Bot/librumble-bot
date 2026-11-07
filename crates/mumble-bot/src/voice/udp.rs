@@ -13,6 +13,10 @@
 //! - on UDP, a tick that finds no good pong for more than [`LOSS_AFTER`] switches voice to the tunnel;
 //! - on the tunnel, [`RECOVERY_PONGS`] consecutive good pongs switch voice back to UDP.
 //!
+//! The loss rule is checked at the ticks only, so a path that breaks right after a good pong falls back at the first
+//! tick more than [`LOSS_AFTER`] later: with 5 s ticks, up to 20 s after the break. A path whose round trip exceeds
+//! the tick interval never recovers, because a ping still unanswered at the next tick resets the consecutive count.
+//!
 //! The second pong that recovery needs keeps a lossy path from flapping between the transports. The policy is pure:
 //! it reads the clock only through its arguments and keeps nothing across connections; the voice task keeps the
 //! "UDP was found broken" flag in memory for the bot's runtime.

@@ -101,9 +101,12 @@ pub enum UdpMode {
     /// Like the official client, a connection starts on UDP, unless UDP was lost at the end of an earlier connection
     /// of the same bot (remembered in memory only). Unlike it, the bot sends a UDP ping with every keep-alive, also
     /// while on the tunnel, and decides on recent pongs instead of cumulative counters: voice falls back to the
-    /// tunnel when no UDP pong has arrived for more than 15 s, and returns to UDP after two consecutive pongs. Up to
-    /// 15 s of voice can be lost on a UDP path that is broken from the start or breaks mid-connection. A transport
-    /// without a server address (an in-memory connector) has no UDP path.
+    /// tunnel at the first keep-alive tick (every `Timeouts::ping_interval`, 5 s by default) that finds no UDP pong
+    /// for more than 15 s, and returns to UDP after two consecutive pongs. Up to 15 s plus one tick (20 s by default)
+    /// of voice can be lost on a UDP path that is broken from the start or breaks mid-connection. A path whose round
+    /// trip is longer than the ping interval never recovers UDP, because a ping still unanswered at the next tick
+    /// resets the count of consecutive pongs; such a path is useless for voice anyway. A transport without a server
+    /// address (an in-memory connector) has no UDP path.
     #[default]
     Auto,
     /// Always the TCP tunnel: no UDP socket and no UDP ping.
