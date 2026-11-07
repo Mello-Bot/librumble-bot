@@ -1130,6 +1130,50 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_full_command_channel_still_takes_a_crypt_setup_and_close() {
+        let setup = crypt_setup();
+        let (lane, _lane_rx) = mpsc::channel(4);
+        let (link, task) = start(
+            AudioChannels::Mono,
+            ConnectionVoice {
+                requested_bandwidth: 72_000,
+                server_bandwidth: None,
+                crypt_setup: Some(&setup),
+                server_version: None,
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
+                raw: None,
+            },
+            lane,
+            Arc::default(),
+            Arc::default(),
+        );
+        // The task is never run, so nothing drains the channel.
+        let mut task = task.expect("a voice task");
+        for _ in 0..40 {
+            link.notify(VoiceCommand::PingTick);
+        }
+        link.notify_control(VoiceCommand::CryptSetup(Box::new(setup.clone())));
+        link.close(Duration::from_secs(1)).await;
+        let mut kinds = Vec::new();
+        while let Ok(command) = task.commands.try_recv() {
+            kinds.push(match command {
+                VoiceCommand::PingTick => "tick",
+                VoiceCommand::CryptSetup(_) => "crypt",
+                VoiceCommand::Close { .. } => "close",
+                other => panic!("{other:?}"),
+            });
+        }
+        assert_eq!(
+            kinds.iter().filter(|kind| **kind == "tick").count(),
+            14,
+            "the hot path leaves the reserve free"
+        );
+        assert_eq!(&kinds[14..], ["crypt", "close"], "{kinds:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn aborting_the_task_reports_disconnected() {
         let rig = rig();
         let (_writer, reader) = live_source();

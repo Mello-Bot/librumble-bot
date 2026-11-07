@@ -39,7 +39,7 @@ use mumble_client::mumble_proto::tcp::{CryptSetup, Version};
 use mumble_client::voice::{VoiceSession, WireFormat};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 use tracing::{debug, warn};
 
 pub use gain::Gain;
@@ -59,6 +59,10 @@ use task::{RawParts, UdpParts};
 
 /// Capacity of the actor's command channel to the voice task, and of the channel back.
 const CHANNEL_CAPACITY: usize = 16;
+
+/// Slots of the command channel that only [`VoiceCommand::CryptSetup`] and [`VoiceCommand::Close`] may take, so that
+/// a channel filled by the hot-path commands (play requests, ping ticks, bandwidth changes) cannot lose them.
+const CONTROL_RESERVE: usize = 2;
 
 /// Why the bot cannot play audio on a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -309,22 +313,38 @@ impl VoiceLink {
                 let _ = request.reply.send(Err(PlayError::VoiceUnavailable(*reason)));
             }
             Self::Running { commands, .. } => {
-                if let Err(error) = commands.try_send(VoiceCommand::Play(Box::new(request))) {
-                    // A full or closed channel means the voice task is gone or stuck: the connection is ending.
-                    if let VoiceCommand::Play(request) = error.into_inner() {
-                        let _ = request.reply.send(Err(PlayError::NotConnected));
-                    }
+                // A channel full up to the reserve, or closed, means the voice task is gone or stuck: the
+                // connection is ending.
+                if commands.capacity() <= CONTROL_RESERVE {
+                    let _ = request.reply.send(Err(PlayError::NotConnected));
+                } else if let Err(error) = commands.try_send(VoiceCommand::Play(Box::new(request)))
+                    && let VoiceCommand::Play(request) = error.into_inner()
+                {
+                    let _ = request.reply.send(Err(PlayError::NotConnected));
                 }
             }
         }
     }
 
-    /// Tells the voice task about a change; nothing happens when there is no voice task.
+    /// Tells the voice task about a change; nothing happens when there is no voice task. Never waits: a channel full
+    /// up to the reserve for [`VoiceLink::notify_control`] drops the command.
     pub(crate) fn notify(&self, command: VoiceCommand) {
+        if let Self::Running { commands, .. } = self {
+            if commands.capacity() <= CONTROL_RESERVE {
+                warn!("the voice task did not take a command: its queue is full");
+            } else if let Err(error) = commands.try_send(command) {
+                warn!(%error, "the voice task did not take a command");
+            }
+        }
+    }
+
+    /// Like [`VoiceLink::notify`] for a command that must not be lost (`CryptSetup`): it may use the slots the
+    /// other commands leave free. Never waits.
+    pub(crate) fn notify_control(&self, command: VoiceCommand) {
         if let Self::Running { commands, .. } = self
             && let Err(error) = commands.try_send(command)
         {
-            warn!(%error, "the voice task did not take a command");
+            warn!(%error, "the voice task did not take a control command");
         }
     }
 
@@ -340,16 +360,18 @@ impl VoiceLink {
         }
     }
 
-    /// Ends the playback in progress with [`PlaybackEnd::Shutdown`] and waits, for at most `wait`, until the voice
-    /// task has queued its terminator and stopped.
+    /// Ends the playback in progress with [`PlaybackEnd::Shutdown`] and waits, for at most `wait`, for the
+    /// voice task to have queued its terminator and stopped. The request waits for a free slot of the command
+    /// channel (within the same time), so a full channel does not lose it.
     pub(crate) async fn close(&self, wait: Duration) {
         let Self::Running { commands, .. } = self else {
             return;
         };
+        let deadline = Instant::now() + wait;
         let (done, acknowledged) = oneshot::channel();
-        if commands.try_send(VoiceCommand::Close { done }).is_ok() {
+        if let Ok(Ok(())) = timeout_at(deadline, commands.send(VoiceCommand::Close { done })).await {
             // An error is the voice task ending without an answer, which is as good.
-            let _ = timeout(wait, acknowledged).await;
+            let _ = timeout_at(deadline, acknowledged).await;
         }
     }
 

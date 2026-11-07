@@ -512,7 +512,9 @@ fn forward_to_voice(live: &Live, message: &Message, stats: &StatsAtomics) {
     match message {
         // A reference-counted handle, not a copy of the bytes.
         Message::UdpTunnel(packet) => live.voice.tunnel_packet(packet.clone(), stats),
-        Message::CryptSetup(setup) => live.voice.notify(VoiceCommand::CryptSetup(Box::new(setup.clone()))),
+        Message::CryptSetup(setup) => live
+            .voice
+            .notify_control(VoiceCommand::CryptSetup(Box::new(setup.clone()))),
         Message::ServerConfig(config) => {
             if let Some(bandwidth) = config.max_bandwidth {
                 live.voice.notify(VoiceCommand::ServerBandwidth(Some(bandwidth)));
