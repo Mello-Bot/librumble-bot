@@ -11,10 +11,14 @@
 //! per-server directory is what keeps one server from poisoning the entries of another. Writes go to a temporary
 //! file in the same directory and are renamed into place, so bots of one server may share the directory and a
 //! reader never sees half a file. A file that cannot be read counts as a miss.
+//!
+//! A crash during a write leaves its `<hash-hex>.tmp-<pid>-<n>` file behind. When the store starts it removes the
+//! ones older than [`STALE_TEMP_AGE`]; a younger one may belong to a bot of the same server that is writing it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -30,6 +34,9 @@ const QUEUE_CAPACITY: usize = 64;
 
 /// Files larger than this are not read: no server message is larger than the frame limit.
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Age after which a temporary file of a write is taken to be left over by a crash.
+const STALE_TEMP_AGE: Duration = Duration::from_hours(1);
 
 /// Distinguishes the temporary files of one process.
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -134,7 +141,40 @@ fn blob_path(root: &Path, hash: &BlobHash) -> Option<PathBuf> {
     Some(root.join(prefix).join(&hex))
 }
 
+/// Removes the temporary files below `root` that a crash left behind: `*.tmp-*` files last modified more than
+/// `max_age` ago. Best effort: anything that cannot be listed or removed is left alone.
+async fn remove_stale_temp_files(root: &Path, max_age: Duration) {
+    let Ok(mut prefixes) = tokio::fs::read_dir(root).await else {
+        return;
+    };
+    let now = SystemTime::now();
+    while let Ok(Some(prefix)) = prefixes.next_entry().await {
+        let Ok(mut files) = tokio::fs::read_dir(prefix.path()).await else {
+            continue;
+        };
+        while let Ok(Some(file)) = files.next_entry().await {
+            if !file.file_name().to_string_lossy().contains(".tmp-") {
+                continue;
+            }
+            let Ok(meta) = file.metadata().await else {
+                continue;
+            };
+            let age = meta
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok());
+            if meta.is_file() && age.is_some_and(|age| age > max_age) {
+                match tokio::fs::remove_file(file.path()).await {
+                    Ok(()) => debug!("a stale temporary blob file was removed"),
+                    Err(error) => debug!(%error, "a stale temporary blob file could not be removed"),
+                }
+            }
+        }
+    }
+}
+
 async fn run(root: PathBuf, mut queue: mpsc::Receiver<Job>) {
+    remove_stale_temp_files(&root, STALE_TEMP_AGE).await;
     while let Some(job) = queue.recv().await {
         match job {
             Job::Read { id, hash, reply } => {
@@ -254,6 +294,38 @@ mod tests {
     /// Waits until the store has worked off everything queued before this call.
     async fn drained(store: &BlobStore) {
         read_back(store, hash(&[0xee, 0xee])).await;
+    }
+
+    #[tokio::test]
+    async fn stale_temporary_files_are_removed_when_the_store_starts() {
+        let dir = temp_dir("stale-temp");
+        let server = server("example.org", 64738);
+        let prefix = dir.join(server_dir_name(&server)).join("ab");
+        std::fs::create_dir_all(&prefix).unwrap();
+        let aged = |name: &str, age: Duration| {
+            let path = prefix.join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_modified(SystemTime::now() - age).unwrap();
+            path
+        };
+        let old_temp = aged("ab12.tmp-4242-0", Duration::from_hours(2));
+        let fresh_temp = aged("ab34.tmp-4242-1", Duration::from_mins(1));
+        let old_blob = aged("ab56", Duration::from_hours(48));
+        let store = BlobStore::spawn(&dir, &server, Arc::default());
+        drained(&store).await;
+        assert!(!old_temp.exists(), "a temporary file of a crashed write is removed");
+        assert!(
+            fresh_temp.exists(),
+            "a recent one may belong to a bot that is writing it"
+        );
+        assert!(old_blob.exists(), "a stored blob is never removed, however old");
+    }
+
+    #[tokio::test]
+    async fn a_store_whose_directory_does_not_exist_starts_without_complaint() {
+        let dir = temp_dir("no-server-dir");
+        let store = BlobStore::spawn(&dir, &server("example.org", 64738), Arc::default());
+        assert!(read_back(&store, hash(b"x")).await.is_none());
     }
 
     #[test]
