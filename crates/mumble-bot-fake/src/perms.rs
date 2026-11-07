@@ -9,9 +9,9 @@
 //! - asking for several bits at once is satisfied by any one of them, as the call `hasPermission(uSource, root,
 //!   Ban | Kick)` of `msgUserRemove` (`Messages.cpp:1266-1267`) requires: a user with only `Ban` can kick.
 //!
-//! `ChanACL.cpp` is not among the fetched sources; the any-of reading is taken from that call site. Whether the
-//! permission value Murmur keeps in its cache carries the `Cached` marker bit is not verifiable from the fetched
-//! sources either: the fake reports the plain granted bits.
+//! `ChanACL.cpp` is not among the fetched sources; the any-of reading is taken from that call site. The values of
+//! `PermissionQuery` and `ServerSync` carry the `Cached` marker bit ([`perm::CACHED`]), as the transcripts recorded
+//! from Murmur show (`ChanACL::effectivePermissions` stores `granted | Cached`).
 //!
 //! The default policy is Murmur's default root ACL for every user: traverse, enter, speak, whisper and text
 //! message.
@@ -59,6 +59,10 @@ pub mod perm {
     pub const SELF_REGISTER: u32 = 0x8_0000;
     /// Reset the comment or texture of other users (root channel only).
     pub const RESET_USER_CONTENT: u32 = 0x10_0000;
+
+    /// The marker Murmur adds to a permission value once it is stored in its cache (`ChanACL::Cached`). Every
+    /// value of `PermissionQuery` and every `ServerSync.permissions` of a user other than `SuperUser` carries it.
+    pub(crate) const CACHED: u32 = 0x800_0000;
 
     /// Every bit above.
     pub const ALL: u32 = WRITE
@@ -189,14 +193,16 @@ impl State {
         owner_grant || self.policy.allows(subject, channel, bit)
     }
 
-    /// The bits the user holds in `channel`, as `ServerSync` and `PermissionQuery` carry them.
+    /// The bits the user holds in `channel`, as `ServerSync` and `PermissionQuery` carry them: with [`perm::CACHED`]
+    /// set, except for `SuperUser`.
     pub(crate) fn effective_permissions(&self, subject: &Subject, channel: u32) -> u32 {
         if subject.user_id == Some(0) {
             return perm::SUPERUSER;
         }
-        bits(perm::ALL)
+        let granted = bits(perm::ALL)
             .filter(|bit| self.allows(subject, channel, *bit))
-            .fold(0, |granted, bit| granted | bit)
+            .fold(0, |granted, bit| granted | bit);
+        granted | perm::CACHED
     }
 }
 
@@ -219,6 +225,12 @@ mod tests {
         assert_eq!(perm::SUPERUSER, perm::ALL & !0x108);
         assert_eq!(perm::SUPERUSER & (perm::SPEAK | perm::WHISPER), 0);
         assert_eq!(perm::DEFAULT_GRANT & perm::LISTEN, perm::LISTEN);
+    }
+
+    #[test]
+    fn cached_is_the_marker_bit_outside_every_permission() {
+        assert_eq!(perm::CACHED, 0x800_0000);
+        assert_eq!(perm::CACHED & perm::ALL, 0);
     }
 
     #[test]

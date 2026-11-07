@@ -407,7 +407,10 @@ async fn the_sync_permissions_and_can_enter_follow_the_policy() {
         }))
         .build();
     let (_, _client, outcome) = login_as(&server, None, "alice", None).await.unwrap();
-    assert_eq!(outcome.permissions, Some(u64::from(perm::DEFAULT_GRANT | perm::MOVE)));
+    assert_eq!(
+        outcome.permissions,
+        Some(u64::from(perm::DEFAULT_GRANT | perm::MOVE | perm::CACHED))
+    );
     let closed = outcome.channel_states.iter().find(|c| c.channel_id == Some(1)).unwrap();
     assert_eq!(closed.can_enter, Some(false));
     let root = outcome.channel_states.iter().find(|c| c.channel_id == Some(0)).unwrap();
@@ -789,14 +792,14 @@ async fn a_move_tells_the_user_its_permission_for_the_channel_before_the_echo() 
     assert_eq!(
         show(&w),
         [
-            "PermissionQuery channel=lobby permissions=0xb0e",
+            "PermissionQuery channel=lobby permissions=0x8000b0e",
             "UserState session=bob actor=bob channel=lobby"
         ]
     );
     match &w[0] {
         Message::PermissionQuery(query) => {
             assert_eq!(query.channel_id, Some(1));
-            assert_eq!(query.permissions, Some(perm::DEFAULT_GRANT));
+            assert_eq!(query.permissions, Some(perm::DEFAULT_GRANT | perm::CACHED));
             assert_eq!(query.flush, None);
         }
         other => panic!("unexpected {other:?}"),
@@ -812,7 +815,7 @@ async fn a_move_tells_the_user_its_permission_for_the_channel_before_the_echo() 
     assert_eq!(
         show(&w),
         [
-            "PermissionQuery channel=deep permissions=0xb0e",
+            "PermissionQuery channel=deep permissions=0x8000b0e",
             "UserState session=bob actor=bob channel=deep"
         ]
     );
@@ -901,7 +904,7 @@ async fn moving_another_user_needs_move_in_the_channel_it_leaves() {
     assert_eq!(
         show(&w),
         [
-            "PermissionQuery channel=lobby permissions=0xb0e",
+            "PermissionQuery channel=lobby permissions=0x8000b0e",
             "UserState session=carol actor=admin channel=lobby"
         ]
     );
@@ -1407,7 +1410,7 @@ async fn registering_assigns_an_id_and_flushes_a_permission_that_changed() {
             assert_eq!(query.channel_id, Some(0));
             assert_eq!(
                 query.permissions,
-                Some(perm::DEFAULT_GRANT | perm::SELF_REGISTER | perm::MOVE)
+                Some(perm::DEFAULT_GRANT | perm::SELF_REGISTER | perm::MOVE | perm::CACHED)
             );
         }
         other => panic!("unexpected {other:?}"),
