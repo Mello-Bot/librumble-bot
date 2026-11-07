@@ -1,7 +1,25 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "test code")]
-//! The scenarios of `scenarios::user` against a real Murmur (the pinned image of D20).
+//! The scenarios of `scenarios` against a real Murmur (the pinned image of D20), recording or checking the
+//! transcripts of `tests/transcripts/`.
 //!
-//! Every test is `#[ignore]`d; a conformance run sets the environment and passes `--ignored`:
+//! Every test is `#[ignore]`d; a conformance run starts a disposable server, prepares it, sets the environment and
+//! passes `--ignored`. The server runs with `MUMBLE_CONFIG_REMEMBERCHANNEL=false`: Murmur otherwise puts a registered
+//! user back into the channel it left last, so the admin bot would start a scenario wherever the previous one ended.
+//! Murmur bans an address that opens more than 10 connections within 120 seconds; the bots go through the default
+//! connection budget, and a run of all scenarios takes about 13 minutes for that reason. The ban of `ban_applied`
+//! is lifted by the test itself, but a run that fails inside it leaves the address banned: restart the container.
+//!
+//! ```text
+//! docker run -d --rm --name mumble-bot-conformance -p 127.0.0.1:64738:64738/tcp -p 127.0.0.1:64738:64738/udp \
+//!     -e MUMBLE_SUPERUSER_PASSWORD="$PW" -e MUMBLE_CONFIG_REMEMBERCHANNEL=false \
+//!     docker.io/mumblevoip/mumble-server@sha256:2373aaf071dfcea95b0d45bc2ddf6c10318674a313a7e4816e826e9ba4bca942
+//! export MUMBLE_BOT_MURMUR_ADDR=127.0.0.1:64738 MUMBLE_BOT_SUPERUSER_PASSWORD="$PW" MUMBLE_BOT_ADMIN_USER=conf-admin
+//! cargo run -p mumble-bot --example conformance_setup
+//! cargo test -p mumble-bot --test conformance -- --ignored --test-threads=1          # compare with the transcripts
+//! MUMBLE_BOT_RECORD=1 cargo test -p mumble-bot --test conformance -- --ignored --test-threads=1   # re-record
+//! ```
+//!
+//! The environment:
 //!
 //! - `MUMBLE_BOT_MURMUR_ADDR`: `host:port` of the server;
 //! - `MUMBLE_BOT_SUPERUSER_PASSWORD`: the password of `SuperUser`, used on a raw connection only to lift the ban

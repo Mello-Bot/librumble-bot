@@ -638,3 +638,73 @@ Sources: `mumble@08ac9b7:src/murmur/` (the planner's copy) plus, fetched for thi
     channel messages, so no interleaving of two channel removals can be produced on the fake.
   - `invalid_utf8_text_does_not_disconnect` waits for B13, as in the plan.
   - Transcripts and the conformance run are CR1's.
+
+## CR1: conformance gate 1 (Murmur v1.5.939-0)
+
+- Server: `docker.io/mumblevoip/mumble-server:v1.5.939-0`, index digest
+  `sha256:2373aaf071dfcea95b0d45bc2ddf6c10318674a313a7e4816e826e9ba4bca942` (D20; the image was present locally as
+  `mirror.gcr.io/mumblevoip/mumble-server@sha256:2373...`, the same digest). The server announces `Murmur 1.5.939 running
+  on Linux: Ubuntu 24.04.5 LTS`, OpenSSL 3.0.13, SQLite. One disposable container per run, ports on `127.0.0.1`, a
+  throw-away `MUMBLE_SUPERUSER_PASSWORD` generated at run time, `MUMBLE_CONFIG_REMEMBERCHANNEL=false` (see below), removed at
+  the end. Nothing else was pulled.
+- Preparation: `examples/conformance_setup.rs` connects as `SuperUser` (administration only, never voice), creates `Lobby`
+  (id 1) and `Music` (id 2), registers the fixture identity under `MUMBLE_BOT_ADMIN_USER` and adds it to the root's `admin`
+  group. A registered account is recognised by its certificate (a password cannot be set over the protocol), so the admin
+  bot of `conformance.rs` presents the fixture identity; `MUMBLE_BOT_ADMIN_PASSWORD` stays optional.
+- Harness: a recording connector (`tests/scenarios/record.rs`) keeps the bytes each bot reads; a scenario's transcript is the
+  text of those messages per bot (type and the fields of `render_message`, ids and run-specific names replaced by
+  scenario-local ones, `Ping` and the handshake burst left out). `MUMBLE_BOT_RECORD=1` writes
+  `tests/transcripts/<scenario>.txt`, otherwise a conformance run compares. `tests/transcripts.rs` runs the same 29 scenarios
+  on the fake (`transcript_matches_murmur::<scenario>`) on every build. New scenarios: `handshake_burst` (admin, guest and
+  plain bot, whole burst) and `channel_ids_follow_the_highest_stored_id`.
+- Results: 29 scenarios (11 user, 12 channel, 4 text, 1 blob, `handshake_burst`) green on Murmur twice (a recording run and
+  a comparison run against the committed text: identical, so the transcripts are deterministic), green on the fake against the
+  transcripts. A run takes about 13 minutes because the bots go through the default connection budget (8 per 130 s against
+  Murmur's autoban of more than 10 in 120 s); no run was banned except through the harness faults listed below.
+- What the first runs showed about the harness (fixed in the test code, not divergences of the fake or the bot):
+  - `ban_applied` bans the address of the whole test host, so every later connection was refused. The test now keeps a raw
+    `SuperUser` connection that was made before the scenario and lifts the ban with an empty `BanList` afterwards (an
+    existing connection survives a ban). A run that dies inside it leaves the address banned: restart the container.
+  - A registered user who logs in twice from one address kicks the first session as a ghost (`Disconnecting ghost`), so the
+    raw administration connection cannot be the admin account; it is `SuperUser`.
+  - Murmur puts a registered user back into the channel it left last (`rememberchannel`, default on): a later scenario
+    got `NoEffect(AlreadyInState)` for `join_channel(Lobby)`, correct bot behaviour. The container turns the option off so that
+    every scenario starts at the root; the fake does not model remembered channels (a bot that reconnects to a real
+    server meets this).
+  - Commands issued right after another bot connected or created a channel failed with `UserNotPresent`/`ChannelNotPresent`
+    on Murmur: the bot's presence check reads its own cache, which learns of the newcomer through the broadcast. Real latency
+    is a few milliseconds; the harness now settles (150 ms on Murmur, one tick on the fake) after every connection and where a
+    scenario uses what another bot just did. The transcript is taken after one more settle, with the bots still connected.
+  - Murmur sends the users of the handshake burst in the iteration order of a hash table; the burst transcript sorts them.
+- Divergences of the fake from Murmur, each fixed with a `fix(fake)` commit (evidence in the commit bodies):
+  1. Hashes: Murmur sends the 20 raw bytes of the SHA-1 of the UTF-8 text (comment, description) or texture bytes, the fake
+     sent 40 hex digits. Checked: the hash of a 300 character comment equals `sha1sum` of its bytes; a 300 byte texture hashes
+     to 20 bytes. `8390294`.
+  2. `Cached`: `PermissionQuery` and the `ServerSync` of every user but `SuperUser` carry `0x8000000` (guest below the root
+     `0x8000b0e`, admin `0x8000fff`); `SuperUser`'s `ServerSync` is the plain `All` (`0x1f0fff`) and it gets no
+     `PermissionQuery`. `5feac7b`.
+  3. Root-only bits (`Kick`, `Ban`, `Register`, `SelfRegister`, `ResetUserContent`) exist at the root only: the admin holds
+     `0x81f0fff` at the root and `0x8000fff` anywhere else. `8f7d22f`.
+  4. Default root ACL, as the server answers an ACL query: `admin` group `Write`, `auth` group `MakeTempChannel`, `all`
+     `SelfRegister` applied at the root only. A guest holds `0x8080b0e` at the root. The fake's default policy lacked
+     `SelfRegister` at the root and `MakeTempChannel` for registered users. `7e3bd3d`.
+  5. Channel ids: `SELECT MAX(channel_id)+1` over the stored channels, then upwards past live ids, for persistent and
+     temporary channels alike (`Server::addChannel`, `ServerDB.cpp:1818-1832` of v1.5.939). The fake reused a freed id at
+     once and counted temporary ids down from `i32::MAX` (the development source, not the pinned image). `4601bbd`.
+- Facts confirmed by the transcripts (the fake already matched): burst order (`Version`, `CryptSetup`, `CodecVersion`,
+  channels parent first, `PermissionQuery` of the root, own `UserState`, the others, `ServerSync`, `ServerConfig` with
+  5000/131072/html/100) and the join broadcast; users already present carry no `channel_id` while a join broadcast names the
+  root; the echo of `UserState` with actor and without for a cascade move; kick and ban (`UserRemove` with actor, then
+  the actor-less second one to the others); `ChannelRemove` cascade order (children first, users moved to the parent of the
+  removed channel, no actor); a temporary channel moves its creator in and goes when empty; `RequestBlob` replies as
+  `UserState` with the whole comment; denial types and permission bits of every denied scenario; 20 texts delivered through
+  the bot's limiter; hashes replace long comments and descriptions at 128 units.
+- Facts left unverified: `HTMLFilter::filter` (texts between the plain and the image limit; the bot refuses over-limit texts
+  locally and the raw path of the connection does too), `async_effects` ordering on a loaded server, remembered channels and
+  other not-modelled paths of B9/B11, voice, invalid UTF-8 and reconnect storms (CR2).
+- Bot-side divergences: none found. Every assertion of the 29 scenarios holds on Murmur.
+- Commits: `0f4b40b` feat(fake) permission bits in transcripts, the five `fix(fake)` commits above, `00f4038` test(bot) settle
+  before joining a created channel, `2e17589` test(bot) the setup example, `930b137` test(bot) harness and transcripts.
+- Gate: `cargo fmt --check`, `cargo clippy -p mumble-bot -p mumble-bot-fake --all-targets -- -D warnings`, whole
+  `cargo test -p mumble-bot` (268 unit, 18 + 29 ignored conformance + 4 + 2 + 45 + 24 + 29 transcripts + 32 integration) and
+  `cargo test -p mumble-bot-fake` (184) green.
