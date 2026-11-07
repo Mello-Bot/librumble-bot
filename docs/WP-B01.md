@@ -1049,3 +1049,13 @@ directory).
 Not touched, as instructed: m-4, m-5, m-6, m-9.
 
 Fail-before evidence is in each commit body. The F-6 test was run against the old rebuild placed inside `canonical`; the n-2 test against a `close` that restarts its wait at the call.
+
+## Re-review fixes
+
+Findings R-1 to R-4 of the re-review in `near/docs/plans/WP-B01-librumble-bot.final-review.md`.
+
+| Finding | Commit | Fix |
+| --- | --- | --- |
+| R-1, R-2 | `cc643b8` | The first UDP receive error is retried at once; only an error that follows an error with no datagram in between pauses the receive for one second, and any datagram resets that state. The pause is cleared once it is over, so the receive arm registers no timer afterwards (a cancellation during the sleep keeps it). Tests: one error then immediate pongs, back-off limited to one attempt per second, pause cleared after the wait. |
+| R-3 | test commit | Tests for the awaited `Close` on a completely full command channel (slot freed before the deadline, none freed), the single shutdown deadline with a stuck voice task and writer, and the receive back-off. |
+| R-4 | docs commit | The README line is wrapped. |
