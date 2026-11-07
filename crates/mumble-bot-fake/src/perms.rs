@@ -64,6 +64,9 @@ pub mod perm {
     /// value of `PermissionQuery` and every `ServerSync.permissions` of a user other than `SuperUser` carries it.
     pub(crate) const CACHED: u32 = 0x800_0000;
 
+    /// The bits that exist at the root channel only: `ChanACL::effectivePermissions` grants them for `ch->iId == 0`.
+    pub(crate) const ROOT_ONLY: u32 = KICK | BAN | REGISTER | SELF_REGISTER | RESET_USER_CONTENT;
+
     /// Every bit above.
     pub const ALL: u32 = WRITE
         | TRAVERSE
@@ -173,7 +176,8 @@ impl State {
         bits(flags).any(|bit| self.allows(subject, channel, bit))
     }
 
-    /// One bit for one subject: the policy, or the ACL the creator of the channel got on it.
+    /// One bit for one subject: the policy, or the ACL the creator of the channel got on it. The bits that only
+    /// exist at the root ([`perm::ROOT_ONLY`]) are never held in another channel.
     ///
     /// `msgChannelState` gives the creator of a channel the `admin` group of the channel (a registered user) or an
     /// ACL naming its certificate (an unregistered one), applying to that channel only, and for the second form
@@ -181,6 +185,9 @@ impl State {
     /// default root ACL's `admin` rules are in `ChanACL.cpp` and `ServerDB`, which are not among the fetched
     /// sources, so this is the lower bound.
     fn allows(&self, subject: &Subject, channel: u32, bit: u32) -> bool {
+        if channel != 0 && bit & perm::ROOT_ONLY != 0 {
+            return false;
+        }
         let owner_grant = bit & (perm::WRITE | perm::TRAVERSE) != 0
             && self
                 .channels

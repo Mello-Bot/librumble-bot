@@ -775,6 +775,35 @@ async fn priority_speaker_is_cleared_when_the_user_moves() {
 // ---- UserState: moves ---------------------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
+async fn root_only_permissions_are_reported_for_the_root_alone() {
+    // `ChanACL::effectivePermissions` adds Kick, Ban, Register, SelfRegister and ResetUserContent for `Write` only
+    // when `chan->iId == 0`; Murmur reports 0x81f0fff for the admin at the root and 0x8000fff in a channel.
+    let server = admin_server().build();
+    let (id, client, outcome) = login_as(&server, None, "admin", None).await.unwrap();
+    assert_eq!(outcome.permissions, Some(u64::from(perm::ALL | perm::CACHED)));
+    let mut peer = Peer {
+        id,
+        client,
+        session: outcome.session,
+    };
+    let w = command(
+        &mut peer,
+        proto::UserState {
+            channel_id: Some(1),
+            ..own_state()
+        },
+    )
+    .await;
+    match &w[0] {
+        Message::PermissionQuery(query) => {
+            assert_eq!(query.channel_id, Some(1));
+            assert_eq!(query.permissions, Some(0x800_0fff));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_move_tells_the_user_its_permission_for_the_channel_before_the_echo() {
     // `userEnterChannel` ends with `sendClientPermission` for the channel and its parent, and only when the value
     // differs from what the client was told (`Server.cpp:2184-2243`); the echo follows (`Messages.cpp:1107-1112`).
