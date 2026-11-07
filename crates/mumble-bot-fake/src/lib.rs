@@ -27,6 +27,8 @@ mod selftest_channels;
 mod selftest_traffic;
 #[cfg(test)]
 mod selftest_users;
+#[cfg(test)]
+mod selftest_voice;
 
 pub use model::Registration;
 pub use perms::{PermissionPolicy, Subject, perm};

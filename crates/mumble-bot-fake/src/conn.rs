@@ -26,15 +26,16 @@ use crate::transcript::Entry;
 use crate::users::{self, Ctx};
 use crate::wire;
 use crate::world::{ConnId, Control, FakeServer, Phase, Received, Shared, State};
-use crate::{blobs, channels, text};
+use crate::{blobs, channels, text, voice};
 
 /// The reason of the `Reject` a read-only server answers an `Authenticate` with (`Server.cpp:1843-1849`).
 const READ_ONLY_REASON: &str = "The server is currently in read-only mode and doesn't accept new connections";
 
 /// The message types that pass the database filter of `Server::message` (`Server.cpp:1817-1857`), as wire type
 /// ids: `Version` 0, `Ping` 3, `TextMessage` 11, `QueryUsers` 14, `CryptSetup` 15, `VoiceTarget` 19,
-/// `PermissionQuery` 20, `UserStats` 22, `RequestBlob` 23, `PluginDataTransmission` 26.
-const READ_ONLY_PASSES: [u16; 10] = [0, 3, 11, 14, 15, 19, 20, 22, 23, 26];
+/// `PermissionQuery` 20, `UserStats` 22, `RequestBlob` 23, `PluginDataTransmission` 26. `UDPTunnel` (1) is handled
+/// before the filter (`Server.cpp:1780-1812`), so it passes as well.
+const READ_ONLY_PASSES: [u16; 11] = [0, 1, 3, 11, 14, 15, 19, 20, 22, 23, 26];
 
 /// The wire type id of `Authenticate`.
 const AUTHENTICATE_TYPE: u16 = 2;
@@ -353,8 +354,8 @@ impl Conn {
     /// own packet statistics, which are zero here because the fake never sees UDP; the effects posted by earlier
     /// frames of this connection follow the pong (see [`FakeServer::async_effects`]). `UserState` and
     /// `UserRemove` are the semantics of [`crate::users`], `ChannelState` and `ChannelRemove` of
-    /// [`crate::channels`], `TextMessage` of [`crate::text`] and `RequestBlob` of [`crate::blobs`]. Every other type
-    /// is recorded and otherwise ignored.
+    /// [`crate::channels`], `TextMessage` of [`crate::text`], `RequestBlob` of [`crate::blobs`] and `UDPTunnel` of
+    /// [`crate::voice`]. Every other type is recorded and otherwise ignored.
     async fn dispatch(&mut self, message: Message, payload: &[u8]) -> Flow {
         match message {
             Message::Ping(ping) => {
@@ -402,6 +403,10 @@ impl Conn {
             }
             Message::RequestBlob(msg) => {
                 self.model(|state, ctx, session, _| blobs::handle_request_blob(state, ctx, session, &msg));
+                Flow::Continue
+            }
+            Message::UdpTunnel(packet) => {
+                self.model(|state, ctx, session, now| voice::handle_tunnel(state, ctx, session, &packet, now));
                 Flow::Continue
             }
             _ => Flow::Continue,

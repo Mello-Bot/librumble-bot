@@ -28,6 +28,7 @@ use crate::ratelimit::LeakyBucket;
 use crate::script::{Out, Script};
 use crate::transcript::{Entry, Transcript};
 use crate::users::{Ctx, Posted, ServerBan};
+use crate::voice::BandwidthRecord;
 
 /// Identifies one connection of a [`FakeServer`], in the order the connections were made (starting at 0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -221,6 +222,7 @@ pub(crate) struct ConnEntry {
     pub(crate) address: String,
     pub(crate) certificate: Option<String>,
     pub(crate) bucket: LeakyBucket,
+    pub(crate) bandwidth: BandwidthRecord,
     pub(crate) control: UnboundedSender<Control>,
     pub(crate) phase: Phase,
     pub(crate) session: Option<u32>,
@@ -742,6 +744,7 @@ impl FakeServer {
                 address,
                 certificate: certificate.map(str::to_ascii_lowercase),
                 bucket,
+                bandwidth: BandwidthRecord::new(now),
                 control,
                 phase: if banned { Phase::Closed } else { Phase::Open },
                 session: None,
