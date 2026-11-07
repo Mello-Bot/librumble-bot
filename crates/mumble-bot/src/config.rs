@@ -255,6 +255,10 @@ pub struct ResourceLimits {
     pub inbound_bytes: usize,
 }
 
+/// The largest `event_capacity`, `request_queue` and `lane_capacity` accepted: far above any useful size, and
+/// below what makes `tokio`'s channel constructors panic or allocate gigabytes.
+pub const MAX_QUEUE_CAPACITY: usize = 1 << 20;
+
 impl Default for ResourceLimits {
     fn default() -> Self {
         Self {
@@ -517,7 +521,16 @@ impl ResourceLimits {
             ("limits.max_in_flight", self.max_in_flight),
             ("limits.inbound_bytes", self.inbound_bytes),
         ];
-        match positive.into_iter().find(|&(_, value)| value == 0) {
+        if let Some((name, _)) = positive.into_iter().find(|&(_, value)| value == 0) {
+            return Err(ConfigError::InvalidLimit(name));
+        }
+        // These size channels that allocate their slots up front or panic above their own maximum.
+        let bounded = [
+            ("limits.event_capacity", self.event_capacity),
+            ("limits.request_queue", self.request_queue),
+            ("limits.lane_capacity", self.lane_capacity),
+        ];
+        match bounded.into_iter().find(|&(_, value)| value > MAX_QUEUE_CAPACITY) {
             Some((name, _)) => Err(ConfigError::InvalidLimit(name)),
             None => Ok(()),
         }
@@ -745,6 +758,36 @@ mod tests {
             set(&mut config.limits);
             assert_eq!(config.validate(), Err(ConfigError::InvalidLimit(name)));
         }
+    }
+
+    #[test]
+    fn queue_capacities_above_the_maximum_are_refused_so_that_spawn_cannot_panic() {
+        type Setter = fn(&mut ResourceLimits, usize);
+        let cases: [(&str, Setter); 3] = [
+            ("limits.event_capacity", |l, v| l.event_capacity = v),
+            ("limits.request_queue", |l, v| l.request_queue = v),
+            ("limits.lane_capacity", |l, v| l.lane_capacity = v),
+        ];
+        for (name, set) in cases {
+            for too_big in [MAX_QUEUE_CAPACITY + 1, usize::MAX >> 1, usize::MAX] {
+                let mut config = valid();
+                set(&mut config.limits, too_big);
+                assert_eq!(config.validate(), Err(ConfigError::InvalidLimit(name)), "{too_big}");
+            }
+            let mut config = valid();
+            set(&mut config.limits, MAX_QUEUE_CAPACITY);
+            assert_eq!(config.validate(), Ok(()), "the maximum itself is accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_with_a_huge_capacity_returns_an_error_instead_of_panicking() {
+        let mut config = valid();
+        config.limits.event_capacity = usize::MAX;
+        assert_eq!(
+            crate::bot::Bot::spawn(config).unwrap_err(),
+            ConfigError::InvalidLimit("limits.event_capacity")
+        );
     }
 
     #[test]
