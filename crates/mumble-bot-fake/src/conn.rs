@@ -18,11 +18,25 @@ use tokio::io::{AsyncRead, AsyncWriteExt, DuplexStream, WriteHalf};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep_until};
 
+use mumble_client::mumble_proto::tcp::reject::RejectType;
+
 use crate::handshake::{self, Verdict};
 use crate::script::{Out, Script, Step};
 use crate::transcript::Entry;
+use crate::users::{self, Ctx};
 use crate::wire;
-use crate::world::{ConnId, Control, Received, Shared};
+use crate::world::{ConnId, Control, FakeServer, Phase, Received, Shared, State};
+
+/// The reason of the `Reject` a read-only server answers an `Authenticate` with (`Server.cpp:1843-1849`).
+const READ_ONLY_REASON: &str = "The server is currently in read-only mode and doesn't accept new connections";
+
+/// The message types that pass the database filter of `Server::message` (`Server.cpp:1817-1857`), as wire type
+/// ids: `Version` 0, `Ping` 3, `TextMessage` 11, `QueryUsers` 14, `CryptSetup` 15, `VoiceTarget` 19,
+/// `PermissionQuery` 20, `UserStats` 22, `RequestBlob` 23, `PluginDataTransmission` 26.
+const READ_ONLY_PASSES: [u16; 10] = [0, 3, 11, 14, 15, 19, 20, 22, 23, 26];
+
+/// The wire type id of `Authenticate`.
+const AUTHENTICATE_TYPE: u16 = 2;
 
 /// What the reader task hands over.
 enum Inbound {
@@ -101,13 +115,18 @@ async fn run(shared: Arc<Shared>, id: ConnId, stream: DuplexStream, inbox: Unbou
     reader.abort();
     let _ = reader.await;
     let _ = conn.writer.shutdown().await;
-    handshake::depart(&shared, id);
+    users::depart(&mut shared.lock(), id);
 }
 
 impl Conn {
     async fn serve(&mut self) {
         let version = handshake::version_message(&self.shared.lock().config);
         if self.write(Out::message(version)).await == Flow::Stop {
+            return;
+        }
+        // A client whose certificate is banned gets the `Version` and is then rejected (`Server::encrypted`,
+        // `Server.cpp:1590-1596`): nothing it sends is processed.
+        if self.certificate_banned() {
             return;
         }
         loop {
@@ -180,15 +199,88 @@ impl Conn {
         Flow::Continue
     }
 
+    fn certificate_banned(&self) -> bool {
+        let state = self.shared.lock();
+        let certificate = state.conns.get(&self.id).and_then(|entry| entry.certificate.clone());
+        certificate.is_some_and(|hash| {
+            state
+                .server_bans
+                .iter()
+                .any(|ban| ban.certificate.as_deref() == Some(hash.as_str()))
+        })
+    }
+
+    /// Takes every control already queued, so that what another client's action caused is written before the
+    /// frame that is about to be processed.
+    async fn drain_controls(&mut self) -> Flow {
+        while let Ok(control) = self.inbox.try_recv() {
+            if self.control(control).await == Flow::Stop {
+                return Flow::Stop;
+            }
+        }
+        Flow::Continue
+    }
+
+    /// Runs the actions registered with `before_frame` for the frame about to be processed.
+    async fn run_hooks(&mut self) -> Flow {
+        let due = {
+            let mut state = self.shared.lock();
+            let index = state.conns.get(&self.id).map_or(0, |entry| entry.received.len());
+            let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.hooks)
+                .into_iter()
+                .partition(|hook| hook.conn == self.id && hook.index == index);
+            state.hooks = kept;
+            due
+        };
+        if due.is_empty() {
+            return Flow::Continue;
+        }
+        let server = FakeServer::from_shared(Arc::clone(&self.shared));
+        for hook in due {
+            (hook.action)(&server);
+        }
+        self.drain_controls().await
+    }
+
     /// Handles one frame to completion.
     async fn frame(&mut self, frame: Frame) -> Flow {
+        if self.run_hooks().await == Flow::Stop {
+            return Flow::Stop;
+        }
         let type_id = frame.type_id;
         let message = wire::decode_frame(&frame).ok();
-        if let Some(entry) = self.shared.lock().conns.get_mut(&self.id) {
-            entry.received.push(Received {
-                frame,
-                message: message.clone(),
+        let (rejected, read_only) = {
+            let mut state = self.shared.lock();
+            let read_only = state.read_only;
+            let rejected = state.conns.get_mut(&self.id).is_none_or(|entry| {
+                entry.received.push(Received {
+                    frame,
+                    message: message.clone(),
+                });
+                entry.phase == Phase::Closed
             });
+            (rejected, read_only)
+        };
+        // A rejected connection takes no more messages (`ServerUser::Rejected`, `Server.cpp:1769-1771`).
+        if rejected {
+            return Flow::Continue;
+        }
+        // The database filter comes before every handler (`Server.cpp:1817-1857`); a script owns the connection and
+        // sees everything.
+        if read_only && self.script.is_none() && !READ_ONLY_PASSES.contains(&type_id) {
+            if type_id == AUTHENTICATE_TYPE {
+                let reject = proto::Reject {
+                    r#type: Some(RejectType::NoNewConnections as i32),
+                    reason: Some(READ_ONLY_REASON.to_owned()),
+                };
+                self.write(Out::message(Message::Reject(reject))).await;
+                return Flow::Stop;
+            }
+            return Flow::Continue;
+        }
+        // `Version` costs a token wherever it arrives (`Messages.cpp:2212`); a limited one is dropped unprocessed.
+        if matches!(message, Some(Message::Version(_))) && self.script.is_none() && self.version_is_limited() {
+            return Flow::Continue;
         }
         match (self.stage, message) {
             (Stage::AwaitAuth, Some(Message::Version(version))) => {
@@ -196,11 +288,24 @@ impl Conn {
                 Flow::Continue
             }
             (Stage::AwaitAuth, Some(Message::Authenticate(auth))) => self.authenticate(&auth).await,
+            (Stage::Live, Some(Message::Version(version))) if self.script.is_none() => {
+                handshake::note_version(&self.shared, self.id, &version);
+                Flow::Continue
+            }
             (Stage::Live, message) if self.script.is_some() => self.script_frame(type_id, message).await,
             (Stage::Live, Some(message)) => self.dispatch(message).await,
             // Before the handshake is done only `Version` and `Authenticate` count; an undecodable frame is ignored.
             (Stage::AwaitAuth | Stage::Hung, _) | (Stage::Live, None) => Flow::Continue,
         }
+    }
+
+    fn version_is_limited(&self) -> bool {
+        let now = Instant::now();
+        self.shared
+            .lock()
+            .conns
+            .get_mut(&self.id)
+            .is_some_and(|entry| entry.bucket.ratelimit(now))
     }
 
     async fn authenticate(&mut self, auth: &proto::Authenticate) -> Flow {
@@ -229,11 +334,23 @@ impl Conn {
         }
     }
 
+    /// Runs a handler of [`crate::users`] for this connection's user and applies what it asks for.
+    fn model(&self, handler: impl FnOnce(&mut State, &mut Ctx, u32, Instant)) {
+        let mut state = self.shared.lock();
+        let Some(session) = state.conns.get(&self.id).and_then(|entry| entry.session) else {
+            return;
+        };
+        let mut ctx = Ctx::default();
+        handler(&mut state, &mut ctx, session, Instant::now());
+        users::finish(&mut state, ctx, Some(self.id));
+    }
+
     /// The model of an authenticated connection: the semantics each message type has on the server.
     ///
     /// `Ping` is echoed (`Server::msgPing`, `Messages.cpp:2127-2156`): the timestamp comes back with the server's
-    /// own packet statistics, which are zero here because the fake never sees UDP. Every other type is recorded
-    /// and otherwise ignored.
+    /// own packet statistics, which are zero here because the fake never sees UDP; the effects posted by earlier
+    /// frames of this connection follow the pong (see [`FakeServer::async_effects`]). `UserState` and
+    /// `UserRemove` are the semantics of [`crate::users`]. Every other type is recorded and otherwise ignored.
     async fn dispatch(&mut self, message: Message) -> Flow {
         match message {
             Message::Ping(ping) => {
@@ -254,7 +371,17 @@ impl Conn {
                     resync: Some(0),
                     ..Default::default()
                 };
-                self.write(Out::message(Message::Ping(echo))).await
+                let flow = self.write(Out::message(Message::Ping(echo))).await;
+                users::run_posted(&mut self.shared.lock(), Some(self.id));
+                flow
+            }
+            Message::UserState(msg) => {
+                self.model(|state, ctx, session, now| users::handle_user_state(state, ctx, session, msg, now));
+                Flow::Continue
+            }
+            Message::UserRemove(msg) => {
+                self.model(|state, ctx, session, _| users::handle_user_remove(state, ctx, session, msg));
+                Flow::Continue
             }
             _ => Flow::Continue,
         }

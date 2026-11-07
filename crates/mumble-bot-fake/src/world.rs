@@ -22,8 +22,12 @@ use tokio::io::DuplexStream;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::time::Instant;
 
+use crate::model::{ChannelRecord, Registered, Registration, UserRecord};
+use crate::perms::PermissionPolicy;
+use crate::ratelimit::LeakyBucket;
 use crate::script::{Out, Script};
 use crate::transcript::{Entry, Transcript};
+use crate::users::{Ctx, Posted, ServerBan};
 
 /// Identifies one connection of a [`FakeServer`], in the order the connections were made (starting at 0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -96,6 +100,7 @@ pub struct ClientHello {
 
 /// One user of the world, as a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "a snapshot of the server's per-user flags")]
 pub struct UserInfo {
     /// The session id.
     pub session: u32,
@@ -105,28 +110,70 @@ pub struct UserInfo {
     pub channel_id: u32,
     /// The connection serving the user, `None` for a user seeded by the builder.
     pub conn: Option<ConnId>,
+    /// The registered id (`Some(0)` for `SuperUser`).
+    pub user_id: Option<u32>,
+    /// The certificate hash the user presented.
+    pub certificate: Option<String>,
+    /// Muted by an administrator.
+    pub mute: bool,
+    /// Deafened by an administrator.
+    pub deaf: bool,
+    /// Suppressed (not allowed to speak in its channel).
+    pub suppress: bool,
+    /// Muted by itself.
+    pub self_mute: bool,
+    /// Deafened by itself.
+    pub self_deaf: bool,
+    /// A priority speaker.
+    pub priority_speaker: bool,
+    /// Recording.
+    pub recording: bool,
+    /// The full comment the server stores.
+    pub comment: String,
+    /// The full texture the server stores.
+    pub texture: Vec<u8>,
 }
+
+/// A registered user, as a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredInfo {
+    /// The registered id.
+    pub id: u32,
+    /// The name as registered.
+    pub name: String,
+    /// The certificate hash the registration is bound to.
+    pub certificate: Option<String>,
+    /// The stored comment.
+    pub comment: String,
+    /// The stored texture.
+    pub texture: Vec<u8>,
+}
+
+/// `act_as` was given something the model cannot do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActError {
+    /// No user has the session.
+    NoSuchUser(u32),
+    /// The message type is not one the model processes on behalf of a user (`UserState` and `UserRemove` are).
+    Unsupported,
+}
+
+impl fmt::Display for ActError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSuchUser(session) => write!(f, "no user has session {session}"),
+            Self::Unsupported => f.write_str("the model does not process this message type for a user"),
+        }
+    }
+}
+
+impl Error for ActError {}
 
 /// How the next handshake is spoiled; see [`FakeServer::reject_next`] and [`FakeServer::hang_next`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Fault {
     Reject(proto::Reject),
     Hang,
-}
-
-/// A channel of the tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ChannelRecord {
-    pub(crate) parent: Option<u32>,
-    pub(crate) name: String,
-}
-
-/// A user of the world.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct UserRecord {
-    pub(crate) name: String,
-    pub(crate) channel_id: u32,
-    pub(crate) conn: Option<ConnId>,
 }
 
 /// Something a connection task is asked to do from outside.
@@ -151,6 +198,8 @@ pub(crate) enum Phase {
 /// The shared record of one connection.
 pub(crate) struct ConnEntry {
     pub(crate) address: String,
+    pub(crate) certificate: Option<String>,
+    pub(crate) bucket: LeakyBucket,
     pub(crate) control: UnboundedSender<Control>,
     pub(crate) phase: Phase,
     pub(crate) session: Option<u32>,
@@ -162,6 +211,7 @@ pub(crate) struct ConnEntry {
 
 /// Static settings of a server, fixed by the builder.
 #[derive(Debug, Clone)]
+#[expect(clippy::struct_excessive_bools, reason = "independent on/off settings of a server")]
 pub(crate) struct Config {
     pub(crate) version: (u16, u16, u16),
     pub(crate) release: String,
@@ -172,7 +222,11 @@ pub(crate) struct Config {
     pub(crate) message_length: u32,
     pub(crate) image_message_length: u32,
     pub(crate) server_password: Option<String>,
-    pub(crate) sync_permissions: u64,
+    pub(crate) sync_permissions: Option<u64>,
+    pub(crate) certificate_required: bool,
+    pub(crate) allow_recording: bool,
+    pub(crate) message_limit: u32,
+    pub(crate) message_burst: u32,
     pub(crate) autoban_attempts: u32,
     pub(crate) autoban_timeframe: Duration,
     pub(crate) autoban_time: Duration,
@@ -192,6 +246,22 @@ pub(crate) struct State {
     bans: HashMap<String, Instant>,
     pub(crate) faults: VecDeque<Fault>,
     pub(crate) scripts: VecDeque<Script>,
+    pub(crate) registered: BTreeMap<u32, Registered>,
+    pub(crate) policy: PermissionPolicy,
+    /// `assumedDBState == ReadOnly`: the database filter of `Server::message` is on.
+    pub(crate) read_only: bool,
+    /// Posted effects wait for the next pong of the connection whose frame posted them.
+    pub(crate) async_effects: bool,
+    pub(crate) posted: VecDeque<Posted>,
+    pub(crate) hooks: Vec<Hook>,
+    pub(crate) server_bans: Vec<ServerBan>,
+}
+
+/// An action to run before a connection processes a given frame.
+pub(crate) struct Hook {
+    pub(crate) conn: ConnId,
+    pub(crate) index: usize,
+    pub(crate) action: Box<dyn FnOnce(&FakeServer) + Send>,
 }
 
 impl State {
@@ -251,18 +321,16 @@ pub struct FakeServerBuilder {
     config: Config,
     channels: BTreeMap<u32, ChannelRecord>,
     users: BTreeMap<u32, UserRecord>,
+    registered: BTreeMap<u32, Registered>,
+    policy: PermissionPolicy,
+    read_only: bool,
+    async_effects: bool,
 }
 
 impl Default for FakeServerBuilder {
     fn default() -> Self {
         let mut channels = BTreeMap::new();
-        channels.insert(
-            0,
-            ChannelRecord {
-                parent: None,
-                name: "Root".to_owned(),
-            },
-        );
+        channels.insert(0, ChannelRecord::new(None, "Root"));
         Self {
             config: Config {
                 version: (1, 5, 735),
@@ -274,7 +342,11 @@ impl Default for FakeServerBuilder {
                 message_length: 5000,
                 image_message_length: 131_072,
                 server_password: None,
-                sync_permissions: 0x30e,
+                sync_permissions: None,
+                certificate_required: false,
+                allow_recording: true,
+                message_limit: 1,
+                message_burst: 5,
                 autoban_attempts: 10,
                 autoban_timeframe: Duration::from_mins(2),
                 autoban_time: Duration::from_mins(5),
@@ -283,6 +355,22 @@ impl Default for FakeServerBuilder {
             },
             channels,
             users: BTreeMap::new(),
+            // `SuperUser` is a row of the user table from the start, without a password until the builder sets
+            // one (`Server::authenticate` then never lets it in).
+            registered: BTreeMap::from([(
+                0,
+                Registered {
+                    id: 0,
+                    name: "SuperUser".to_owned(),
+                    password: None,
+                    certificate: None,
+                    comment: String::new(),
+                    texture: Vec::new(),
+                },
+            )]),
+            policy: PermissionPolicy::default(),
+            read_only: false,
+            async_effects: false,
         }
     }
 }
@@ -339,11 +427,92 @@ impl FakeServerBuilder {
         self
     }
 
-    /// The permission bits `ServerSync` reports to a regular user (default Traverse, Enter, Speak, Whisper and
-    /// `TextMessage`).
+    /// The permission bits `ServerSync` reports to a regular user. By default they are what the permission
+    /// policy grants in the root channel (with the default policy: Traverse, Enter, Speak, Whisper and
+    /// `TextMessage`); `SuperUser` always gets every bit.
     #[must_use]
     pub fn sync_permissions(mut self, permissions: u64) -> Self {
-        self.config.sync_permissions = permissions;
+        self.config.sync_permissions = Some(permissions);
+        self
+    }
+
+    /// The permission policy (default: Murmur's default root ACL for everybody); see [`PermissionPolicy`].
+    #[must_use]
+    pub fn permission_policy(mut self, policy: PermissionPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// The password `SuperUser` authenticates with. Without one `SuperUser` cannot log in: Murmur refuses a
+    /// registered user without a password hash that sends a password, and forces `SuperUser` to use one
+    /// (`Server::authenticate`, `Server.cpp:2776-2784`).
+    #[must_use]
+    pub fn superuser_password(mut self, password: impl Into<String>) -> Self {
+        if let Some(row) = self.registered.get_mut(&0) {
+            row.password = Some(password.into());
+        }
+        self
+    }
+
+    /// Registers a user (a row of Murmur's user table). Id 0 is `SuperUser`'s and is ignored here.
+    #[must_use]
+    pub fn register(mut self, registration: Registration) -> Self {
+        if registration.id != 0 {
+            self.registered.insert(
+                registration.id,
+                Registered {
+                    id: registration.id,
+                    name: registration.name,
+                    password: registration.password,
+                    certificate: registration.certificate,
+                    comment: String::new(),
+                    texture: Vec::new(),
+                },
+            );
+        }
+        self
+    }
+
+    /// Whether a connection without a certificate is rejected with `NoCertificate` (Murmur's `certrequired`,
+    /// default false; `SuperUser` is exempt, `Messages.cpp:283-287`).
+    #[must_use]
+    pub fn certificate_required(mut self, required: bool) -> Self {
+        self.config.certificate_required = required;
+        self
+    }
+
+    /// Whether recording is allowed (`ServerConfig.recording_allowed`, default true). A client that starts
+    /// recording on a server that forbids it is removed (`Messages.cpp:1085-1093`).
+    #[must_use]
+    pub fn allow_recording(mut self, allowed: bool) -> Self {
+        self.config.allow_recording = allowed;
+        self
+    }
+
+    /// The message limiter of each connection: `rate` tokens per second and a `burst` (Murmur's `messagelimit` and
+    /// `messageburst`, defaults 1 and 5, `Meta.cpp:148-149`; not announced to clients).
+    #[must_use]
+    pub fn message_limit(mut self, rate: u32, burst: u32) -> Self {
+        self.config.message_limit = rate;
+        self.config.message_burst = burst;
+        self
+    }
+
+    /// Starts with the database read-only: it drops everything but `Ping`, `TextMessage`, `RequestBlob` and a few
+    /// other messages, and rejects every `Authenticate` with `NoNewConnections` (`Server.cpp:1817-1857`), so a
+    /// bot cannot connect to such a server. Use [`FakeServer::set_read_only`] to flip the flag while it is
+    /// connected.
+    #[must_use]
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Whether effects Murmur posts to its event loop arrive after the next pong of the connection whose frame
+    /// posted them instead of right after the frame; see [`FakeServer::async_effects`].
+    #[must_use]
+    pub fn async_effects(mut self, asynchronous: bool) -> Self {
+        self.async_effects = asynchronous;
         self
     }
 
@@ -378,13 +547,34 @@ impl FakeServerBuilder {
     #[must_use]
     pub fn channel(mut self, id: u32, parent: u32, name: impl Into<String>) -> Self {
         if id != 0 {
-            self.channels.insert(
-                id,
-                ChannelRecord {
-                    parent: Some(parent),
-                    name: name.into(),
-                },
-            );
+            self.channels.insert(id, ChannelRecord::new(Some(parent), name));
+        }
+        self
+    }
+
+    /// Marks a channel of the builder as temporary (removed when it empties).
+    #[must_use]
+    pub fn temporary(mut self, id: u32) -> Self {
+        if let Some(channel) = self.channels.get_mut(&id) {
+            channel.temporary = true;
+        }
+        self
+    }
+
+    /// Limits the users of a channel of the builder (`0` is unlimited).
+    #[must_use]
+    pub fn channel_max_users(mut self, id: u32, max_users: u32) -> Self {
+        if let Some(channel) = self.channels.get_mut(&id) {
+            channel.max_users = max_users;
+        }
+        self
+    }
+
+    /// Sets the description of a channel of the builder; one of 128 units or more is announced as a hash.
+    #[must_use]
+    pub fn channel_description(mut self, id: u32, description: &str) -> Self {
+        if let Some(channel) = self.channels.get_mut(&id) {
+            channel.set_description(description);
         }
         self
     }
@@ -393,14 +583,25 @@ impl FakeServerBuilder {
     /// above the highest seeded session.
     #[must_use]
     pub fn user(mut self, session: u32, name: impl Into<String>, channel_id: u32) -> Self {
-        self.users.insert(
-            session,
-            UserRecord {
-                name: name.into(),
-                channel_id,
-                conn: None,
-            },
-        );
+        self.users.insert(session, UserRecord::new(name, channel_id, None));
+        self
+    }
+
+    /// Gives a user of the builder a comment (one of 128 units or more is announced as a hash).
+    #[must_use]
+    pub fn user_comment(mut self, session: u32, comment: &str) -> Self {
+        if let Some(user) = self.users.get_mut(&session) {
+            user.set_comment(comment);
+        }
+        self
+    }
+
+    /// Gives a user of the builder a texture (one of 128 bytes or more is announced as a hash).
+    #[must_use]
+    pub fn user_texture(mut self, session: u32, texture: &[u8]) -> Self {
+        if let Some(user) = self.users.get_mut(&session) {
+            user.set_texture(texture);
+        }
         self
     }
 
@@ -423,6 +624,13 @@ impl FakeServerBuilder {
             bans: HashMap::new(),
             faults: VecDeque::new(),
             scripts: VecDeque::new(),
+            registered: self.registered,
+            policy: self.policy,
+            read_only: self.read_only,
+            async_effects: self.async_effects,
+            posted: VecDeque::new(),
+            hooks: Vec::new(),
+            server_bans: Vec::new(),
         };
         FakeServer {
             shared: Arc::new(Shared {
@@ -470,23 +678,49 @@ impl FakeServer {
         self.connect_from(DEFAULT_ADDRESS)
     }
 
+    /// Accepts a connection from [`DEFAULT_ADDRESS`] whose client presents the certificate with this hash (an
+    /// opaque lower-case string, Murmur's SHA-1 hex digest of the certificate); see
+    /// [`FakeServer::connect_from`].
+    pub fn connect_with_certificate(&self, certificate: &str) -> (ConnId, DuplexStream) {
+        self.accept(DEFAULT_ADDRESS, Some(certificate))
+    }
+
+    /// [`FakeServer::connect_from`] with a certificate; see [`FakeServer::connect_with_certificate`].
+    pub fn connect_from_with_certificate(&self, address: &str, certificate: &str) -> (ConnId, DuplexStream) {
+        self.accept(address, Some(certificate))
+    }
+
     /// Accepts a connection from `address` (an opaque host label: it keys the autoban and the same-address rule
     /// for a user name in use) and returns its id and the client end of the stream.
     ///
     /// The server end is served by a spawned task, so this has to run inside a tokio runtime. A host under an
     /// autoban gets a stream that ends at once.
     pub fn connect_from(&self, address: &str) -> (ConnId, DuplexStream) {
+        self.accept(address, None)
+    }
+
+    fn accept(&self, address: &str, certificate: Option<&str>) -> (ConnId, DuplexStream) {
         let address = address.to_ascii_lowercase();
         let mut state = self.shared.lock();
         let id = ConnId(state.next_conn);
         state.next_conn += 1;
         let (client, server) = tokio::io::duplex(state.config.stream_capacity);
         let (control, inbox) = mpsc::unbounded_channel();
-        let banned = state.refuse_for_ban(&address, Instant::now());
+        let now = Instant::now();
+        // The autoban counts the attempt first (`Server::newClient`, `Server.cpp:1432-1439`), then the server's
+        // bans of an address are checked (`:1454-1462`).
+        let banned = state.refuse_for_ban(&address, now)
+            || state
+                .server_bans
+                .iter()
+                .any(|ban| ban.address.as_deref() == Some(address.as_str()));
+        let bucket = LeakyBucket::new(state.config.message_limit, state.config.message_burst, now);
         state.conns.insert(
             id,
             ConnEntry {
                 address,
+                certificate: certificate.map(str::to_ascii_lowercase),
+                bucket,
                 control,
                 phase: if banned { Phase::Closed } else { Phase::Open },
                 session: None,
@@ -548,6 +782,34 @@ impl FakeServer {
                 name: user.name.clone(),
                 channel_id: user.channel_id,
                 conn: user.conn,
+                user_id: user.user_id,
+                certificate: user.certificate.clone(),
+                mute: user.mute,
+                deaf: user.deaf,
+                suppress: user.suppress,
+                self_mute: user.self_mute,
+                self_deaf: user.self_deaf,
+                priority_speaker: user.priority_speaker,
+                recording: user.recording,
+                comment: user.comment.clone(),
+                texture: user.texture.clone(),
+            })
+            .collect()
+    }
+
+    /// The registered users, `SuperUser` (id 0) first, ordered by id.
+    #[must_use]
+    pub fn registered_users(&self) -> Vec<RegisteredInfo> {
+        self.shared
+            .lock()
+            .registered
+            .values()
+            .map(|row| RegisteredInfo {
+                id: row.id,
+                name: row.name.clone(),
+                certificate: row.certificate.clone(),
+                comment: row.comment.clone(),
+                texture: row.texture.clone(),
             })
             .collect()
     }
@@ -665,6 +927,79 @@ impl FakeServer {
     /// Runs `script` on the next connection that completes its handshake.
     pub fn script_next(&self, script: Script) {
         self.shared.lock().scripts.push_back(script);
+    }
+}
+
+impl FakeServer {
+    /// Whether effects Murmur posts to its event loop (the socket close after a kick, which removes the user and
+    /// broadcasts the actor-less `UserRemove`; the removal of an emptied temporary channel) arrive after the next
+    /// pong of the connection whose frame posted them, as when the command and its barrier reach Murmur in one
+    /// read. With `false` (the default) they run right after the frame, inside the window of the command.
+    ///
+    /// An effect caused by a connection that closes runs at once. [`FakeServer::flush_effects`] runs what is
+    /// queued when no pong is coming.
+    pub fn async_effects(&self, asynchronous: bool) {
+        self.shared.lock().async_effects = asynchronous;
+    }
+
+    /// Runs every queued effect now (see [`FakeServer::async_effects`]).
+    pub fn flush_effects(&self) {
+        crate::users::run_posted(&mut self.shared.lock(), None);
+    }
+
+    /// Changes the text limits the server enforces (see [`FakeServerBuilder::text_limits`]) without telling the
+    /// clients: a client that learned the old limits from its `ServerConfig` keeps applying them, so this is how a
+    /// test gets a message over the server's limit onto the wire.
+    pub fn set_text_limits(&self, allow_html: bool, message_length: u32, image_message_length: u32) {
+        let mut state = self.shared.lock();
+        state.config.allow_html = allow_html;
+        state.config.message_length = message_length;
+        state.config.image_message_length = image_message_length;
+    }
+
+    /// Switches the database filter of `Server::message` (`Server.cpp:1817-1857`) on or off while connections are
+    /// open: with it on, a user's `UserState`, `UserRemove`, `ChannelState` and `ChannelRemove` are dropped
+    /// without an answer, while `Ping`, `TextMessage`, `RequestBlob`, `Version` and the other messages that cannot
+    /// write pass.
+    pub fn set_read_only(&self, read_only: bool) {
+        self.shared.lock().read_only = read_only;
+    }
+
+    /// Runs `action` just before connection `conn` processes the frame at `index` in [`FakeServer::received`]
+    /// (counting from 0 at the first frame the server reads, the `Version` of the handshake), and writes what it
+    /// caused to `conn` first. Use it to put another client's action between two frames of the bot: an
+    /// `act_as` call inside `action` is processed after the frame before and before the frame at `index`.
+    pub fn before_frame(&self, conn: ConnId, index: usize, action: impl FnOnce(&FakeServer) + Send + 'static) {
+        self.shared.lock().hooks.push(Hook {
+            conn,
+            index,
+            action: Box::new(action),
+        });
+    }
+
+    /// Processes `message` as if the user with `session` had sent it, right now: the model runs, the replies go
+    /// to the connections they belong to. It works for a user without a connection (one seeded by the builder) as
+    /// the other client of a scenario. `UserState` and `UserRemove` are modelled for users; the rate limiter does
+    /// not apply to a user without a connection.
+    pub fn act_as(&self, session: u32, message: Message) -> Result<(), ActError> {
+        let mut state = self.shared.lock();
+        let Some(owner) = state.users.get(&session).map(|user| user.conn) else {
+            return Err(ActError::NoSuchUser(session));
+        };
+        let mut ctx = Ctx::default();
+        match message {
+            Message::UserState(msg) => {
+                crate::users::handle_user_state(&mut state, &mut ctx, session, msg, Instant::now());
+            }
+            Message::UserRemove(msg) => crate::users::handle_user_remove(&mut state, &mut ctx, session, msg),
+            _ => return Err(ActError::Unsupported),
+        }
+        crate::users::finish(&mut state, ctx, owner);
+        Ok(())
+    }
+
+    pub(crate) fn from_shared(shared: Arc<Shared>) -> Self {
+        Self { shared }
     }
 }
 

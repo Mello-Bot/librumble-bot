@@ -348,3 +348,91 @@ Plan: `docs/plans/WP-B01-librumble-bot.md` in the `near` repository (revision 5,
   inside the window and the storm test fails.
 - For ADR-0014 D25 (owner amends): the default budget window is the autoban timeframe plus a 10 s margin (130 s), not the
   timeframe itself.
+
+## B9: fake server II (permission model, user semantics, controls)
+
+Sources are `mumble@08ac9b7:src/murmur/` (the planner's fetched copy); line numbers in the code comments refer to it.
+
+- `model.rs`: `ChannelRecord` (parent, name, temporary, position, max users, description with its hash, links) and
+  `UserRecord` (flags, comment and texture with their hashes, registered id, certificate, the permission values last
+  sent) replace the placeholders of `world.rs`; `Registered`; public `Registration` (id, name, password, certificate);
+  `sha1` (no dependency), `text_hash`/`bytes_hash` (blobs of 128 units or more travel as a hash, `Server::hashAssign`,
+  `Server.cpp:2481-2495`; text counts UTF-16 units, textures bytes); `valid_user_name` (`Server.cpp:2363-2373`,
+  unanchored match); `is_text_allowed` (`Server.cpp:2497-2557`, shared with the text model of B11).
+- `perms.rs`: `perm` constants, `Subject`, `PermissionPolicy` (a closure over subject, channel and one permission bit;
+  default is Murmur's default root ACL, `perm::DEFAULT_GRANT` = 0x30e for everybody), and the oracle on `State`:
+  `SuperUser` (id 0) holds everything, several bits asked at once are satisfied by any one of them.
+- `ratelimit.rs`: `LeakyBucket`, a copy of `ServerUser.cpp:166-228` on tokio's clock, one per connection from the accept
+  (`ServerUser.cpp:21`). It is charged by `Version` at every stage (`Messages.cpp:2212`, so the handshake costs one
+  token and a limited `Version` is dropped unprocessed) and by a `UserState` addressed to the sender (`:816-818`).
+  `State::rate_limited(session, now)` is what B11 calls for channel creation and `TextMessage`. Defaults 1 and 5
+  (`Meta.cpp:148-149`), builder `message_limit(rate, burst)`. A user seeded by the builder has no connection and is not
+  limited.
+- `users.rs`: handlers are synchronous functions over the locked world that fill a `Ctx` (ordered deliveries, users to
+  disconnect, posted effects); `finish` applies it. `handle_user_state` follows `msgUserState` step by step
+  (SuperUser guard, name, rate limit, move with its three checks, speak flags, temporary-channel rule, comments, textures,
+  registration, self-only fields ignored for others, then the act phase in the source's order with the implications
+  `self_deaf` -> `self_mute`, `deaf` -> `mute`, unmute clears deaf, echo to the requester first and then to the others,
+  long blobs replaced by the target's hash). The `setComment` quirk is reproduced: the comment is stored on the
+  requester, the broadcast names the target and carries the target's hash. `handle_user_remove` follows
+  `msgUserRemove` (the denial for a kick asks `Ban | Kick`, for a ban `Ban`; SuperUser cannot be removed; ban methods;
+  `sendAll` then reject). `userEnterChannel` is modelled with the suppress mirror, the priority-speaker reset, the
+  `PermissionQuery` for the channel and its parent only when the value differs from what the client was told, and the
+  posted removal of an emptied temporary channel; `clearACLCache` with the flush rule.
+- Effects (`async_effects`, builder or runtime): the second, actor-less `UserRemove` after a kick (the socket close) and
+  the removal of an emptied temporary channel are posted effects. By default they run right after the frame, inside
+  the command's window; with `async_effects(true)` they are queued on the connection whose frame posted them and run
+  after the next pong it writes. `flush_effects()` releases them when no pong is coming; an effect of a connection that
+  closes runs at once. The general `ChannelRemove` with its cascade is B11's: the one here removes an empty temporary
+  leaf, which is all Murmur ever posts.
+- `handshake.rs` follows `msgAuthenticate` more closely: registered users (password, certificate), `SuperUser` (a row from the
+  start; it cannot log in without the password the builder sets), the reasons of `Messages.cpp:268-290` where a later
+  failure replaces an earlier one, the name-reuse rule (same address or same certificate, registered ids always kick the
+  ghost), `certificate_required`, the right to enter the root, `can_enter` from the oracle, `ServerSync.permissions`
+  from the oracle (SuperUser: all), `suppress` on the own state, user id / hash / comment / texture on the user states,
+  link messages, the `PermissionQuery` of `userEnterChannel` before the own `UserState`. Registered comments and
+  textures are loaded at login and stored by the handlers (ids above 0).
+- Controls added to `FakeServer`: `async_effects`, `flush_effects`, `set_read_only` (and builder `read_only`; the filter
+  drops everything but the essentials, `Server.cpp:1817-1857`, and rejects `Authenticate` with `NoNewConnections`, so a
+  bot can only meet it by the flag flipping while connected), `set_text_limits` (the server's limits change without the
+  client being told, which is how a test sends an over-limit text past librumble's own check), `before_frame(conn,
+  index, action)` (`index` counts frames from the first the server reads; the action runs before that frame and what it
+  caused is written first), `act_as(session, message)` (the model processes the message for that user now; works for
+  users seeded by the builder, `UserState` and `UserRemove` only), `connect_with_certificate` and
+  `connect_from_with_certificate`, `registered_users`, `allow_recording`, builder `register`, `superuser_password`,
+  `permission_policy`, `certificate_required`, `temporary`, `channel_max_users`, `channel_description`,
+  `user_comment`, `user_texture`. `UserInfo` gained the flags, comment, texture, registered id and certificate;
+  new public `RegisteredInfo`, `ActError`, `Registration`, `PermissionPolicy`, `Subject`, `perm`.
+- Server bans (`UserRemove { ban }`): an address ban is checked at accept after the autoban counted the attempt
+  (`Server.cpp:1432-1462`); a certificate ban lets the `Version` through and then ignores the client
+  (`Server.cpp:1590-1596`).
+- Files outside the plan's list for B9: `conn.rs` (dispatch, read-only filter, `Version` token, hooks), `world.rs`
+  (state, builder, controls), `handshake.rs` (admission), `lib.rs`, `selftest.rs` (helpers made `pub(crate)`, the burst
+  test now expects the `PermissionQuery`), and the new test file `selftest_users.rs`.
+- Choices where the sources are silent or not among the fetched files (the fake states each in its docs):
+  - `ChanACL.cpp` and the database layer are not fetched. The any-of reading of several permission bits is taken from
+    the call site `hasPermission(uSource, root, Ban | Kick)`. Whether Murmur's permission cache value carries the
+    `Cached` bit (0x8000000) is unknown: the fake reports plain granted bits in `PermissionQuery` and `ServerSync`.
+    Registered names are matched case-insensitively (the `qsName.toLower()` rule of `msgAuthenticate`).
+  - Comment and description hashes are 40 lower-case hex digits (the SHA-1 helper is not among the fetched files, I
+    recall `toHex()`); CR1 will show the real form, and the bot treats hashes as opaque bytes.
+  - `HTMLFilter::filter` is not fetched: with HTML disallowed only the length is checked; with HTML allowed the `<img src>`
+    stripping uses a tolerant scanner instead of the XML parser.
+  - Not modelled: channel listeners (the fields are dropped), temporary access tokens, texture compression, e-mail
+    authentication, remembered channels and a default channel other than the root, `iMaxUsersPerChannel`, clients older
+    than 1.2.2.
+  - Defensive paths no wire message reaches: a failed `registerUser` (names are unique at login), frames on a
+    connection that was just rejected (the drop is processed first).
+- Handed to B10/B11: `State::rate_limited`, `State::has_permission`, `State::is_channel_full`, `is_text_allowed`,
+  `users::{Ctx, finish}` for the channel and text handlers, `Hook`/`act_as` for interleavings.
+- Tests: 70 new, 111 in `cargo test -p mumble-bot-fake` (five runs, no flake). `cargo test -p mumble-bot`: whole crate
+  green (242 unit, 4 + 2 + 36 integration, unchanged). `cargo clippy -p mumble-bot-fake --all-targets -- -D warnings`,
+  `cargo fmt --check`, `RUSTDOCFLAGS='-D warnings' cargo doc -p mumble-bot-fake --no-deps` clean.
+- Fail-before (20 mutations on a scratch copy with its own `CARGO_TARGET_DIR`, each run against the fake's suite): any-of
+  turned all-of (the warden kick test), `setComment` on the target (2 quirk tests), no `self_deaf` -> `self_mute` (1),
+  bucket `>=` (8), effects never deferred (3), `PermissionQuery` always sent (3), no SuperUser guard (1; the first run
+  survived because the speak-flag check gave the same denial, so the test now also moves SuperUser), no temporary
+  channel removal (1), SuperUser texture stored (1), read-only filter off (2), hash threshold 129 (2), no drain before a
+  hooked frame (1), first failure wins (1), posted effects not released by the pong (2), no `Version` token (3),
+  registered users bound to the address rule (1), no certificate ban (1), no address ban (1), `suppress` allowed (1),
+  ban without a method (1).

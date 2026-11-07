@@ -1,7 +1,8 @@
 //! In-process fake Mumble server for the tests of `mumble-bot` and of crates that use it.
 //!
 //! The fake models the server behaviour the bot relies on (in-order processing of each connection, echoes,
-//! denials, the message rate limiter) and offers test controls. It does not depend on `mumble-bot`.
+//! denials, the message rate limiter, the permission model, user messages) and offers test controls. It does not
+//! depend on `mumble-bot`.
 
 mod blobs;
 mod channels;
@@ -20,9 +21,14 @@ mod world;
 
 #[cfg(test)]
 mod selftest;
+#[cfg(test)]
+mod selftest_users;
 
+pub use model::Registration;
+pub use perms::{PermissionPolicy, Subject, perm};
 pub use script::{Out, Script};
 pub use transcript::{Entry, Names, Transcript, render_frame, render_message};
 pub use world::{
-    ClientHello, ConnId, DEFAULT_ADDRESS, FakeServer, FakeServerBuilder, NotConnected, Received, UserInfo,
+    ActError, ClientHello, ConnId, DEFAULT_ADDRESS, FakeServer, FakeServerBuilder, NotConnected, Received,
+    RegisteredInfo, UserInfo,
 };

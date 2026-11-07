@@ -14,9 +14,9 @@ use tokio::time::timeout;
 
 use crate::{ConnId, FakeServer, FakeServerBuilder, Names, Out, Script};
 
-type Client = Connection<DuplexStream>;
+pub(crate) type Client = Connection<DuplexStream>;
 
-fn info() -> ClientInfo {
+pub(crate) fn info() -> ClientInfo {
     ClientInfo {
         release: "selftest".into(),
         os: "Linux".into(),
@@ -25,7 +25,7 @@ fn info() -> ClientInfo {
     }
 }
 
-fn credentials(name: &str) -> Credentials {
+pub(crate) fn credentials(name: &str) -> Credentials {
     Credentials {
         username: name.into(),
         password: None,
@@ -33,7 +33,7 @@ fn credentials(name: &str) -> Credentials {
     }
 }
 
-async fn login_from(
+pub(crate) async fn login_from(
     server: &FakeServer,
     address: &str,
     name: &str,
@@ -42,7 +42,7 @@ async fn login_from(
     (id, Connection::from_stream(stream, &info(), &credentials(name)).await)
 }
 
-async fn login(server: &FakeServer, name: &str) -> (ConnId, Client, HandshakeOutcome) {
+pub(crate) async fn login(server: &FakeServer, name: &str) -> (ConnId, Client, HandshakeOutcome) {
     let (id, result) = login_from(server, crate::DEFAULT_ADDRESS, name).await;
     let (mut client, outcome) = result.unwrap();
     // `ServerConfig` follows `ServerSync`, so it is the first event after the handshake.
@@ -51,7 +51,7 @@ async fn login(server: &FakeServer, name: &str) -> (ConnId, Client, HandshakeOut
 }
 
 /// The next message, failing the test on end of stream.
-async fn next(client: &mut Client) -> Message {
+pub(crate) async fn next(client: &mut Client) -> Message {
     // A message that never comes fails the test instead of hanging it (virtual time moves on while idle).
     match timeout(Duration::from_mins(10), client.next_event())
         .await
@@ -63,7 +63,7 @@ async fn next(client: &mut Client) -> Message {
     }
 }
 
-async fn next_within(client: &mut Client, limit: Duration) -> Option<Event> {
+pub(crate) async fn next_within(client: &mut Client, limit: Duration) -> Option<Event> {
     timeout(limit, client.next_event()).await.ok().map(Result::unwrap)
 }
 
@@ -75,7 +75,7 @@ fn text(message: &str) -> proto::TextMessage {
     }
 }
 
-fn lines(server: &FakeServer, conn: ConnId) -> Vec<String> {
+pub(crate) fn lines(server: &FakeServer, conn: ConnId) -> Vec<String> {
     server
         .transcript(conn)
         .render(&Names::new())
@@ -108,6 +108,7 @@ async fn handshake_sends_the_burst_in_murmur_order() {
             "ChannelState channel=#1 parent=#0 name=\"Lobby\" position=0 max_users=0",
             "ChannelState channel=#3 parent=#0 name=\"Other\" position=0 max_users=0",
             "ChannelState channel=#2 parent=#1 name=\"Deep\" position=0 max_users=0",
+            "PermissionQuery",
             "UserState session=#2 name=\"alice\" channel=#0",
             "UserState session=#1 name=\"carol\" channel=#1",
             "ServerSync session=#2",
@@ -569,7 +570,7 @@ async fn same_name_from_the_same_address_kicks_the_ghost() {
 
 // ---- autoban ----------------------------------------------------------------------------------------------
 
-async fn is_cut_off(stream: &mut DuplexStream) -> bool {
+pub(crate) async fn is_cut_off(stream: &mut DuplexStream) -> bool {
     let mut byte = [0u8; 1];
     matches!(stream.read(&mut byte).await, Ok(0) | Err(_))
 }
