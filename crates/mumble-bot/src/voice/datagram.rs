@@ -32,7 +32,7 @@ impl DatagramPath {
     ///
     /// Must run inside a tokio runtime. An IPv4-mapped IPv6 `peer` is treated as the IPv4 address it stands for.
     pub(super) fn bind(peer: SocketAddr) -> io::Result<Self> {
-        let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
+        let peer = canonical(peer);
         let local = match peer {
             SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
             SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
@@ -74,6 +74,18 @@ impl DatagramPath {
             Self::Udp { receive, .. } => receive.local_addr().ok(),
             Self::Memory(_) => None,
         }
+    }
+}
+
+/// An IPv4-mapped IPv6 address as the IPv4 address it stands for; any other address unchanged, so that an IPv6
+/// scope id and flow info survive (a link-local server cannot be reached without its scope id).
+fn canonical(peer: SocketAddr) -> SocketAddr {
+    match peer {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(v4.into(), v6.port()),
+            None => peer,
+        },
+        SocketAddr::V4(_) => peer,
     }
 }
 
@@ -205,6 +217,7 @@ pub(super) mod memory {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddrV6;
     use std::time::Duration;
 
     use tokio::time::timeout;
@@ -267,6 +280,22 @@ mod tests {
             let path = DatagramPath::bind(v6.local_addr().unwrap()).unwrap();
             assert!(path.local_addr().unwrap().is_ipv6());
         }
+    }
+
+    #[test]
+    fn canonical_keeps_the_scope_id_and_unmaps_ipv4() {
+        let scoped = SocketAddrV6::new("fe80::1".parse().unwrap(), 64738, 7, 3);
+        assert_eq!(
+            canonical(SocketAddr::V6(scoped)),
+            SocketAddr::V6(scoped),
+            "scope id and flow info kept"
+        );
+        let mapped = SocketAddr::new("::ffff:192.0.2.1".parse().unwrap(), 64738);
+        assert_eq!(canonical(mapped), "192.0.2.1:64738".parse().unwrap());
+        let plain: SocketAddr = "[2001:db8::1]:64738".parse().unwrap();
+        assert_eq!(canonical(plain), plain);
+        let v4: SocketAddr = "192.0.2.1:64738".parse().unwrap();
+        assert_eq!(canonical(v4), v4);
     }
 
     #[tokio::test]
