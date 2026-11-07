@@ -12,6 +12,7 @@ pub(crate) mod record;
 pub(crate) mod session;
 pub(crate) mod text;
 pub(crate) mod user;
+pub(crate) mod voice;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -20,7 +21,7 @@ use std::sync::Arc;
 use mumble_bot::bot::Bot;
 use mumble_bot::budget::ConnectionBudget;
 use mumble_bot::config::{BotConfig, ServerAddress};
-use mumble_bot::connect::{ConnectError, Connector, Transport};
+use mumble_bot::connect::{BoxStream, ConnectError, Connector, Transport};
 use mumble_bot::event::Events;
 use mumble_bot::ids::{ChannelId, SessionId};
 use mumble_bot_fake::{ConnId, FakeServer, PermissionPolicy, Registration};
@@ -88,6 +89,9 @@ pub(crate) trait Backend {
     /// Sends a text to the user `to` over a raw connection that writes `message` into the text without checking
     /// that it is valid UTF-8, and returns once the server has processed it.
     async fn raw_text(&self, to: SessionId, message: &[u8]);
+    /// Logs in as `name` over a raw librumble connection (no bot, no certificate, no password) that sends nothing
+    /// by itself: the server therefore relays voice to it through the TCP tunnel.
+    async fn raw_connection(&self, name: &str) -> Connection<BoxStream>;
 }
 
 /// Writes a `TextMessage` to `to` whose `message` holds `bytes` as they are, then a ping, and waits for its pong, so
@@ -272,5 +276,20 @@ impl Backend for FakeBackend {
             .await
             .expect("handshake of the raw connection");
         deliver_raw_text(connection, to, message).await;
+    }
+
+    async fn raw_connection(&self, name: &str) -> Connection<BoxStream> {
+        use mumble_client::handshake::{ClientInfo, Credentials};
+        let (_, stream) = self.server.connect();
+        let credentials = Credentials {
+            username: name.to_owned(),
+            password: None,
+            tokens: Vec::new(),
+        };
+        let stream: BoxStream = Box::new(stream);
+        let (connection, _) = Connection::from_stream(stream, &ClientInfo::default(), &credentials)
+            .await
+            .expect("handshake of the raw connection");
+        connection
     }
 }

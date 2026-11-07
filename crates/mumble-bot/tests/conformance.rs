@@ -49,7 +49,7 @@ use mumble_bot::identity::Identity;
 use mumble_bot::ids::{ChannelId, SessionId};
 use mumble_client::handshake::{ClientInfo, Credentials};
 use scenarios::record::{self, Participants, Tapped};
-use scenarios::{Backend, Role, TestBot, blob, channel, session, text, user};
+use scenarios::{Backend, Role, TestBot, blob, channel, session, text, user, voice};
 
 /// The identity of the admin account (also used by `examples/conformance_setup.rs`).
 const ADMIN_IDENTITY: &[u8] = include_bytes!("fixtures/identity_pkcs1.pem");
@@ -111,6 +111,16 @@ impl MurmurBackend {
     /// command, never for voice. The admin account cannot do it: a registered user who logs in twice from one address
     /// kicks the first session as a ghost.
     async fn raw_superuser(&self) -> mumble_client::connection::Connection<mumble_bot::connect::BoxStream> {
+        self.raw_login("SuperUser".to_owned(), Some(env("MUMBLE_BOT_SUPERUSER_PASSWORD")))
+            .await
+    }
+
+    /// Logs in over a raw librumble connection.
+    async fn raw_login(
+        &self,
+        username: String,
+        password: Option<String>,
+    ) -> mumble_client::connection::Connection<mumble_bot::connect::BoxStream> {
         let connector = TcpTlsConnector::new(None, std::time::Duration::from_secs(10));
         let address = ServerAddress::new(self.host.clone(), self.port);
         let transport = connector
@@ -122,8 +132,8 @@ impl MurmurBackend {
             ..ClientInfo::default()
         };
         let credentials = Credentials {
-            username: "SuperUser".to_owned(),
-            password: Some(env("MUMBLE_BOT_SUPERUSER_PASSWORD")),
+            username,
+            password,
             tokens: Vec::new(),
         };
         let (connection, _) = mumble_client::connection::Connection::from_stream(transport.stream, &info, &credentials)
@@ -181,6 +191,13 @@ impl Backend for MurmurBackend {
     async fn raw_text(&self, to: SessionId, message: &[u8]) {
         let connection = self.raw_superuser().await;
         scenarios::deliver_raw_text(connection, to, message).await;
+    }
+
+    async fn raw_connection(
+        &self,
+        name: &str,
+    ) -> mumble_client::connection::Connection<mumble_bot::connect::BoxStream> {
+        self.raw_login(name.to_owned(), None).await
     }
 }
 
@@ -244,6 +261,23 @@ async fn invalid_utf8_text_does_not_disconnect() {
 }
 
 on_murmur!(blob: user_comment_is_read_inline_fetched_and_empty);
+
+/// Voice relayed through the TCP tunnel to a raw listener. A bot's transcript holds no voice, and the listener's
+/// join would be part of the other bots' transcripts, so these scenarios assert and record nothing else.
+macro_rules! on_murmur_unrecorded {
+    ($module:ident: $($name:ident),* $(,)?) => {
+        $(
+            #[tokio::test]
+            #[ignore = "needs a Murmur server, see the module documentation"]
+            async fn $name() {
+                let backend = MurmurBackend::from_env().await;
+                $module::$name(&backend).await;
+            }
+        )*
+    };
+}
+
+on_murmur_unrecorded!(voice: tunnel_voice_is_relayed, stopped_playback_ends_with_a_terminator);
 
 /// The bots of every scenario connect from one address, so a ban removes the whole test host from the server. A raw
 /// `SuperUser` connection made before the scenario lifts it afterwards (an existing connection is not affected by a ban).

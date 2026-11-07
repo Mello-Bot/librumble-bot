@@ -1,0 +1,163 @@
+//! Voice scenarios: each runs on any [`Backend`].
+//!
+//! The oracle is a raw librumble connection that listens: it never opens a UDP path, so the server relays voice to
+//! it through the TCP tunnel, and reads the tunnelled packets it receives. (Raw receive on a bot is a later task.)
+
+use std::io::Cursor;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use mumble_bot::voice::{Gain, PlaybackEnd};
+use mumble_client::codec::packet_channels;
+use mumble_client::connection::Event;
+use mumble_client::message::Message;
+use mumble_client::mumble_proto::udp::Audio;
+use mumble_client::udp::{self, UdpMessage};
+use tokio::io::AsyncWriteExt;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep, timeout};
+
+use super::{Backend, Role, unique};
+
+/// Samples per channel in a frame of 20 ms.
+pub(crate) const FRAME_SAMPLES: usize = 960;
+
+/// `frames` frames of 20 ms of a tone, `channels` interleaved (the second channel has another pitch), as the
+/// s16le bytes `Bot::play` reads.
+pub(crate) fn tone_pcm(frames: usize, channels: usize, amplitude: f64) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(frames * FRAME_SAMPLES * channels * 2);
+    for n in 0..frames * FRAME_SAMPLES {
+        for channel in 0..channels {
+            let hz = if channel == 0 { 440.0 } else { 660.0 };
+            #[expect(clippy::cast_precision_loss, reason = "sample indexes of a test are small")]
+            let phase = (n as f64) * hz * std::f64::consts::TAU / 48_000.0;
+            #[expect(clippy::cast_possible_truncation, reason = "the amplitude is below the i16 range")]
+            let sample = (phase.sin() * amplitude) as i16;
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// A voice packet the listener received, with the time it arrived.
+#[derive(Debug, Clone)]
+pub(crate) struct Heard {
+    pub(crate) at: Instant,
+    pub(crate) audio: Audio,
+}
+
+/// A raw connection that records the voice relayed to it through the tunnel.
+pub(crate) struct Listener {
+    heard: Arc<Mutex<Vec<Heard>>>,
+    task: JoinHandle<()>,
+}
+
+impl Listener {
+    /// Connects as `name` and starts listening.
+    pub(crate) async fn join<B: Backend>(backend: &B, name: &str) -> Self {
+        let mut connection = backend.raw_connection(name).await;
+        let heard: Arc<Mutex<Vec<Heard>>> = Arc::default();
+        let sink = Arc::clone(&heard);
+        let task = tokio::spawn(async move {
+            while let Ok(Event::Message(message)) = connection.next_event().await {
+                if let Message::UdpTunnel(payload) = *message
+                    && let Ok(UdpMessage::Audio(audio)) = udp::decode(&payload)
+                {
+                    sink.lock().unwrap_or_else(PoisonError::into_inner).push(Heard {
+                        at: Instant::now(),
+                        audio,
+                    });
+                }
+            }
+        });
+        Self { heard, task }
+    }
+
+    /// What the listener has heard so far.
+    pub(crate) fn heard(&self) -> Vec<Heard> {
+        self.heard.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Waits until `done` accepts what has been heard; fails the test after 30 seconds.
+    pub(crate) async fn until(&self, what: &str, done: impl Fn(&[Heard]) -> bool) -> Vec<Heard> {
+        let waited = timeout(Duration::from_secs(30), async {
+            loop {
+                let heard = self.heard();
+                if done(&heard) {
+                    return heard;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        waited.unwrap_or_else(|_| panic!("the listener did not hear {what}: {:?}", self.heard().len()))
+    }
+
+    /// Waits for the terminator of the talk spurt in progress.
+    pub(crate) async fn until_terminator(&self) -> Vec<Heard> {
+        self.until("a terminator", |heard| heard.iter().any(|h| h.audio.is_terminator))
+            .await
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A bot plays half a second of a tone in the root channel; a listener there receives every frame in
+/// order, in plaintext, with the speaker's session, and then a terminator.
+pub(crate) async fn tunnel_voice_is_relayed<B: Backend>(backend: &B) {
+    let speaker = backend.bot(Role::Target).await;
+    let listener = Listener::join(backend, &unique("listener")).await;
+    assert!(listener.heard().is_empty());
+    let mut playback = speaker
+        .bot
+        .play(Cursor::new(tone_pcm(25, 2, 8000.0)), Gain::UNITY)
+        .await
+        .expect("playback starts");
+    assert!(matches!(playback.finished().await, PlaybackEnd::SourceEnded));
+    let heard = listener.until_terminator().await;
+
+    assert_eq!(heard.len(), 26, "25 frames and the terminator");
+    let numbers: Vec<u64> = heard.iter().map(|h| h.audio.frame_number).collect();
+    let expected: Vec<u64> = (0..26).map(|n| n * 2).collect();
+    assert_eq!(numbers, expected, "increasing in steps of two, from zero");
+    assert!(heard[..25].iter().all(|h| !h.audio.is_terminator));
+    assert!(heard[25].audio.is_terminator, "the terminator closes the talk spurt");
+    for packet in &heard {
+        assert_eq!(packet.audio.sender_session, speaker.session.0);
+        assert!(!packet.audio.opus_data.is_empty());
+        assert_eq!(
+            packet_channels(&packet.audio.opus_data).unwrap(),
+            2,
+            "the default configuration is stereo"
+        );
+    }
+    assert_eq!(playback.frames_sent(), 25);
+}
+
+/// `stop()` ends a playback that has more to say with a terminator, and nothing follows it.
+pub(crate) async fn stopped_playback_ends_with_a_terminator<B: Backend>(backend: &B) {
+    let speaker = backend.bot(Role::Target).await;
+    let listener = Listener::join(backend, &unique("listener")).await;
+    // A pipe stands for a live source: it has audio now and never ends by itself.
+    let (mut writer, reader) = tokio::io::duplex(1 << 20);
+    let mut playback = speaker.bot.play(reader, Gain::UNITY).await.expect("playback starts");
+    writer.write_all(&tone_pcm(100, 2, 8000.0)).await.unwrap();
+    listener
+        .until("some audio", |heard| {
+            heard.iter().filter(|h| !h.audio.is_terminator).count() >= 5
+        })
+        .await;
+    playback.stop();
+    assert!(matches!(playback.finished().await, PlaybackEnd::Stopped));
+    let heard = listener.until_terminator().await;
+    assert!(heard.last().is_some_and(|h| h.audio.is_terminator));
+    assert_eq!(heard.iter().filter(|h| h.audio.is_terminator).count(), 1);
+    // The terminator is the last thing said.
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(listener.heard().len(), heard.len());
+    drop(writer);
+}
