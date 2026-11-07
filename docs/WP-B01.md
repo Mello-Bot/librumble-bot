@@ -994,3 +994,38 @@ fails on a scratch copy with the port in the key.
   snippets are `no_run` except the fake-server one, which runs. Compiling them caught a real mistake in a first draft (a match on the non-exhaustive `EventsError`).
 - `lib.rs` crate documentation lists the modules; the module and item documentation the README relies on was already complete.
 - `CLAUDE.md`: commands block gains the rustdoc gate, the live check and the conformance commands.
+
+## B18: integration check
+
+Run at `f904e05` with `CARGO_BUILD_JOBS=2` and `AWS_LC_SYS_USE_SYSTEM=0`, nothing failed, so there are no fix commits.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --check` | clean |
+| `cargo clippy -p mumble-bot --all-targets -- -D warnings` | clean |
+| `cargo clippy -p mumble-bot-fake --all-targets -- -D warnings` | clean |
+| `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps` | clean (both crates) |
+| `cargo deny check` | exit 0: advisories, bans, licenses, sources ok (one warning: the `MPL-2.0` allowance in `deny.toml` is unused) |
+| `cargo test -p mumble-bot` | 378 unit; integration `channel_commands` 18, `connect_loopback` 4, `identity_tls` 2, `lifecycle` 54, `text_and_blobs` 25, `transcripts` 31, `user_commands` 32, `voice` 17, `voice_udp` 4; `conformance` 0 run and 39 ignored (Murmur, done at CR2); 4 doc tests (the README snippets); 0 failed |
+| `cargo test -p mumble-bot-fake` | 186 passed, 0 failed, 0 doc tests |
+| `cargo test -p mumble-bot --lib --target x86_64-unknown-linux-musl` | the target was already listed by `rustup target list --installed`; 378 passed, 0 failed |
+
+Not run: the Murmur conformance tests (docker; green at CR2, 38 of 38 run plus the 39th, the ban control, run alone) and the live check (the owner's call).
+
+### Deferred items open at the end of WP-B01
+
+From the review fixes (reasons in the "Review fixes" section):
+
+- **m-4**: `JoinChannel` and `CurrentChannel` are resolved in the handle, not in the actor; a new `CommandKind` and a change of the semantics of two public
+  methods. Decide whether `send_text(CurrentChannel)` keeps its documented deviation.
+- **m-5**: a dangling channel id on `UserState` is kept as is; needs a decision on how the state treats an unknown channel (keep, root, warn) and a rewrite of about
+  thirty state tests.
+- **m-6**: the unlimited lane can starve the limited lane; needs a scheduling policy (reserved FIFO slot or alternation) and a fairness test.
+- **m-9**: the fake reads ahead through unbounded channels; bounding them changes the timing of every fake test.
+- **Stale blob temporary files**: `*.tmp-<pid>-<n>` files left by a crash are never removed at start, because another bot of the same server may be writing one; needs an
+  age rule.
+- **Unverified Murmur facts (CR2)**: `HTMLFilter` for texts between the plain and the image limit, remembered channels (switched off in the container), whisper and
+  shout contexts (`VoicePacket::context` is 0 in every scenario), and a raw receiver whose first packet races its own `UserJoined`. The same run against `v1.6.1001-0`
+  (informative, D20) was not made.
+- **Owner's call**: the live check against a real server; the choice, recorded at M-3, that the budget key has no port (ADR-0014 D25 amendment) is settled, but the
+  unused `MPL-2.0` allowance in `deny.toml` is a warning the owner may want to prune.
