@@ -32,8 +32,6 @@
 //! The cost is a burst of up to `burst` messages after idleness and, at saturation, one message per
 //! `1000 / rate ms + RTT`.
 
-#![allow(dead_code, reason = "wired into the actor's command lanes by a later task")]
-
 use tokio::time::Instant;
 
 use std::time::Duration;

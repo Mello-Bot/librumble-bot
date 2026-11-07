@@ -12,13 +12,13 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{Instrument as _, info_span};
 
 use crate::actor::{self, Request};
-use crate::command::CommandError;
+use crate::command::{Answer, CommandError, CommandKind, CommandResult, Outcome, Payload};
 use crate::config::{BotConfig, ConfigError};
 use crate::connect::{ConnectError, Connector, TcpTlsConnector};
 use crate::event::Events;
-use crate::ids::{ConnectionSeq, SessionId};
-use crate::state::ServerState;
-use crate::stats::{BotStats, StatsAtomics};
+use crate::ids::{ChannelId, ConnectionSeq, SessionId};
+use crate::state::{ServerState, User};
+use crate::stats::{BotStats, OutcomeKind, StatsAtomics};
 
 /// Where a bot stands in its connection cycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +211,128 @@ impl Bot {
     /// A copy of the counters.
     pub fn stats(&self) -> BotStats {
         self.shared.stats.snapshot()
+    }
+
+    // ---- user commands --------------------------------------------------------------------------------------
+
+    /// Moves `user` into `channel`.
+    ///
+    /// Moving the bot itself goes through the rate-limited lane, moving another user does not. `Applied` carries
+    /// the user as the state holds it after the command. A user already in `channel` gives
+    /// `NoEffect(AlreadyInState)`; a user or channel that is absent from the state is refused before anything is
+    /// sent ([`CommandError::UserNotPresent`], [`CommandError::ChannelNotPresent`]).
+    pub async fn move_user(&self, user: SessionId, channel: ChannelId) -> CommandResult<Arc<User>> {
+        self.user_command(CommandKind::MoveUser { user, channel }).await
+    }
+
+    /// Moves the bot into `channel`; see [`Bot::move_user`].
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::NotConnected`] while the bot is not connected, otherwise as [`Bot::move_user`].
+    pub async fn join_channel(&self, channel: ChannelId) -> CommandResult<Arc<User>> {
+        let own = self.own_session()?;
+        self.move_user(own, channel).await
+    }
+
+    /// Mutes or unmutes `user` (the administrative flag, not the user's own).
+    pub async fn set_mute(&self, user: SessionId, mute: bool) -> CommandResult<Arc<User>> {
+        self.user_command(CommandKind::SetMute { user, mute }).await
+    }
+
+    /// Deafens or undeafens `user` (the administrative flag, not the user's own).
+    pub async fn set_deaf(&self, user: SessionId, deaf: bool) -> CommandResult<Arc<User>> {
+        self.user_command(CommandKind::SetDeaf { user, deaf }).await
+    }
+
+    /// Mutes or unmutes the bot itself.
+    pub async fn set_self_mute(&self, mute: bool) -> CommandResult<Arc<User>> {
+        self.user_command(CommandKind::SetSelfMute(mute)).await
+    }
+
+    /// Deafens or undeafens the bot itself.
+    pub async fn set_self_deaf(&self, deaf: bool) -> CommandResult<Arc<User>> {
+        self.user_command(CommandKind::SetSelfDeaf(deaf)).await
+    }
+
+    /// Sets the comment (HTML) of the bot itself.
+    ///
+    /// There is no such command for other users: on another user the server denies a non-empty comment, and it
+    /// applies an empty one to the requester's own comment while telling everybody that the target's was cleared.
+    pub async fn set_own_comment(&self, html: String) -> CommandResult<Arc<User>> {
+        self.user_command(CommandKind::SetOwnComment(html)).await
+    }
+
+    /// Removes `user` from the server; the user can reconnect.
+    pub async fn kick(&self, user: SessionId, reason: Option<String>) -> CommandResult<()> {
+        self.removal(user, reason, false).await
+    }
+
+    /// Removes `user` and bans its address and certificate.
+    pub async fn ban(&self, user: SessionId, reason: Option<String>) -> CommandResult<()> {
+        self.removal(user, reason, true).await
+    }
+
+    async fn removal(&self, user: SessionId, reason: Option<String>, ban: bool) -> CommandResult<()> {
+        let result = self
+            .send(CommandKind::RemoveUser { user, reason, ban })
+            .await
+            .and_then(|outcome| match outcome {
+                Outcome::Applied(Payload::Unit) => Ok(Outcome::Applied(())),
+                Outcome::Applied(_) => Err(CommandError::CorrelationLost),
+                Outcome::Denied(denial) => Ok(Outcome::Denied(denial)),
+                Outcome::NoEffect(reason) => Ok(Outcome::NoEffect(reason)),
+            });
+        self.count(&result);
+        result
+    }
+
+    async fn user_command(&self, kind: CommandKind) -> CommandResult<Arc<User>> {
+        let result = self.send(kind).await.and_then(|outcome| match outcome {
+            Outcome::Applied(Payload::User(user)) => Ok(Outcome::Applied(user)),
+            Outcome::Applied(_) => Err(CommandError::CorrelationLost),
+            Outcome::Denied(denial) => Ok(Outcome::Denied(denial)),
+            Outcome::NoEffect(reason) => Ok(Outcome::NoEffect(reason)),
+        });
+        self.count(&result);
+        result
+    }
+
+    /// Hands a command to the actor and waits for its definite answer.
+    ///
+    /// Dropping the future before the command is written sends nothing; after that the command completes on the
+    /// server and its window is consumed all the same.
+    async fn send(&self, kind: CommandKind) -> CommandResult<Payload> {
+        let (reply, answer) = oneshot::channel();
+        self.shared
+            .requests
+            .send(Request::Command { kind, reply })
+            .await
+            .map_err(|_| CommandError::Terminated)?;
+        // The actor dropped the reply sender: it ended without answering.
+        match answer.await.unwrap_or(Err(CommandError::Terminated))? {
+            Answer::Outcome(outcome) => Ok(outcome),
+            // A text answer to a non-text command cannot be matched to it.
+            Answer::Text(_) => Err(CommandError::CorrelationLost),
+        }
+    }
+
+    fn count<T>(&self, result: &CommandResult<T>) {
+        let kind = match result {
+            Ok(Outcome::Applied(_)) => OutcomeKind::Applied,
+            Ok(Outcome::Denied(_)) => OutcomeKind::Denied,
+            Ok(Outcome::NoEffect(_)) => OutcomeKind::NoEffect,
+            Err(_) => OutcomeKind::Failed,
+        };
+        self.shared.stats.count_outcome(kind);
+    }
+
+    fn own_session(&self) -> Result<SessionId, CommandError> {
+        match self.status() {
+            ConnectionStatus::Connected { own, .. } => Ok(own),
+            ConnectionStatus::Stopped => Err(CommandError::Terminated),
+            _ => Err(CommandError::NotConnected),
+        }
     }
 
     /// Shuts the bot down and waits until it has stopped. Idempotent.

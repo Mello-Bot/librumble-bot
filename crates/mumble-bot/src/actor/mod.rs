@@ -19,6 +19,7 @@ use tracing::{debug, info, warn};
 use self::live::Live;
 use crate::backoff::Backoff;
 use crate::bot::ConnectionStatus;
+use crate::command::{CommandError, CommandKind, Reply};
 use crate::config::{BotConfig, RejectPolicy};
 use crate::connect::{ConnectError, Connector, Established, establish};
 use crate::event::{Event, EventEnvelope};
@@ -29,6 +30,8 @@ use crate::stats::{StatsAtomics, Welford};
 /// What a [`Bot`](crate::bot::Bot) handle asks of the actor.
 #[derive(Debug)]
 pub(crate) enum Request {
+    /// Send a command and answer it through `reply`.
+    Command { kind: CommandKind, reply: Reply },
     /// Stop: finish what is in flight, close the connection, end the actor.
     Shutdown,
     /// Makes the actor panic, to test that the status still ends in `Stopped`.
@@ -208,7 +211,7 @@ impl Actor {
         };
         match idle {
             Idle::Due => self.begin_connect(true),
-            Idle::Request(request) => self.idle_request(request.as_ref()),
+            Idle::Request(request) => self.idle_request(request),
         }
     }
 
@@ -233,14 +236,18 @@ impl Actor {
             Err(request) => {
                 // A request that is not a shutdown leaves the attempt running.
                 self.phase = Phase::Connecting { attempt, task };
-                self.idle_request(request.as_ref());
+                self.idle_request(request);
             }
         }
     }
 
     /// Handles a request while no connection is up: a shutdown ends the bot (aborting a running attempt).
-    fn idle_request(&mut self, request: Option<&Request>) {
+    fn idle_request(&mut self, request: Option<Request>) {
         match request {
+            Some(Request::Command { reply, .. }) => {
+                // The caller may have stopped waiting.
+                let _ = reply.send(Err(CommandError::NotConnected));
+            }
             Some(Request::Shutdown) | None => {
                 if let Phase::Connecting { task, .. } = &self.phase {
                     // The credentials guard inside the task wipes the secrets when the task is aborted.
@@ -300,7 +307,7 @@ impl Actor {
         };
         self.connection = connection;
         self.state = state;
-        let live = Live::start(link, &self.config, connection);
+        let live = Live::start(link, &self.config, connection, SessionId(outcome.session));
         self.seq += 1;
         let snapshot = Arc::new(self.state.snapshot(self.seq));
         self.state_tx.send_replace(Arc::clone(&snapshot));

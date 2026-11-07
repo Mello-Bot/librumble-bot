@@ -12,12 +12,14 @@ use tokio::task::{JoinError, JoinSet};
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, sleep_until, timeout_at};
 use tracing::{Instrument as _, debug, info, info_span, warn};
 
+use super::commands::Lanes;
 use super::{Actor, Phase, Request};
 use crate::connect::BoxStream;
 use crate::correlate::{InFlight, PongResult};
 use crate::event::{DisconnectReason, Event};
-use crate::ids::ConnectionSeq;
+use crate::ids::{ConnectionSeq, SessionId};
 use crate::io::{ByteBudget, Inbound, ReaderEnd, WriterEnd, WriterJob, run_reader, run_writer};
+use crate::ratelimit::BucketBound;
 use crate::state::{Change, Kicked};
 
 /// Capacity of the channel from the reader and writer to the actor.
@@ -25,6 +27,9 @@ const INBOUND_CAPACITY: usize = 256;
 
 /// Capacity of the writer's voice lane.
 const VOICE_LANE_CAPACITY: usize = 16;
+
+/// Requests taken from the request channel in one go.
+const REQUEST_BATCH_LIMIT: usize = 64;
 
 /// Messages processed before the actor publishes what they changed and looks at its other inputs again.
 const BATCH_LIMIT: usize = 64;
@@ -36,14 +41,24 @@ pub(super) struct Live {
     started: Instant,
     tasks: JoinSet<()>,
     inbound: mpsc::Receiver<Inbound>,
-    control: mpsc::Sender<WriterJob>,
-    fifo: crate::correlate::PingFifo,
+    pub(super) control: mpsc::Sender<WriterJob>,
+    pub(super) fifo: crate::correlate::PingFifo,
     next_ping: u64,
     /// Keep-alive pings sent since a pong of any ping last arrived.
     unanswered: u32,
     keepalive: Interval,
     /// Set once a shutdown has begun: the time at which commands that are still in flight are given up on.
-    closing: Option<Instant>,
+    pub(super) closing: Option<Instant>,
+    /// The bot's own session on this connection.
+    pub(super) own: SessionId,
+    /// Accepted commands that have not been written.
+    pub(super) lanes: Lanes,
+    /// The upper bound of the server's rate-limit bucket (see [`crate::ratelimit`]).
+    pub(super) bound: BucketBound,
+    /// When the limited lane may send again, while it waits for the bucket.
+    pub(super) limiter_wake: Option<Instant>,
+    /// Whether the current wait for the bucket has been counted in the statistics.
+    pub(super) limiter_waiting: bool,
 }
 
 impl Live {
@@ -52,6 +67,7 @@ impl Live {
         link: Connection<BoxStream>,
         config: &crate::config::BotConfig,
         connection: ConnectionSeq,
+        own: SessionId,
     ) -> Self {
         let (reader, writer) = link.into_split();
         let (inbound_tx, inbound) = mpsc::channel(INBOUND_CAPACITY);
@@ -89,11 +105,20 @@ impl Live {
             unanswered: 0,
             keepalive,
             closing: None,
+            own,
+            lanes: Lanes::default(),
+            bound: BucketBound::new(
+                config.rate_limit.messages_per_second,
+                config.rate_limit.burst,
+                Instant::now(),
+            ),
+            limiter_wake: None,
+            limiter_waiting: false,
         }
     }
 
     /// The next ping timestamp; keep-alives and barriers draw from the same counter.
-    fn next_ping_id(&mut self) -> u64 {
+    pub(super) fn next_ping_id(&mut self) -> u64 {
         let id = self.next_ping;
         self.next_ping += 1;
         id
@@ -113,6 +138,7 @@ enum LiveEvent {
     Keepalive,
     Task(Result<(), JoinError>),
     DrainElapsed,
+    LimiterDue,
 }
 
 impl Actor {
@@ -121,6 +147,7 @@ impl Actor {
             return;
         };
         let drain_deadline = live.closing;
+        let limiter_wake = live.limiter_wake;
         let event = tokio::select! {
             request = self.requests.recv(), if self.requests_open => LiveEvent::Request(request),
             item = live.inbound.recv() => LiveEvent::Inbound(item),
@@ -129,9 +156,12 @@ impl Actor {
             () = sleep_until(drain_deadline.unwrap_or_else(Instant::now)), if drain_deadline.is_some() => {
                 LiveEvent::DrainElapsed
             }
+            () = sleep_until(limiter_wake.unwrap_or_else(Instant::now)), if limiter_wake.is_some() => {
+                LiveEvent::LimiterDue
+            }
         };
         let flow = match event {
-            LiveEvent::Request(request) => self.live_request(&mut live, request.as_ref()),
+            LiveEvent::Request(request) => self.live_request(&mut live, request),
             LiveEvent::Inbound(Some(item)) => self.handle_inbound(&mut live, item),
             LiveEvent::Inbound(None) => Flow::Teardown(DisconnectReason::Protocol(
                 "the connection tasks ended without a report".to_owned(),
@@ -141,11 +171,15 @@ impl Actor {
                 warn!(%error, "a connection task panicked");
                 Flow::Teardown(DisconnectReason::Protocol("a connection task panicked".to_owned()))
             }
-            LiveEvent::Task(_) => Flow::Continue,
+            // The limiter's wake-up only needs the dispatch that follows every event.
+            LiveEvent::Task(_) | LiveEvent::LimiterDue => Flow::Continue,
             LiveEvent::DrainElapsed => Flow::Teardown(DisconnectReason::Shutdown),
         };
         let flow = match flow {
-            Flow::Continue => drained(&live),
+            Flow::Continue => {
+                self.dispatch(&mut live);
+                drained(&live)
+            }
             teardown @ Flow::Teardown(_) => teardown,
         };
         match flow {
@@ -154,13 +188,32 @@ impl Actor {
         }
     }
 
-    fn live_request(&mut self, live: &mut Live, request: Option<&Request>) -> Flow {
-        match request {
-            Some(Request::Shutdown) => {}
-            None => self.requests_open = false,
-            #[cfg(test)]
-            Some(Request::Panic) => super::panic_for_test(),
+    /// Handles a request and the commands already queued behind it, so that a burst of commands reaches the lanes
+    /// before the first dispatch and the limiter can send it as one group.
+    fn live_request(&mut self, live: &mut Live, request: Option<Request>) -> Flow {
+        let mut next = request;
+        for _ in 0..REQUEST_BATCH_LIMIT {
+            match next {
+                Some(Request::Command { kind, reply }) => self.accept(live, kind, reply),
+                Some(Request::Shutdown) => return self.begin_shutdown(live),
+                None => {
+                    self.requests_open = false;
+                    return self.begin_shutdown(live);
+                }
+                #[cfg(test)]
+                Some(Request::Panic) => super::panic_for_test(),
+            }
+            next = match self.requests.try_recv() {
+                Ok(request) => Some(request),
+                Err(mpsc::error::TryRecvError::Empty) => return Flow::Continue,
+                Err(mpsc::error::TryRecvError::Disconnected) => None,
+            };
         }
+        Flow::Continue
+    }
+
+    /// Starts the drain: no command is accepted from now on, those in flight get `shutdown_drain` to finish.
+    fn begin_shutdown(&mut self, live: &mut Live) -> Flow {
         self.stopping = true;
         if live.closing.is_none() {
             live.closing = Some(Instant::now() + self.config.timeouts.shutdown_drain);
@@ -267,6 +320,9 @@ impl Actor {
         };
         match live.fifo.on_pong(timestamp, Instant::now()) {
             PongResult::Closed(closed) => {
+                if closed.limited {
+                    live.bound.on_pong(Instant::now());
+                }
                 self.rtt.push(closed.rtt.as_secs_f64() * 1000.0);
                 self.stats.set_tcp_rtt(&self.rtt);
                 closed.finish(&self.state);
@@ -292,6 +348,7 @@ impl Actor {
         live.tasks.abort_all();
         // Windows that already hold an echo or a denial are answered; every other command fails as lost.
         live.fifo.teardown();
+        live.lanes.fail_all();
         let connection = live.connection;
         let uptime = live.started.elapsed();
         drop(live);
@@ -329,7 +386,7 @@ impl Actor {
 /// `Continue` unless a shutdown is under way and nothing is left to wait for.
 fn drained(live: &Live) -> Flow {
     match live.closing {
-        Some(deadline) if Instant::now() >= deadline || !live.fifo.has_commands() => {
+        Some(deadline) if Instant::now() >= deadline || (!live.fifo.has_commands() && live.lanes.is_empty()) => {
             Flow::Teardown(DisconnectReason::Shutdown)
         }
         _ => Flow::Continue,

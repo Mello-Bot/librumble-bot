@@ -15,7 +15,6 @@ use crate::command::Wire;
 #[derive(Debug)]
 pub(crate) enum WriterJob {
     /// Sends `message`, reports it, then sends the barrier ping `barrier`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the command pipeline sends it"))]
     Command { message: Box<Wire>, barrier: u64 },
     /// Sends a keepalive ping.
     Ping { timestamp: u64, stats: PingStats },

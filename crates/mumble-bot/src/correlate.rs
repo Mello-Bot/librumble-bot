@@ -55,10 +55,6 @@ impl InFlight {
     }
 
     /// The entry of a command and its barrier. `limited` tells that the command went through the limited lane.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the command pipeline creates command entries")
-    )]
     pub(crate) fn command(ts: u64, now: Instant, limited: bool, matcher: Matcher, reply: Reply) -> Self {
         Self {
             ts,
@@ -80,7 +76,6 @@ pub(crate) struct Closed {
     /// The time from queueing the ping to the pong.
     pub(crate) rtt: Duration,
     /// Whether the entry was a command of the limited lane.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by the command pipeline"))]
     pub(crate) limited: bool,
     rejected: Option<LimitExceeded>,
     command: Option<Pending>,
@@ -131,7 +126,6 @@ impl PingFifo {
     }
 
     /// How many pings are in flight.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by the command pipeline"))]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }

@@ -15,7 +15,7 @@ use mumble_bot::config::{BotConfig, ConfigError, ReconnectPolicy, RejectPolicy, 
 use mumble_bot::connect::{ConnectError, RejectKind};
 use mumble_bot::event::{DisconnectReason, Event, Events, EventsError};
 use mumble_bot::ids::{ChannelId, SessionId};
-use mumble_bot_fake::{ConnId, FakeServer};
+use mumble_bot_fake::{ConnId, FakeServer, Script};
 use mumble_client::message::Message;
 use mumble_client::mumble_proto::tcp::reject::RejectType;
 use mumble_client::mumble_proto::tcp::{
@@ -997,4 +997,244 @@ async fn wait_connected_returns_the_connection() {
     assert_eq!(bot.wait_connected().await.unwrap().get(), 1);
     let again = bot.clone();
     assert_eq!(again.wait_connected().await.unwrap().get(), 1);
+}
+
+// ---- commands in the lifecycle ------------------------------------------------------------------------------
+
+/// Holds the server for `duration`: it reads nothing, so what the bot writes waits in the stream.
+fn hold(server: &FakeServer, conn: ConnId, duration: Duration) {
+    server.script(conn, Script::new().sleep(duration)).unwrap();
+}
+
+fn user_commands_sent(server: &FakeServer, conn: ConnId) -> usize {
+    server
+        .received_messages(conn)
+        .iter()
+        .filter(|message| matches!(message, Message::UserState(_) | Message::UserRemove(_)))
+        .count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn commands_when_disconnected_fail_fast() {
+    let server = FakeServer::new();
+    let connector = FakeConnector::new(server.clone());
+    // Connecting: the handshake never completes.
+    server.hang_next();
+    let (bot, _events) = Bot::spawn_with(config(), connector.clone()).unwrap();
+    settle().await;
+    assert!(
+        matches!(bot.status(), ConnectionStatus::Connecting { .. }),
+        "{:?}",
+        bot.status()
+    );
+    assert_eq!(bot.set_self_mute(true).await.unwrap_err(), CommandError::NotConnected);
+    assert_eq!(
+        bot.join_channel(ChannelId(0)).await.unwrap_err(),
+        CommandError::NotConnected
+    );
+    stop(&bot).await;
+
+    // Waiting for the next attempt.
+    connector.fail_next(ConnectError::Timeout);
+    let (bot, _events) = Bot::spawn_with(config(), connector.clone()).unwrap();
+    settle().await;
+    assert!(
+        matches!(bot.status(), ConnectionStatus::Waiting { .. }),
+        "{:?}",
+        bot.status()
+    );
+    assert_eq!(
+        bot.kick(SessionId(7), None).await.unwrap_err(),
+        CommandError::NotConnected
+    );
+    // After the end: the actor is gone.
+    stop(&bot).await;
+    assert_eq!(bot.set_self_mute(true).await.unwrap_err(), CommandError::Terminated);
+}
+
+#[tokio::test(start_paused = true)]
+async fn command_for_absent_session_is_user_not_present() {
+    let (bot, _events, server, _connector, conn) = connect_fake().await;
+    let absent = SessionId(999);
+    assert_eq!(
+        bot.set_mute(absent, true).await.unwrap_err(),
+        CommandError::UserNotPresent(absent)
+    );
+    assert_eq!(
+        bot.set_deaf(absent, true).await.unwrap_err(),
+        CommandError::UserNotPresent(absent)
+    );
+    assert_eq!(
+        bot.move_user(absent, ChannelId(1)).await.unwrap_err(),
+        CommandError::UserNotPresent(absent)
+    );
+    assert_eq!(
+        bot.kick(absent, None).await.unwrap_err(),
+        CommandError::UserNotPresent(absent)
+    );
+    assert_eq!(
+        bot.ban(absent, None).await.unwrap_err(),
+        CommandError::UserNotPresent(absent)
+    );
+    settle().await;
+    assert_eq!(user_commands_sent(&server, conn), 0, "nothing was sent");
+    assert_eq!(bot.stats().commands.failed, 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn command_for_absent_channel_is_channel_not_present() {
+    let (bot, _events, server, _connector, conn) = connect_fake().await;
+    let absent = ChannelId(99);
+    assert_eq!(
+        bot.move_user(SessionId(7), absent).await.unwrap_err(),
+        CommandError::ChannelNotPresent(absent)
+    );
+    assert_eq!(
+        bot.join_channel(absent).await.unwrap_err(),
+        CommandError::ChannelNotPresent(absent)
+    );
+    settle().await;
+    assert_eq!(user_commands_sent(&server, conn), 0, "nothing was sent");
+}
+
+#[tokio::test(start_paused = true)]
+async fn in_flight_command_lost_reports_written() {
+    let (bot, _events, server, _connector, conn) = connect_fake().await;
+    hold(&server, conn, Duration::from_secs(1));
+    let sent = tokio::spawn({
+        let bot = bot.clone();
+        async move { bot.set_self_mute(true).await }
+    });
+    settle().await;
+    server.drop_connection(conn).unwrap();
+    let result = sent.await.unwrap();
+    assert_eq!(result.unwrap_err(), CommandError::ConnectionLost { written: true });
+    stop(&bot).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_command_lost_reports_not_written() {
+    let (bot, _events, server, _connector, conn) = connect_fake().await;
+    hold(&server, conn, Duration::from_secs(1));
+    // The bucket allows a group of four (burst 5, one token spent by the handshake); the fifth waits for the pongs.
+    let tasks: Vec<_> = (0..5)
+        .map(|index| {
+            let bot = bot.clone();
+            tokio::spawn(async move { bot.set_self_mute(index % 2 == 0).await })
+        })
+        .collect();
+    settle().await;
+    server.drop_connection(conn).unwrap();
+    let mut results = Vec::new();
+    for task in tasks {
+        results.push(task.await.unwrap().unwrap_err());
+    }
+    assert_eq!(
+        results,
+        [
+            CommandError::ConnectionLost { written: true },
+            CommandError::ConnectionLost { written: true },
+            CommandError::ConnectionLost { written: true },
+            CommandError::ConnectionLost { written: true },
+            CommandError::ConnectionLost { written: false },
+        ]
+    );
+    stop(&bot).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn barrier_pings_do_not_count_towards_liveness() {
+    let (bot, mut events, server, _connector, conn) = connect_fake().await;
+    connected(&mut events).await;
+    let start = Instant::now();
+    let before = pings(&server, conn);
+    server.stall_pings(conn);
+    // Eight commands, each followed by a barrier ping that is never answered. They are kicks of a user that
+    // the server refuses to remove, so each one only costs a ping.
+    let tasks: Vec<_> = (0..8)
+        .map(|_| {
+            let bot = bot.clone();
+            tokio::spawn(async move { bot.kick(SessionId(7), None).await })
+        })
+        .collect();
+    let gone = disconnected(&mut events).await;
+    assert!(
+        matches!(
+            gone.event,
+            Event::Disconnected {
+                reason: DisconnectReason::LivenessTimeout,
+                ..
+            }
+        ),
+        "{gone:?}"
+    );
+    assert_eq!(start.elapsed(), Duration::from_secs(25), "only keep-alives count");
+    assert_eq!(
+        pings(&server, conn) - before,
+        8 + 4,
+        "eight barriers and four keep-alives"
+    );
+    for task in tasks {
+        let result = task.await.unwrap();
+        // The first window already holds the server's denial; the others never got a pong.
+        assert!(
+            matches!(result, Ok(_) | Err(CommandError::ConnectionLost { written: true })),
+            "{result:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_for_commands_in_flight() {
+    let (bot, _events, server, _connector, conn) = connect_fake().await;
+    hold(&server, conn, Duration::from_secs(1));
+    let command = tokio::spawn({
+        let bot = bot.clone();
+        async move { bot.set_self_mute(true).await }
+    });
+    settle().await;
+    let start = Instant::now();
+    stop(&bot).await;
+    // The held server answers after one second, inside the drain of two.
+    assert!(start.elapsed() >= Duration::from_millis(990), "{:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    assert!(command.await.unwrap().unwrap().is_applied());
+    assert!(server.is_closed(conn));
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_gives_up_on_commands_after_the_drain() {
+    let (bot, _events, server, _connector, conn) = connect_fake().await;
+    hold(&server, conn, Duration::from_mins(1));
+    let command = tokio::spawn({
+        let bot = bot.clone();
+        async move { bot.set_self_mute(true).await }
+    });
+    settle().await;
+    let start = Instant::now();
+    stop(&bot).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(2));
+    assert_eq!(
+        command.await.unwrap().unwrap_err(),
+        CommandError::ConnectionLost { written: true }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn commands_after_shutdown_began_are_terminated() {
+    let (bot, _events, server, _connector, conn) = connect_fake().await;
+    hold(&server, conn, Duration::from_secs(1));
+    let command = tokio::spawn({
+        let bot = bot.clone();
+        async move { bot.set_self_mute(true).await }
+    });
+    settle().await;
+    let stopper = tokio::spawn({
+        let bot = bot.clone();
+        async move { bot.shutdown().await }
+    });
+    settle().await;
+    assert_eq!(bot.set_self_deaf(true).await.unwrap_err(), CommandError::Terminated);
+    stopper.await.unwrap();
+    assert!(command.await.unwrap().unwrap().is_applied());
 }

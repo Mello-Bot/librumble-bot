@@ -5,12 +5,6 @@
 //! of this module read the messages of a command's window (everything the server sent between the command and its
 //! own barrier ping, see `correlate`) and decide whether the window holds an echo of the command.
 
-#![allow(
-    dead_code,
-    unused_imports,
-    reason = "the crate-private command machinery is wired into the actor by a later task"
-)]
-
 use std::fmt;
 use std::sync::Arc;
 
@@ -231,6 +225,7 @@ pub enum TextTarget {
 
 impl TextTarget {
     /// Replaces [`TextTarget::CurrentChannel`] with the bot's channel.
+    #[cfg_attr(not(test), expect(dead_code, reason = "called by the text method"))]
     pub(crate) fn resolve(self, current: ChannelId) -> Recipient {
         match self {
             Self::CurrentChannel => Recipient::Channel(current),
@@ -244,8 +239,11 @@ impl TextTarget {
 /// A resolved text target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Recipient {
+    #[cfg_attr(not(test), expect(dead_code, reason = "constructed by the text method"))]
     User(SessionId),
+    #[cfg_attr(not(test), expect(dead_code, reason = "constructed by the text method"))]
     Channel(ChannelId),
+    #[cfg_attr(not(test), expect(dead_code, reason = "constructed by the text method"))]
     Tree(ChannelId),
 }
 
@@ -344,34 +342,71 @@ pub(crate) enum CommandKind {
         reason: Option<String>,
         ban: bool,
     },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by the channel, text and blob methods")
+    )]
     CreateChannel {
         parent: ChannelId,
         name: String,
         temporary: bool,
     },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by the channel, text and blob methods")
+    )]
     RenameChannel {
         channel: ChannelId,
         name: String,
     },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by the channel, text and blob methods")
+    )]
     SetChannelDescription {
         channel: ChannelId,
         description: String,
     },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by the channel, text and blob methods")
+    )]
     MoveChannel {
         channel: ChannelId,
         parent: ChannelId,
     },
+    #[allow(dead_code, reason = "constructed by the channel methods")]
     SetChannelMaxUsers {
         channel: ChannelId,
         max_users: u32,
     },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by the channel, text and blob methods")
+    )]
     RemoveChannel(ChannelId),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by the channel, text and blob methods")
+    )]
     Text {
         to: Recipient,
         message: String,
     },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by the channel, text and blob methods")
+    )]
     UserComment(SessionId),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by the channel, text and blob methods")
+    )]
     UserTexture(SessionId),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by the channel, text and blob methods")
+    )]
     ChannelDescription(ChannelId),
 }
 

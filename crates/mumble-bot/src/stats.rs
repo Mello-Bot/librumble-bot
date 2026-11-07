@@ -3,8 +3,6 @@
 //! The owners of the numbers (actor, voice task) update a shared `StatsAtomics` with relaxed atomics; a caller reads
 //! a [`BotStats`] copy through `Bot::stats`. No metrics crate is involved.
 
-#![allow(dead_code, reason = "wired into the actor and the voice task by later tasks")]
-
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// A running mean and variance (Welford's online algorithm) of round-trip times in milliseconds.
@@ -31,11 +29,13 @@ impl Welford {
     }
 
     /// The number of samples.
+    #[cfg_attr(not(test), expect(dead_code, reason = "fed by the voice task"))]
     pub(crate) fn count(&self) -> u64 {
         self.count
     }
 
     /// The mean in milliseconds, 0 without samples.
+    #[cfg_attr(not(test), expect(dead_code, reason = "fed by the voice task"))]
     pub(crate) fn mean(&self) -> f64 {
         self.mean
     }
@@ -207,19 +207,23 @@ impl StatsAtomics {
         self.tcp_rtt.store(rtt.summary());
     }
 
-    /// Publishes the UDP round-trip statistics of their single owner.
+    #[allow(dead_code, reason = "fed by the voice task")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "fed by the voice task"))]
     pub(crate) fn set_udp_rtt(&self, rtt: &Welford) {
         self.udp_rtt.store(rtt.summary());
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "fed by the voice task"))]
     pub(crate) fn add_voice_frames_sent(&self, frames: u64) {
         self.voice_frames_sent.fetch_add(frames, Ordering::Relaxed);
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "fed by the voice task"))]
     pub(crate) fn add_voice_frames_dropped(&self, frames: u64) {
         self.voice_frames_dropped.fetch_add(frames, Ordering::Relaxed);
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "fed by the voice task"))]
     pub(crate) fn add_voice_underrun(&self) {
         self.voice_underruns.fetch_add(1, Ordering::Relaxed);
     }
