@@ -4,9 +4,14 @@
 //! Every test is `#[ignore]`d; a conformance run sets the environment and passes `--ignored`:
 //!
 //! - `MUMBLE_BOT_MURMUR_ADDR`: `host:port` of the server;
-//! - `MUMBLE_BOT_ADMIN_USER` and `MUMBLE_BOT_ADMIN_PASSWORD`: a registered account in the admin group (the bot
-//!   refuses to log in as `SuperUser`, so the privileged role cannot be `SuperUser` itself);
+//! - `MUMBLE_BOT_SUPERUSER_PASSWORD`: the password of `SuperUser`, used on a raw connection only to lift the ban
+//!   `ban_applied` makes (all bots connect from one address);
+//! - `MUMBLE_BOT_ADMIN_USER`: a registered account in the admin group (the bot refuses to log in as `SuperUser`,
+//!   so the privileged role cannot be `SuperUser` itself). The account is recognised by the fixture identity of
+//!   the tests; `MUMBLE_BOT_ADMIN_PASSWORD` is sent as well when set;
 //! - the server has two channels below the root named `Lobby` and `Music`.
+//!
+//! `cargo run -p mumble-bot --example conformance_setup` prepares a fresh server this way.
 //!
 //! The other roles log in with a fresh user name each and no certificate, so Murmur's default ACL applies to them.
 
@@ -15,23 +20,38 @@ mod support;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use std::sync::Arc;
+
 use mumble_bot::bot::Bot;
+use mumble_bot::budget::ConnectionBudget;
 use mumble_bot::config::BotConfig;
+use mumble_bot::config::ServerAddress;
+use mumble_bot::connect::{Connector, TcpTlsConnector};
+use mumble_bot::identity::Identity;
 use mumble_bot::ids::{ChannelId, SessionId};
-use scenarios::{Backend, Role, TestBot, blob, channel, text, user};
+use mumble_client::handshake::{ClientInfo, Credentials};
+use scenarios::record::{self, Participants, Tapped};
+use scenarios::{Backend, Role, TestBot, blob, channel, session, text, user};
+
+/// The identity of the admin account (also used by `examples/conformance_setup.rs`).
+const ADMIN_IDENTITY: &[u8] = include_bytes!("fixtures/identity_pkcs1.pem");
 
 struct MurmurBackend {
     host: String,
     port: u16,
-    admin: (String, String),
+    admin: (String, Option<String>),
     lobby: ChannelId,
     music: ChannelId,
     counter: AtomicU32,
+    participants: Participants,
 }
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set for a conformance run"))
 }
+
+/// The ids of `Lobby` and `Music`, read once per run so that every scenario does not spend a connection on it.
+static CHANNELS: tokio::sync::OnceCell<(ChannelId, ChannelId)> = tokio::sync::OnceCell::const_new();
 
 impl MurmurBackend {
     async fn from_env() -> Self {
@@ -40,21 +60,58 @@ impl MurmurBackend {
         let mut backend = Self {
             host: host.to_owned(),
             port: port.parse().expect("a port number"),
-            admin: (env("MUMBLE_BOT_ADMIN_USER"), env("MUMBLE_BOT_ADMIN_PASSWORD")),
+            admin: (
+                env("MUMBLE_BOT_ADMIN_USER"),
+                std::env::var("MUMBLE_BOT_ADMIN_PASSWORD").ok(),
+            ),
             lobby: ChannelId(0),
             music: ChannelId(0),
             counter: AtomicU32::new(0),
+            participants: Participants::default(),
         };
-        let probe = backend.bot(Role::Privileged).await;
-        let state = probe.bot.state();
-        let find = |name: &str| {
-            let channel = state.channels().find(|channel| channel.name == name);
-            channel.expect("the server has the channel").id
-        };
-        backend.lobby = find("Lobby");
-        backend.music = find("Music");
-        probe.bot.shutdown().await;
+        let (lobby, music) = *CHANNELS
+            .get_or_init(|| async {
+                let probe = backend.bot(Role::Privileged).await;
+                let state = probe.bot.state();
+                let find = |name: &str| {
+                    let channel = state.channels().find(|channel| channel.name == name);
+                    channel.expect("the server has the channel").id
+                };
+                let ids = (find("Lobby"), find("Music"));
+                probe.bot.shutdown().await;
+                ids
+            })
+            .await;
+        support::set_settle(std::time::Duration::from_millis(150));
+        backend.lobby = lobby;
+        backend.music = music;
+        backend.participants = Participants::default();
         backend
+    }
+
+    /// Connects as `SuperUser` over a raw librumble connection (no bot) to administer the server where the bot has no
+    /// command, never for voice. The admin account cannot do it: a registered user who logs in twice from one address
+    /// kicks the first session as a ghost.
+    async fn raw_superuser(&self) -> mumble_client::connection::Connection<mumble_bot::connect::BoxStream> {
+        let connector = TcpTlsConnector::new(None, std::time::Duration::from_secs(10));
+        let address = ServerAddress::new(self.host.clone(), self.port);
+        let transport = connector
+            .connect(&address, &ConnectionBudget::process_default())
+            .await
+            .expect("connect");
+        let info = ClientInfo {
+            hide_os: true,
+            ..ClientInfo::default()
+        };
+        let credentials = Credentials {
+            username: "SuperUser".to_owned(),
+            password: Some(env("MUMBLE_BOT_SUPERUSER_PASSWORD")),
+            tokens: Vec::new(),
+        };
+        let (connection, _) = mumble_client::connection::Connection::from_stream(transport.stream, &info, &credentials)
+            .await
+            .expect("handshake");
+        connection
     }
 }
 
@@ -62,7 +119,7 @@ impl Backend for MurmurBackend {
     async fn bot(&self, role: Role) -> TestBot {
         let number = self.counter.fetch_add(1, Ordering::Relaxed);
         let (name, password) = match role {
-            Role::Privileged => (self.admin.0.clone(), Some(self.admin.1.clone())),
+            Role::Privileged => (self.admin.0.clone(), self.admin.1.clone()),
             Role::Unprivileged => (format!("guest-{}-{number}", std::process::id()), None),
             Role::Target => (format!("target-{}-{number}", std::process::id()), None),
         };
@@ -70,7 +127,16 @@ impl Backend for MurmurBackend {
         if let Some(password) = password {
             config = config.with_password(password);
         }
-        let (bot, events) = Bot::connect(config).await.expect("connect to the server");
+        if role == Role::Privileged {
+            config = config.with_identity(Identity::from_pem(ADMIN_IDENTITY).expect("the fixture identity"));
+        }
+        let connector = Arc::new(Tapped::new(Arc::new(TcpTlsConnector::from_config(&config))));
+        let (bot, events) = Bot::connect_with(config, connector.clone())
+            .await
+            .expect("connect to the server");
+        self.participants.add(role, &name, connector.last_tap(), bot.clone());
+        // The other bots learn of the newcomer through the server's broadcast; a scenario may use it at once.
+        support::settle().await;
         let state = bot.state();
         let session: SessionId = state.connection().expect("connected").own_session;
         TestBot {
@@ -82,6 +148,10 @@ impl Backend for MurmurBackend {
         }
     }
 
+    async fn transcript(&self, full: bool) -> String {
+        self.participants.render(self.lobby.0, self.music.0, full).await
+    }
+
     fn lobby(&self) -> ChannelId {
         self.lobby
     }
@@ -91,13 +161,16 @@ impl Backend for MurmurBackend {
     }
 }
 
+/// Runs a scenario on Murmur and records or checks its transcript.
 macro_rules! on_murmur {
     ($module:ident: $($name:ident),* $(,)?) => {
         $(
             #[tokio::test]
             #[ignore = "needs a Murmur server, see the module documentation"]
             async fn $name() {
-                $module::$name(&MurmurBackend::from_env().await).await;
+                let backend = MurmurBackend::from_env().await;
+                $module::$name(&backend).await;
+                record::check(stringify!($name), &backend.transcript(false).await);
             }
         )*
     };
@@ -113,7 +186,6 @@ on_murmur!(user:
     self_mute_and_deaf_applied,
     own_comment_applied,
     kick_applied,
-    ban_applied,
     kick_and_ban_denied_without_permission,
 );
 
@@ -122,6 +194,7 @@ on_murmur!(channel:
     create_channel_denied_without_permission,
     create_channel_with_a_taken_name_is_denied,
     temporary_channel_create_moves_the_creator_in,
+    channel_ids_follow_the_highest_stored_id,
     rename_channel_applied,
     rename_to_same_name_is_denied_channel_name,
     channel_edits_denied_without_permission,
@@ -139,3 +212,49 @@ on_murmur!(text:
 );
 
 on_murmur!(blob: user_comment_is_read_inline_fetched_and_empty);
+
+/// The bots of every scenario connect from one address, so a ban removes the whole test host from the server. A raw
+/// `SuperUser` connection made before the scenario lifts it afterwards (an existing connection is not affected by a ban).
+#[tokio::test]
+#[ignore = "needs a Murmur server, see the module documentation"]
+async fn ban_applied() {
+    use mumble_client::mumble_proto::tcp::BanList;
+    use mumble_client::tcp::MessageType;
+
+    let backend = MurmurBackend::from_env().await;
+    let mut raw = backend.raw_superuser().await;
+    user::ban_applied(&backend).await;
+    let lift = BanList {
+        bans: Vec::new(),
+        query: Some(false),
+    };
+    raw.send_raw(MessageType::BanList, &lift).await.expect("lift the ban");
+    // The server answers a ban list update with nothing; a ping round trip shows it was processed.
+    raw.send_ping(1, &mumble_client::ping::PingStats::default())
+        .await
+        .expect("ping");
+    loop {
+        match raw.next_event().await.expect("read") {
+            mumble_client::connection::Event::Message(message)
+                if matches!(*message, mumble_client::message::Message::Ping(_)) =>
+            {
+                break;
+            }
+            mumble_client::connection::Event::Closed => panic!("the server closed the raw connection"),
+            mumble_client::connection::Event::Message(_) => {}
+        }
+    }
+    // The text is taken before the raw connection ends: its departure is not part of the scenario.
+    let text = backend.transcript(false).await;
+    let _ = raw.shutdown().await;
+    record::check("ban_applied", &text);
+}
+
+/// The whole handshake burst of two bots that connect one after the other.
+#[tokio::test]
+#[ignore = "needs a Murmur server, see the module documentation"]
+async fn handshake_burst() {
+    let backend = MurmurBackend::from_env().await;
+    session::handshake_burst(&backend).await;
+    record::check("handshake_burst", &backend.transcript(true).await);
+}

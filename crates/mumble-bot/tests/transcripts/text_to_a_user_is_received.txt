@@ -1,0 +1,7 @@
+## admin1
+UserState session=target1 name="target1" channel=root
+UserState session=target2 name="target2" channel=root
+## target1
+UserState session=target2 name="target2" channel=root
+TextMessage actor=admin1 session=[target1] message="<b>hello</b>"
+## target2

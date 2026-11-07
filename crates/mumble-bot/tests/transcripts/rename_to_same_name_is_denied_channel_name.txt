@@ -1,0 +1,4 @@
+## admin1
+ChannelState channel=same parent=Lobby name="same" temporary=false
+PermissionDenied type=ChannelName
+ChannelRemove channel=same

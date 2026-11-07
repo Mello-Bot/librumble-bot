@@ -1,0 +1,7 @@
+## admin1
+UserState session=target1 name="target1" channel=root
+ChannelState channel=made parent=Lobby name="made" temporary=false
+ChannelRemove channel=made
+## target1
+ChannelState channel=made parent=Lobby name="made" temporary=false
+ChannelRemove channel=made

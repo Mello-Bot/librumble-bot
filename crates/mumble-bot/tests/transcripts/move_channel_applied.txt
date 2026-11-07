@@ -1,0 +1,4 @@
+## admin1
+ChannelState channel=mover parent=Lobby name="mover" temporary=false
+ChannelState channel=mover parent=Music
+ChannelRemove channel=mover

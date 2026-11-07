@@ -1,0 +1,11 @@
+## admin1
+UserState session=target1 name="target1" channel=root
+UserState session=target1 actor=admin1 mute=true
+UserState session=target1 actor=admin1 mute=true deaf=true
+UserState session=target1 actor=admin1 deaf=false
+UserState session=target1 actor=admin1 mute=false deaf=false
+## target1
+UserState session=target1 actor=admin1 mute=true
+UserState session=target1 actor=admin1 mute=true deaf=true
+UserState session=target1 actor=admin1 deaf=false
+UserState session=target1 actor=admin1 mute=false deaf=false

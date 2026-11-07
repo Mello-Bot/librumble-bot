@@ -1,0 +1,9 @@
+## admin1
+UserState session=target1 name="target1" channel=root
+ChannelState channel=rename parent=Lobby name="rename" temporary=false
+ChannelState channel=rename name="renamed"
+ChannelRemove channel=rename
+## target1
+ChannelState channel=rename parent=Lobby name="rename" temporary=false
+ChannelState channel=rename name="renamed"
+ChannelRemove channel=rename

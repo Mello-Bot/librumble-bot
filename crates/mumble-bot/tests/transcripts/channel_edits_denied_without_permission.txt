@@ -1,0 +1,11 @@
+## admin1
+UserState session=guest1 name="guest1" channel=root
+ChannelState channel=guarded parent=Lobby name="guarded" temporary=false
+ChannelRemove channel=guarded
+## guest1
+ChannelState channel=guarded parent=Lobby name="guarded" temporary=false
+PermissionDenied type=Permission permission=1 channel=guarded session=guest1
+PermissionDenied type=Permission permission=1 channel=guarded session=guest1
+PermissionDenied type=Permission permission=1 channel=guarded session=guest1
+PermissionDenied type=Permission permission=1 channel=guarded session=guest1
+ChannelRemove channel=guarded

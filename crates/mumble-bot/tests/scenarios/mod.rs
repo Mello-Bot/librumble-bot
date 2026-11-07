@@ -8,18 +8,25 @@
 
 pub(crate) mod blob;
 pub(crate) mod channel;
+pub(crate) mod record;
+pub(crate) mod session;
 pub(crate) mod text;
 pub(crate) mod user;
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use mumble_bot::bot::Bot;
-use mumble_bot::config::BotConfig;
+use mumble_bot::budget::ConnectionBudget;
+use mumble_bot::config::{BotConfig, ServerAddress};
+use mumble_bot::connect::{ConnectError, Connector, Transport};
 use mumble_bot::event::Events;
 use mumble_bot::ids::{ChannelId, SessionId};
-use mumble_bot_fake::{ConnId, FakeServer, PermissionPolicy, Registration, perm};
+use mumble_bot_fake::{ConnId, FakeServer, PermissionPolicy, Registration};
 
 use crate::support::{FakeConnector, config, settle};
+use record::{Participants, Tapped};
 
 /// A name that no other run, process or scenario of this one uses, for channels a scenario creates.
 pub(crate) fn unique(prefix: &str) -> String {
@@ -69,6 +76,9 @@ impl TestBot {
 pub(crate) trait Backend {
     /// Connects a new bot in `role`.
     async fn bot(&self, role: Role) -> TestBot;
+    /// The transcript text of the bots connected so far (see [`record`]); the handshake burst is part of it when
+    /// `full`.
+    async fn transcript(&self, full: bool) -> String;
     /// An ordinary channel below the root.
     fn lobby(&self) -> ChannelId;
     /// A second ordinary channel below the root.
@@ -79,8 +89,23 @@ pub(crate) trait Backend {
 pub(crate) struct FakeBackend {
     pub(crate) server: FakeServer,
     pub(crate) connector: Arc<FakeConnector>,
+    tapped: Arc<Tapped<SharedConnector>>,
+    participants: Participants,
     counter: std::sync::atomic::AtomicU32,
     privileged: std::sync::atomic::AtomicU32,
+}
+
+/// A [`FakeConnector`] the backend and its recording wrapper share.
+pub(crate) struct SharedConnector(Arc<FakeConnector>);
+
+impl Connector for SharedConnector {
+    fn connect<'a>(
+        &'a self,
+        server: &'a ServerAddress,
+        budget: &'a ConnectionBudget,
+    ) -> Pin<Box<dyn Future<Output = Result<Transport, ConnectError>> + Send + 'a>> {
+        Connector::connect(&*self.0, server, budget)
+    }
 }
 
 /// The password of the registered accounts of the privileged bots.
@@ -92,10 +117,11 @@ const ADMIN_ACCOUNTS: u32 = 16;
 /// The user name the fake's policy grants every permission.
 pub(crate) const ADMIN_PREFIX: &str = "admin";
 
-/// A policy that grants everything to names starting with [`ADMIN_PREFIX`] and the default to the rest.
+/// A policy that grants everything to names starting with [`ADMIN_PREFIX`] and Murmur's default root ACL to the rest.
 pub(crate) fn admin_policy() -> PermissionPolicy {
-    PermissionPolicy::new(|subject, _channel, bit| {
-        subject.name.starts_with(ADMIN_PREFIX) || perm::DEFAULT_GRANT & bit != 0
+    let default = PermissionPolicy::default();
+    PermissionPolicy::new(move |subject, channel, bit| {
+        subject.name.starts_with(ADMIN_PREFIX) || default.allows(subject, channel, bit)
     })
 }
 
@@ -120,9 +146,12 @@ impl FakeBackend {
         }
         let server = tune(builder).build();
         let connector = FakeConnector::new(server.clone());
+        let tapped = Arc::new(Tapped::new(Arc::new(SharedConnector(Arc::clone(&connector)))));
         Self {
             server,
             connector,
+            tapped,
+            participants: Participants::default(),
             counter: std::sync::atomic::AtomicU32::new(0),
             privileged: std::sync::atomic::AtomicU32::new(0),
         }
@@ -130,9 +159,15 @@ impl FakeBackend {
 
     /// Connects a bot with `name` and the configuration `tune` produces from the default one.
     pub(crate) async fn bot_with(&self, name: &str, tune: impl FnOnce(BotConfig) -> BotConfig) -> TestBot {
+        self.bot_as(Role::Target, name, tune).await
+    }
+
+    /// Like [`FakeBackend::bot_with`], counted as a bot of `role` in the transcript.
+    pub(crate) async fn bot_as(&self, role: Role, name: &str, tune: impl FnOnce(BotConfig) -> BotConfig) -> TestBot {
         let mut config = tune(config());
         config.username = name.to_owned();
-        let (bot, events) = Bot::connect_with(config, self.connector.clone()).await.unwrap();
+        let (bot, events) = Bot::connect_with(config, self.tapped.clone()).await.unwrap();
+        self.participants.add(role, name, self.tapped.last_tap(), bot.clone());
         let conn = self.connector.last().unwrap();
         let session = SessionId(self.server.session_of(conn).expect("session of the connection"));
         settle().await;
@@ -157,14 +192,18 @@ impl Backend for FakeBackend {
             );
             let name = format!("{ADMIN_PREFIX}{account}");
             return self
-                .bot_with(&name, |config| config.with_password(ADMIN_PASSWORD))
+                .bot_as(Role::Privileged, &name, |config| config.with_password(ADMIN_PASSWORD))
                 .await;
         }
         let name = match role {
             Role::Unprivileged => format!("guest{number}"),
             _ => format!("target{number}"),
         };
-        self.bot_with(&name, |config| config).await
+        self.bot_as(role, &name, |config| config).await
+    }
+
+    async fn transcript(&self, full: bool) -> String {
+        self.participants.render(1, 2, full).await
     }
 
     fn lobby(&self) -> ChannelId {

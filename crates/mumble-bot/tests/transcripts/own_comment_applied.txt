@@ -1,0 +1,4 @@
+## target1
+UserState session=target1 actor=target1 comment="<b>hello</b>"
+UserState session=target1 actor=target1 comment_hash=<20 bytes>
+UserState session=target1 actor=target1 comment=""

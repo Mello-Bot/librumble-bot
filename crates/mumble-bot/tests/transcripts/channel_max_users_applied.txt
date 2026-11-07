@@ -1,0 +1,5 @@
+## admin1
+ChannelState channel=limited parent=Lobby name="limited" temporary=false
+ChannelState channel=limited max_users=4
+ChannelState channel=limited max_users=0
+ChannelRemove channel=limited

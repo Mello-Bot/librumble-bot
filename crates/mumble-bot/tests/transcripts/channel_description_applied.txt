@@ -1,0 +1,12 @@
+## admin1
+UserState session=target1 name="target1" channel=root
+ChannelState channel=described parent=Lobby name="described" temporary=false
+ChannelState channel=described description="<i>short</i>"
+ChannelState channel=described description_hash=<20 bytes>
+ChannelRemove channel=described
+## target1
+ChannelState channel=described parent=Lobby name="described" temporary=false
+ChannelState channel=described description="<i>short</i>"
+ChannelState channel=described description_hash=<20 bytes>
+ChannelState channel=described description="<p>yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy</p>"
+ChannelRemove channel=described

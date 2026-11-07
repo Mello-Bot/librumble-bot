@@ -1,0 +1,5 @@
+## guest1
+UserState session=target1 name="target1" channel=root
+PermissionDenied type=Permission permission=196608 channel=root session=guest1
+PermissionDenied type=Permission permission=131072 channel=root session=guest1
+## target1

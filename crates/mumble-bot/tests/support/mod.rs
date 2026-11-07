@@ -98,9 +98,22 @@ pub(crate) fn config() -> BotConfig {
     BotConfig::new("mumble.example.org", 64738, "alice").with_connection_budget(ConnectionBudget::unlimited())
 }
 
-/// Lets every runnable task run (and, under paused time, the clock move to the next timer).
+/// How long [`settle`] waits, in milliseconds.
+static SETTLE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Sets how long [`settle`] waits: a real server needs a few network round trips, the fake one clock tick.
+pub(crate) fn set_settle(wait: Duration) {
+    let millis = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+    SETTLE_MS.store(millis, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Lets every runnable task run (and, under paused time, the clock move to the next timer); on a real server it
+/// also gives what the server broadcast time to arrive.
 pub(crate) async fn settle() {
-    sleep(Duration::from_millis(1)).await;
+    sleep(Duration::from_millis(
+        SETTLE_MS.load(std::sync::atomic::Ordering::Relaxed),
+    ))
+    .await;
 }
 
 /// Waits for the next event; fails the test instead of hanging.

@@ -1,0 +1,18 @@
+## admin1
+UserState session=target1 name="target1" channel=root
+ChannelState channel=outer parent=Lobby name="outer" temporary=false
+ChannelState channel=inner parent=outer name="inner" temporary=false
+UserState session=target1 actor=target1 channel=inner
+UserState session=target1 channel=Lobby
+ChannelRemove channel=inner
+ChannelRemove channel=outer
+## target1
+ChannelState channel=outer parent=Lobby name="outer" temporary=false
+ChannelState channel=inner parent=outer name="inner" temporary=false
+PermissionQuery channel=inner permissions=0x8000b0e
+PermissionQuery channel=outer permissions=0x8000b0e
+UserState session=target1 actor=target1 channel=inner
+PermissionQuery channel=Lobby permissions=0x8000b0e
+UserState session=target1 channel=Lobby
+ChannelRemove channel=inner
+ChannelRemove channel=outer

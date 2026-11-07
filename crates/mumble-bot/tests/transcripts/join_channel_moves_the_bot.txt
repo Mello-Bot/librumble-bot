@@ -1,0 +1,3 @@
+## target1
+PermissionQuery channel=Music permissions=0x8000b0e
+UserState session=target1 actor=target1 channel=Music
