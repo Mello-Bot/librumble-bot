@@ -6,6 +6,7 @@
 //! removal leaves an id behind that points at nothing.
 
 use std::collections::{BTreeSet, HashMap};
+use std::fmt;
 use std::sync::Arc;
 
 use mumble_client::handshake::HandshakeOutcome;
@@ -18,6 +19,7 @@ use super::{BlobField, Channel, ConnectionInfo, ServerState, ServerTextLimits, S
 use crate::config::ResourceLimits;
 use crate::event::{ChannelChanges, ChannelField, IncomingText, UserChanges, UserField};
 use crate::ids::{BlobHash, ChannelId, ConnectionSeq, Permissions, SessionId};
+use crate::redact::{Len, opt_len};
 
 /// The deepest channel chain any walk follows.
 const MAX_DEPTH: usize = 1024;
@@ -65,7 +67,7 @@ pub(crate) enum StateError {
 }
 
 /// Why the bot's own session was removed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Kicked {
     /// Who removed the bot.
     pub(crate) actor: Option<SessionId>,
@@ -75,8 +77,20 @@ pub(crate) struct Kicked {
     pub(crate) ban: bool,
 }
 
+impl fmt::Debug for Kicked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Kicked")
+            .field("actor", &self.actor)
+            .field("reason", &opt_len(self.reason.as_ref()))
+            .field("ban", &self.ban)
+            .finish()
+    }
+}
+
 /// One observable change a message caused, in message order.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` prints lengths for user content (kick reasons, texts, blob contents).
+#[derive(Clone, PartialEq)]
 pub(crate) enum Change {
     /// A user appeared.
     UserJoined { user: Arc<User> },
@@ -111,6 +125,57 @@ pub(crate) enum Change {
     /// The content of a blob the server announced only by hash. It is no event: the field keeps its hash, the
     /// actor stores the content in the blob cache.
     BlobReply { hash: BlobHash, content: Arc<[u8]> },
+}
+
+impl fmt::Debug for Change {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UserJoined { user } => f.debug_struct("UserJoined").field("user", user).finish(),
+            Self::UserUpdated {
+                user,
+                previous,
+                changes,
+                actor,
+            } => f
+                .debug_struct("UserUpdated")
+                .field("user", user)
+                .field("previous", previous)
+                .field("changes", changes)
+                .field("actor", actor)
+                .finish(),
+            Self::UserLeft {
+                user,
+                actor,
+                reason,
+                ban,
+            } => f
+                .debug_struct("UserLeft")
+                .field("user", user)
+                .field("actor", actor)
+                .field("reason", &opt_len(reason.as_ref()))
+                .field("ban", ban)
+                .finish(),
+            Self::ChannelCreated { channel } => f.debug_struct("ChannelCreated").field("channel", channel).finish(),
+            Self::ChannelUpdated {
+                channel,
+                previous,
+                changes,
+            } => f
+                .debug_struct("ChannelUpdated")
+                .field("channel", channel)
+                .field("previous", previous)
+                .field("changes", changes)
+                .finish(),
+            Self::ChannelRemoved { channel } => f.debug_struct("ChannelRemoved").field("channel", channel).finish(),
+            Self::Text(text) => f.debug_tuple("Text").field(text).finish(),
+            Self::InfoChanged { info } => f.debug_struct("InfoChanged").field("info", info).finish(),
+            Self::BlobReply { hash, content } => f
+                .debug_struct("BlobReply")
+                .field("hash", hash)
+                .field("content", &Len(content.len()))
+                .finish(),
+        }
+    }
 }
 
 /// The changes of one message.

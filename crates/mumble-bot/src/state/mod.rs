@@ -3,16 +3,20 @@
 mod apply;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::sync::Arc;
 
 pub use mumble_client::limits::{LimitExceeded, ServerTextLimits};
 
 use crate::ids::{BlobHash, ChannelId, ConnectionSeq, Permissions, SessionId};
+use crate::redact::opt_len;
 
 pub(crate) use apply::{Change, Kicked, StateError, StateLimits, StateMut};
 
 /// A comment, texture or channel description as the server announced it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` prints the length of inline content, never the content.
+#[derive(Clone, PartialEq, Eq)]
 pub enum BlobField {
     /// No content.
     Empty,
@@ -20,6 +24,16 @@ pub enum BlobField {
     Inline(Arc<[u8]>),
     /// Only the hash of the content; fetch it on request.
     Hash(BlobHash),
+}
+
+impl fmt::Debug for BlobField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("Empty"),
+            Self::Inline(content) => f.debug_struct("Inline").field("len", &content.len()).finish(),
+            Self::Hash(hash) => f.debug_tuple("Hash").field(hash).finish(),
+        }
+    }
 }
 
 impl BlobField {
@@ -185,7 +199,9 @@ impl ServerVersion {
 }
 
 /// What the bot knows about the server and its own connection.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` prints the length of the welcome text, never the text.
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ConnectionInfo {
     /// The diagnostic counter of this connection.
@@ -206,6 +222,22 @@ pub struct ConnectionInfo {
     pub max_users: Option<u32>,
     /// Whether the server allows recording.
     pub recording_allowed: Option<bool>,
+}
+
+impl fmt::Debug for ConnectionInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionInfo")
+            .field("connection", &self.connection)
+            .field("own_session", &self.own_session)
+            .field("welcome_text", &opt_len(self.welcome_text.as_ref()))
+            .field("max_bandwidth", &self.max_bandwidth)
+            .field("root_permissions", &self.root_permissions)
+            .field("server_version", &self.server_version)
+            .field("text_limits", &self.text_limits)
+            .field("max_users", &self.max_users)
+            .field("recording_allowed", &self.recording_allowed)
+            .finish()
+    }
 }
 
 /// An immutable snapshot of the users and channels of a server.

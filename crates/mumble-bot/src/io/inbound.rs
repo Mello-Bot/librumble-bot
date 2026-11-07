@@ -3,6 +3,7 @@
 //! The reader's messages and the writer's reports share a single channel, so a command's `Written` or `Rejected`
 //! report always reaches the actor before the pong of its barrier ping: the writer enqueues the report before it
 //! writes the barrier, and the reader can only enqueue that pong afterwards.
+use std::fmt;
 use std::sync::Arc;
 
 use mumble_client::limits::{LimitExceeded, OutgoingMessage};
@@ -12,7 +13,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use super::{ReaderEnd, WriterEnd};
 
 /// An item for the actor, from the reader or the writer of the current connection.
-#[derive(Debug)]
+///
+/// `Debug` does not print a server message: it can carry user content.
 pub(crate) enum Inbound {
     /// A message of the server. The permit returns the message's bytes to the budget when it is dropped.
     Message {
@@ -27,6 +29,22 @@ pub(crate) enum Inbound {
     ReaderEnded(ReaderEnd),
     /// The writer ended; nothing follows from it.
     WriterEnded(WriterEnd),
+}
+
+impl fmt::Debug for Inbound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Message { .. } => f.write_str("Message { .. }"),
+            Self::Written { id } => f.debug_struct("Written").field("id", id).finish(),
+            Self::Rejected { id, error } => f
+                .debug_struct("Rejected")
+                .field("id", id)
+                .field("error", error)
+                .finish(),
+            Self::ReaderEnded(end) => f.debug_tuple("ReaderEnded").field(end).finish(),
+            Self::WriterEnded(end) => f.debug_tuple("WriterEnded").field(end).finish(),
+        }
+    }
 }
 
 /// Bounds the bytes of decoded messages that wait for the actor.

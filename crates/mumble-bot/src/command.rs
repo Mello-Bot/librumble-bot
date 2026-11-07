@@ -289,7 +289,9 @@ pub enum CommandError {
 }
 
 /// What a matcher reads from the state when the command is applied.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` prints the lengths of the content, never the content (user content is not logged).
+#[derive(Clone, PartialEq)]
 pub(crate) enum Payload {
     /// The command has no value.
     Unit,
@@ -301,6 +303,18 @@ pub(crate) enum Payload {
     Text(Arc<str>),
     /// The content of a texture.
     Bytes(Bytes),
+}
+
+impl fmt::Debug for Payload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unit => f.write_str("Unit"),
+            Self::User(user) => f.debug_tuple("User").field(user).finish(),
+            Self::Channel(channel) => f.debug_tuple("Channel").field(channel).finish(),
+            Self::Text(text) => f.debug_struct("Text").field("len", &text.len()).finish(),
+            Self::Bytes(bytes) => f.debug_struct("Bytes").field("len", &bytes.len()).finish(),
+        }
+    }
 }
 
 /// The definite answer of one command, before the `Bot` method types it.
@@ -316,7 +330,10 @@ pub(crate) enum Answer {
 pub(crate) type Reply = oneshot::Sender<Result<Answer, CommandError>>;
 
 /// A command the actor accepted, as the `Bot` methods build it.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` prints the variant, the ids and the lengths of every text (messages, comments, descriptions, names and
+/// reasons are user content and never reach a log).
+#[derive(Clone, PartialEq)]
 pub(crate) enum CommandKind {
     MoveUser {
         user: SessionId,
@@ -370,7 +387,9 @@ pub(crate) enum CommandKind {
 }
 
 /// The message a command sends.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` prints the variant only, and the length of a text message's body.
+#[derive(Clone, PartialEq)]
 pub(crate) enum Wire {
     UserState(UserState),
     UserRemove(UserRemove),
@@ -378,6 +397,93 @@ pub(crate) enum Wire {
     ChannelRemove(ChannelRemove),
     TextMessage(TextMessage),
     RequestBlob(RequestBlob),
+}
+
+impl fmt::Debug for CommandKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = |text: &str| text.len();
+        match self {
+            Self::MoveUser { user, channel } => f
+                .debug_struct("MoveUser")
+                .field("user", user)
+                .field("channel", channel)
+                .finish(),
+            Self::SetMute { user, mute } => f
+                .debug_struct("SetMute")
+                .field("user", user)
+                .field("mute", mute)
+                .finish(),
+            Self::SetDeaf { user, deaf } => f
+                .debug_struct("SetDeaf")
+                .field("user", user)
+                .field("deaf", deaf)
+                .finish(),
+            Self::SetSelfMute(value) => f.debug_tuple("SetSelfMute").field(value).finish(),
+            Self::SetSelfDeaf(value) => f.debug_tuple("SetSelfDeaf").field(value).finish(),
+            Self::SetOwnComment(comment) => f.debug_struct("SetOwnComment").field("len", &len(comment)).finish(),
+            Self::RemoveUser { user, reason, ban } => f
+                .debug_struct("RemoveUser")
+                .field("user", user)
+                .field("reason_len", &reason.as_deref().map(len))
+                .field("ban", ban)
+                .finish(),
+            Self::CreateChannel {
+                parent,
+                name,
+                temporary,
+            } => f
+                .debug_struct("CreateChannel")
+                .field("parent", parent)
+                .field("name_len", &len(name))
+                .field("temporary", temporary)
+                .finish(),
+            Self::RenameChannel { channel, name } => f
+                .debug_struct("RenameChannel")
+                .field("channel", channel)
+                .field("name_len", &len(name))
+                .finish(),
+            Self::SetChannelDescription { channel, description } => f
+                .debug_struct("SetChannelDescription")
+                .field("channel", channel)
+                .field("description_len", &len(description))
+                .finish(),
+            Self::MoveChannel { channel, parent } => f
+                .debug_struct("MoveChannel")
+                .field("channel", channel)
+                .field("parent", parent)
+                .finish(),
+            Self::SetChannelMaxUsers { channel, max_users } => f
+                .debug_struct("SetChannelMaxUsers")
+                .field("channel", channel)
+                .field("max_users", max_users)
+                .finish(),
+            Self::RemoveChannel(channel) => f.debug_tuple("RemoveChannel").field(channel).finish(),
+            Self::Text { to, message } => f
+                .debug_struct("Text")
+                .field("to", to)
+                .field("message_len", &len(message))
+                .finish(),
+            Self::UserComment(user) => f.debug_tuple("UserComment").field(user).finish(),
+            Self::UserTexture(user) => f.debug_tuple("UserTexture").field(user).finish(),
+            Self::ChannelDescription(channel) => f.debug_tuple("ChannelDescription").field(channel).finish(),
+        }
+    }
+}
+
+impl fmt::Debug for Wire {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UserState(_) => f.write_str("UserState"),
+            Self::UserRemove(_) => f.write_str("UserRemove"),
+            Self::ChannelState(_) => f.write_str("ChannelState"),
+            Self::ChannelRemove(_) => f.write_str("ChannelRemove"),
+            Self::TextMessage(message) => f
+                .debug_struct("TextMessage")
+                .field("message_len", &message.message.len())
+                .finish(),
+            Self::RequestBlob(_) => f.write_str("RequestBlob"),
+        }
+    }
 }
 
 impl Wire {

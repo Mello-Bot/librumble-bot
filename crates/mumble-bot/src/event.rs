@@ -1,5 +1,6 @@
 //! Events, change sets and incoming texts.
 
+use std::fmt;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +11,7 @@ use tokio::sync::broadcast;
 use crate::command::Denial;
 use crate::connect::ConnectError;
 use crate::ids::{ChannelId, ConnectionSeq, SessionId};
+use crate::redact::opt_len;
 use crate::state::{Channel, ConnectionInfo, ServerState, User};
 use crate::stats::StatsAtomics;
 
@@ -176,7 +178,9 @@ impl ChannelChanges {
 }
 
 /// A text message the bot received.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` prints the length of the body, never the body.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct IncomingText {
     /// The sender, absent for a message the server itself sent.
@@ -191,8 +195,20 @@ pub struct IncomingText {
     pub html: String,
 }
 
+impl fmt::Debug for IncomingText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IncomingText")
+            .field("actor", &self.actor)
+            .field("sessions", &self.sessions)
+            .field("channels", &self.channels)
+            .field("trees", &self.trees)
+            .field("html_len", &self.html.len())
+            .finish()
+    }
+}
+
 /// Why a connection ended.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub enum DisconnectReason {
     /// The server closed the connection (a clean end of stream, or a TLS close without `close_notify`).
@@ -222,7 +238,7 @@ pub enum DisconnectReason {
 ///
 /// An event is broadcast after the snapshot of the batch it belongs to has been published, so every id an event
 /// carries can be resolved through [`Bot::state`](crate::bot::Bot::state).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub enum Event {
     /// A connection attempt started.
@@ -312,6 +328,100 @@ pub enum Event {
     },
     /// The server refused something no pending command accounts for.
     UnattributedDenial(Denial),
+}
+
+impl fmt::Debug for DisconnectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ServerClosed => f.write_str("ServerClosed"),
+            Self::Kicked { actor, reason, ban } => f
+                .debug_struct("Kicked")
+                .field("actor", actor)
+                .field("reason", &opt_len(reason.as_ref()))
+                .field("ban", ban)
+                .finish(),
+            Self::Io(error) => f.debug_tuple("Io").field(error).finish(),
+            Self::Protocol(text) => f.debug_tuple("Protocol").field(text).finish(),
+            Self::LivenessTimeout => f.write_str("LivenessTimeout"),
+            Self::CorrelationLost => f.write_str("CorrelationLost"),
+            Self::Shutdown => f.write_str("Shutdown"),
+        }
+    }
+}
+
+impl fmt::Debug for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connecting { attempt } => f.debug_struct("Connecting").field("attempt", attempt).finish(),
+            Self::ConnectFailed {
+                attempt,
+                error,
+                retry_in,
+            } => f
+                .debug_struct("ConnectFailed")
+                .field("attempt", attempt)
+                .field("error", error)
+                .field("retry_in", retry_in)
+                .finish(),
+            Self::Connected {
+                connection,
+                own,
+                state,
+                welcome_text,
+            } => f
+                .debug_struct("Connected")
+                .field("connection", connection)
+                .field("own", own)
+                .field("state", state)
+                .field("welcome_text", &opt_len(welcome_text.as_ref()))
+                .finish(),
+            Self::Disconnected { connection, reason } => f
+                .debug_struct("Disconnected")
+                .field("connection", connection)
+                .field("reason", reason)
+                .finish(),
+            Self::UserJoined { user } => f.debug_struct("UserJoined").field("user", user).finish(),
+            Self::UserUpdated {
+                user,
+                previous,
+                changes,
+                actor,
+            } => f
+                .debug_struct("UserUpdated")
+                .field("user", user)
+                .field("previous", previous)
+                .field("changes", changes)
+                .field("actor", actor)
+                .finish(),
+            Self::UserLeft {
+                user,
+                actor,
+                reason,
+                ban,
+            } => f
+                .debug_struct("UserLeft")
+                .field("user", user)
+                .field("actor", actor)
+                .field("reason", &opt_len(reason.as_ref()))
+                .field("ban", ban)
+                .finish(),
+            Self::ChannelCreated { channel } => f.debug_struct("ChannelCreated").field("channel", channel).finish(),
+            Self::ChannelUpdated {
+                channel,
+                previous,
+                changes,
+            } => f
+                .debug_struct("ChannelUpdated")
+                .field("channel", channel)
+                .field("previous", previous)
+                .field("changes", changes)
+                .finish(),
+            Self::ChannelRemoved { channel } => f.debug_struct("ChannelRemoved").field("channel", channel).finish(),
+            Self::TextMessage(text) => f.debug_tuple("TextMessage").field(text).finish(),
+            Self::ServerInfoChanged { info } => f.debug_struct("ServerInfoChanged").field("info", info).finish(),
+            Self::UnattributedDenial(denial) => f.debug_tuple("UnattributedDenial").field(denial).finish(),
+        }
+    }
 }
 
 /// An [`Event`] with its position in the bot's event sequence.

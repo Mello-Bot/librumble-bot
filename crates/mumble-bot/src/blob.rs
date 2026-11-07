@@ -10,15 +10,24 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::ids::BlobHash;
+use crate::redact::Len;
 
 /// Stale queue pairs tolerated beyond the number of entries before the queue is rebuilt.
 const COMPACT_SLACK: usize = 16;
 
-#[derive(Debug)]
 struct Entry {
     content: Arc<[u8]>,
     /// The tick of the entry's newest queue pair.
     tick: u64,
+}
+
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Entry")
+            .field("content", &Len(self.content.len()))
+            .field("tick", &self.tick)
+            .finish()
+    }
 }
 
 /// Blob content by hash, bounded by the total number of bytes it holds.

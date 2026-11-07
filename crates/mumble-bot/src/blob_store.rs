@@ -21,6 +21,7 @@ use tracing::{debug, warn};
 
 use crate::config::ServerAddress;
 use crate::ids::BlobHash;
+use crate::redact::Len;
 use crate::stats::StatsAtomics;
 
 /// Jobs the store's queue holds.
@@ -33,7 +34,8 @@ const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The result of a read, sent to the channel the request carried.
-#[derive(Debug)]
+///
+/// `Debug` prints the length of the content, never the content.
 pub(crate) struct BlobRead {
     /// The id the requester gave.
     pub(crate) id: u64,
@@ -41,7 +43,15 @@ pub(crate) struct BlobRead {
     pub(crate) content: Option<Arc<[u8]>>,
 }
 
-#[derive(Debug)]
+impl std::fmt::Debug for BlobRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlobRead")
+            .field("id", &self.id)
+            .field("content", &self.content.as_ref().map(|content| Len(content.len())))
+            .finish()
+    }
+}
+
 enum Job {
     Read {
         id: u64,
@@ -52,6 +62,19 @@ enum Job {
         hash: BlobHash,
         content: Arc<[u8]>,
     },
+}
+
+impl std::fmt::Debug for Job {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read { id, hash, .. } => f.debug_struct("Read").field("id", id).field("hash", hash).finish(),
+            Self::Write { hash, content } => f
+                .debug_struct("Write")
+                .field("hash", hash)
+                .field("content", &Len(content.len()))
+                .finish(),
+        }
+    }
 }
 
 /// The handle of a bot's blob store task; the task ends once every handle is gone and the queue is worked off.

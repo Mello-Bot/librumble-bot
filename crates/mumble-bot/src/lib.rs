@@ -24,3 +24,4 @@ mod blob_store;
 mod correlate;
 mod io;
 mod ratelimit;
+mod redact;
