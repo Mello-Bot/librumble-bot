@@ -30,6 +30,16 @@ pub(crate) struct ChannelRecord {
     pub(crate) description: String,
     pub(crate) description_hash: Option<Vec<u8>>,
     pub(crate) links: BTreeSet<u32>,
+    /// Who created the channel with a `ChannelState` and so holds an ACL on it (`Messages.cpp:1394-1413`).
+    pub(crate) owner: Option<Owner>,
+}
+
+/// The creator of a channel, as Murmur's ACL names it: by registered id (the `admin` group of the channel) or,
+/// for a client that is not registered, by certificate hash (the `$hash` group).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Owner {
+    Registered(u32),
+    Certificate(String),
 }
 
 impl ChannelRecord {
@@ -43,6 +53,7 @@ impl ChannelRecord {
             description: String::new(),
             description_hash: None,
             links: BTreeSet::new(),
+            owner: None,
         }
     }
 

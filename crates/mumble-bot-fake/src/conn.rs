@@ -20,6 +20,7 @@ use tokio::time::{Instant, sleep_until};
 
 use mumble_client::mumble_proto::tcp::reject::RejectType;
 
+use crate::channels;
 use crate::handshake::{self, Verdict};
 use crate::script::{Out, Script, Step};
 use crate::transcript::Entry;
@@ -350,7 +351,8 @@ impl Conn {
     /// `Ping` is echoed (`Server::msgPing`, `Messages.cpp:2127-2156`): the timestamp comes back with the server's
     /// own packet statistics, which are zero here because the fake never sees UDP; the effects posted by earlier
     /// frames of this connection follow the pong (see [`FakeServer::async_effects`]). `UserState` and
-    /// `UserRemove` are the semantics of [`crate::users`]. Every other type is recorded and otherwise ignored.
+    /// `UserRemove` are the semantics of [`crate::users`], `ChannelState` and `ChannelRemove` of
+    /// [`crate::channels`]. Every other type is recorded and otherwise ignored.
     async fn dispatch(&mut self, message: Message) -> Flow {
         match message {
             Message::Ping(ping) => {
@@ -381,6 +383,14 @@ impl Conn {
             }
             Message::UserRemove(msg) => {
                 self.model(|state, ctx, session, _| users::handle_user_remove(state, ctx, session, msg));
+                Flow::Continue
+            }
+            Message::ChannelState(msg) => {
+                self.model(|state, ctx, session, now| channels::handle_channel_state(state, ctx, session, msg, now));
+                Flow::Continue
+            }
+            Message::ChannelRemove(msg) => {
+                self.model(|state, ctx, session, _| channels::handle_channel_remove(state, ctx, session, msg));
                 Flow::Continue
             }
             _ => Flow::Continue,

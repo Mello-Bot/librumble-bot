@@ -134,6 +134,27 @@ pub struct UserInfo {
     pub texture: Vec<u8>,
 }
 
+/// One channel of the world, as a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelInfo {
+    /// The channel id (0 is the root).
+    pub id: u32,
+    /// The parent, `None` for the root.
+    pub parent: Option<u32>,
+    /// The name.
+    pub name: String,
+    /// Removed when it empties.
+    pub temporary: bool,
+    /// The position weight.
+    pub position: i32,
+    /// The user limit, `0` for none.
+    pub max_users: u32,
+    /// The full description the server stores.
+    pub description: String,
+    /// The linked channels, in id order.
+    pub links: Vec<u32>,
+}
+
 /// A registered user, as a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredInfo {
@@ -793,6 +814,26 @@ impl FakeServer {
                 recording: user.recording,
                 comment: user.comment.clone(),
                 texture: user.texture.clone(),
+            })
+            .collect()
+    }
+
+    /// The channels of the world, ordered by id.
+    #[must_use]
+    pub fn channels(&self) -> Vec<ChannelInfo> {
+        self.shared
+            .lock()
+            .channels
+            .iter()
+            .map(|(id, channel)| ChannelInfo {
+                id: *id,
+                parent: channel.parent,
+                name: channel.name.clone(),
+                temporary: channel.temporary,
+                position: channel.position,
+                max_users: channel.max_users,
+                description: channel.description.clone(),
+                links: channel.links.iter().copied().collect(),
             })
             .collect()
     }

@@ -91,7 +91,7 @@ impl Ctx {
         self.deliveries.push((To::AllExcept(session), message.into()));
     }
 
-    fn post(&mut self, effect: Effect) {
+    pub(crate) fn post(&mut self, effect: Effect) {
         self.effects.push(effect);
     }
 
@@ -199,7 +199,7 @@ impl State {
         self.users.get(&session).and_then(|user| user.user_id)
     }
 
-    fn text_limits(&self) -> TextLimits {
+    pub(crate) fn text_limits(&self) -> TextLimits {
         TextLimits {
             allow_html: self.config.allow_html,
             message_length: self.config.message_length,
@@ -224,7 +224,7 @@ impl State {
 }
 
 /// `PERM_DENIED` (`Messages.cpp:60-69`): the permission, the channel, the user who lacks it, to the requester.
-fn deny_permission(ctx: &mut Ctx, requester: u32, who: u32, channel: u32, permission: u32) {
+pub(crate) fn deny_permission(ctx: &mut Ctx, requester: u32, who: u32, channel: u32, permission: u32) {
     ctx.send(
         requester,
         Message::PermissionDenied(proto::PermissionDenied {
@@ -239,7 +239,7 @@ fn deny_permission(ctx: &mut Ctx, requester: u32, who: u32, channel: u32, permis
 
 /// `PERM_DENIED_TYPE` (`Messages.cpp:71-76`) and `PERM_DENIED_FALLBACK` for a client that is new enough not to
 /// need the text.
-fn deny_type(ctx: &mut Ctx, requester: u32, kind: DenyType) {
+pub(crate) fn deny_type(ctx: &mut Ctx, requester: u32, kind: DenyType) {
     ctx.send(
         requester,
         Message::PermissionDenied(proto::PermissionDenied {
@@ -250,7 +250,7 @@ fn deny_type(ctx: &mut Ctx, requester: u32, kind: DenyType) {
 }
 
 /// `PERM_DENIED_HASH` (`Messages.cpp:88-95`).
-fn deny_missing_certificate(ctx: &mut Ctx, requester: u32, user: u32) {
+pub(crate) fn deny_missing_certificate(ctx: &mut Ctx, requester: u32, user: u32) {
     ctx.send(
         requester,
         Message::PermissionDenied(proto::PermissionDenied {
@@ -676,21 +676,15 @@ fn leave_channel(state: &State, ctx: &mut Ctx, channel: u32) {
     }
 }
 
-/// `Server::removeTemporaryChannelIfEmpty` for a channel without children (Murmur does not let a temporary
-/// channel have any): the channel goes and everybody is told. The general removal with its cascade is the channel
-/// model's.
+/// `Server::removeTemporaryChannelIfEmpty` (`Server.cpp:1989-1994`): the removal is deferred, so the channel may
+/// have been refilled or replaced in the meantime; an empty temporary channel is removed like any other
+/// (`Server::removeChannel`, [`crate::channels::remove_channel`]).
 fn remove_temp_if_empty(state: &mut State, ctx: &mut Ctx, channel: u32) {
     let removable = state.channels.get(&channel).is_some_and(|c| c.temporary)
-        && !state.users.values().any(|user| user.channel_id == channel)
-        && !state.channels.values().any(|c| c.parent == Some(channel));
-    if !removable {
-        return;
+        && !state.users.values().any(|user| user.channel_id == channel);
+    if removable {
+        crate::channels::remove_channel(state, ctx, channel);
     }
-    state.channels.remove(&channel);
-    for other in state.channels.values_mut() {
-        other.links.remove(&channel);
-    }
-    ctx.all(Message::ChannelRemove(proto::ChannelRemove { channel_id: channel }));
 }
 
 /// `Server::userEnterChannel` (`Server.cpp:2152-2192`) for a user that is moved.

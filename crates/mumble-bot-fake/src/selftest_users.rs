@@ -28,13 +28,13 @@ use crate::{
 
 static TIMESTAMP: AtomicU64 = AtomicU64::new(1);
 
-struct Peer {
-    id: ConnId,
-    client: Client,
-    session: u32,
+pub(crate) struct Peer {
+    pub(crate) id: ConnId,
+    pub(crate) client: Client,
+    pub(crate) session: u32,
 }
 
-async fn join(server: &FakeServer, name: &str) -> Peer {
+pub(crate) async fn join(server: &FakeServer, name: &str) -> Peer {
     let (id, client, outcome) = login(server, name).await;
     Peer {
         id,
@@ -44,7 +44,7 @@ async fn join(server: &FakeServer, name: &str) -> Peer {
 }
 
 /// Joins `names` in order and lets everybody read what the others' arrivals caused.
-async fn join_all(server: &FakeServer, names: &[&str]) -> Vec<Peer> {
+pub(crate) async fn join_all(server: &FakeServer, names: &[&str]) -> Vec<Peer> {
     let mut peers = Vec::new();
     for name in names {
         peers.push(join(server, name).await);
@@ -56,7 +56,7 @@ async fn join_all(server: &FakeServer, names: &[&str]) -> Vec<Peer> {
 }
 
 /// Sends a `Ping` and returns everything that arrives before its pong.
-async fn window(peer: &mut Peer) -> Vec<Message> {
+pub(crate) async fn window(peer: &mut Peer) -> Vec<Message> {
     let timestamp = TIMESTAMP.fetch_add(1, Ordering::Relaxed);
     peer.client.send_ping(timestamp, &PingStats::default()).await.unwrap();
     let mut out = Vec::new();
@@ -70,7 +70,7 @@ async fn window(peer: &mut Peer) -> Vec<Message> {
 }
 
 /// Sends `message` and returns the window it opens.
-async fn command(peer: &mut Peer, message: proto::UserState) -> Vec<Message> {
+pub(crate) async fn command(peer: &mut Peer, message: proto::UserState) -> Vec<Message> {
     peer.client.send_raw(MessageType::UserState, &message).await.unwrap();
     window(peer).await
 }
@@ -97,11 +97,11 @@ fn show(messages: &[Message]) -> Vec<String> {
 }
 
 /// `admin` holds every permission, everybody else the default ones.
-fn admin_policy() -> PermissionPolicy {
+pub(crate) fn admin_policy() -> PermissionPolicy {
     PermissionPolicy::new(|subject, _, bit| subject.name == "admin" || perm::DEFAULT_GRANT & bit != 0)
 }
 
-fn admin_server() -> FakeServerBuilder {
+pub(crate) fn admin_server() -> FakeServerBuilder {
     FakeServer::builder()
         .channel(1, 0, "lobby")
         .channel(2, 1, "deep")
@@ -119,14 +119,14 @@ fn own_state() -> proto::UserState {
     proto::UserState::default()
 }
 
-fn denial(message: &Message) -> &proto::PermissionDenied {
+pub(crate) fn denial(message: &Message) -> &proto::PermissionDenied {
     match message {
         Message::PermissionDenied(denial) => denial,
         other => panic!("expected a denial, got {other:?}"),
     }
 }
 
-fn user(server: &FakeServer, session: u32) -> crate::UserInfo {
+pub(crate) fn user(server: &FakeServer, session: u32) -> crate::UserInfo {
     server.users().into_iter().find(|u| u.session == session).unwrap()
 }
 
@@ -134,7 +134,7 @@ fn registered(server: &FakeServer, id: u32) -> crate::RegisteredInfo {
     server.registered_users().into_iter().find(|row| row.id == id).unwrap()
 }
 
-async fn login_as(
+pub(crate) async fn login_as(
     server: &FakeServer,
     certificate: Option<&str>,
     name: &str,

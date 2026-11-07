@@ -19,6 +19,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use crate::model::Owner;
 use crate::world::State;
 
 /// The permission bits of `ChanACL::Perm` (the values of `PermissionDenied.permission` and
@@ -160,7 +161,27 @@ impl State {
         if subject.user_id == Some(0) {
             return true;
         }
-        bits(flags).any(|bit| self.policy.allows(subject, channel, bit))
+        bits(flags).any(|bit| self.allows(subject, channel, bit))
+    }
+
+    /// One bit for one subject: the policy, or the ACL the creator of the channel got on it.
+    ///
+    /// `msgChannelState` gives the creator of a channel the `admin` group of the channel (a registered user) or an
+    /// ACL naming its certificate (an unregistered one), applying to that channel only, and for the second form
+    /// allowing `Write | Traverse` (`Messages.cpp:1394-1413`). The group form is granted the same two bits: the
+    /// default root ACL's `admin` rules are in `ChanACL.cpp` and `ServerDB`, which are not among the fetched
+    /// sources, so this is the lower bound.
+    fn allows(&self, subject: &Subject, channel: u32, bit: u32) -> bool {
+        let owner_grant = bit & (perm::WRITE | perm::TRAVERSE) != 0
+            && self
+                .channels
+                .get(&channel)
+                .and_then(|record| record.owner.as_ref())
+                .is_some_and(|owner| match owner {
+                    Owner::Registered(id) => subject.user_id == Some(*id),
+                    Owner::Certificate(hash) => subject.certificate.as_ref() == Some(hash),
+                });
+        owner_grant || self.policy.allows(subject, channel, bit)
     }
 
     /// The bits the user holds in `channel`, as `ServerSync` and `PermissionQuery` carry them.
@@ -169,7 +190,7 @@ impl State {
             return perm::ALL;
         }
         bits(perm::ALL)
-            .filter(|bit| self.policy.allows(subject, channel, *bit))
+            .filter(|bit| self.allows(subject, channel, *bit))
             .fold(0, |granted, bit| granted | bit)
     }
 }
