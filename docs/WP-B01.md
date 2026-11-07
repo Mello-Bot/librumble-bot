@@ -886,3 +886,48 @@ fails on a scratch copy with the port in the key.
   unchanged, so no `cargo deny`.
 - Not verified on Murmur: `udp_voice_is_relayed` and the whole UDP path against a real server (CR2). In particular the nonce behaviour after a long
   UDP outage during playback rests on the fake crypt peer of the tests.
+
+## B16 - raw voice receive
+
+- Built: `voice/receive.rs` (`VoicePacket { sender: SessionId, frame_number, opus: Bytes, is_terminator, context: u32 }` with a `Debug` that prints the
+  audio's length only; `VoicePackets` with `recv`/`try_recv`; the crate-private `RawSink`), `Bot::voice_packets() -> Option<VoicePackets>` (the queue is
+  handed out once, `None` when receive is off or already taken), `ResourceLimits::voice_packet_queue` (default 256, validated like the other queues),
+  `BotStats::voice_packets_received` and `voice_packets_dropped`. The voice task forwards the audio of both paths to the sink: UDP datagrams (decrypted
+  as in B15) and, new, tunnelled packets. The actor now routes `UdpTunnel` messages (it ignored them until B16) to the voice task through a bounded
+  queue of its own (`VoiceLink::Running::tunnel`, capacity of the packet queue, drop and count when full); the task parses them with
+  `decode_tunnel_packet_raw` (no decryption, crypt state and counters untouched; `tunnel_packets_from_others_are_not_decrypted` guards it, as B15 deferred).
+  Without raw receive no tunnel queue exists and the actor queues nothing.
+- Known sessions: the sink holds a `watch::Receiver` of the published `ServerState` snapshots (`Actor::state_tx.subscribe()`) and delivers a packet only when
+  the sender is in the latest snapshot. Consequence, documented on `RawSink::deliver`: a user whose join the actor has not yet published is unknown, so the
+  first packet of a talk spurt that races its `UserJoined` is lost (it needs the server's TCP `UserState` to lose a race against its own UDP voice). A
+  dropped unknown-sender packet is not counted as a drop (it was never wanted); a datagram of an unknown sender still decrypts, so the crypt state stays
+  in step. A consumer that dropped `VoicePackets` is silent (no count, no log).
+- Ordering in the voice task: the datagram arm stays after the pacing arms (command, stop, prime, tick) and the new tunnel arm comes after it, so incoming
+  voice never delays pacing and the UDP pongs that steer the transport are served before tunnelled packets. Not testable under paused time (processing
+  takes no virtual time, so a wrong order shows no delay); it holds by the arm order and the comment on the select.
+- Deviations and choices: the packet's `context` is the raw `u32` of the protocol (0 normal, 1 shout, 2 whisper, 3 channel listener) because the plan names
+  no type; `VoicePackets::try_recv` returns `Option` (empty and closed are not told apart); the tunnel queue shares `voice_packet_queue` so that no second
+  knob exists. Raw receive needs voice on the connection (a usable `CryptSetup`, a server of Mumble 1.5 or later): without it no packet arrives, as no
+  voice session exists (documented on `VoiceReceive::Raw`). `Bot::play`'s doc, stale since B15, now says voice goes over UDP while it works. The fake needed
+  no change: it already relays tunnelled voice to the other users of the channel.
+- Tests: `voice::receive` 6 (known sessions with later joins and leaves, full queue with drop counts and recovery, the packet's fields, pings are no packets,
+  a gone consumer, redacted `Debug`), `voice::receive_tests` 8 on the voice task under paused time (`tunnel_packets_from_others_are_not_decrypted`:
+  plaintext tunnel packet delivered with the crypt counters and the resync request untouched, an encrypted datagram delivered and counted, the same plain
+  packet as a datagram not delivered; `raw_receive_only_for_known_sessions_on_both_paths`, junk and Opus-less tunnel packets, a tunnelled ping is no UDP
+  pong, a consumer that never reads, the task ends with the tunnel, the full tunnel queue counts, no tunnel without raw receive), config limits (zero and
+  oversized `voice_packet_queue`), stats, `tests/voice.rs` 5 (the scenario `raw_receive_over_the_tunnel` on the fake and four bot-level tests: off by
+  default and handed out once, 4 queued and 22 dropped of 26, a later joiner, reconnect), `tests/voice_udp.rs` 1 (`raw_receive_over_a_real_udp_socket`).
+  No test leaves files in `/tmp`.
+- Conformance for CR2, `#[ignore]` in `conformance.rs`: `raw_receive_over_the_tunnel` and `raw_receive_over_udp` (module `scenarios::voice`;
+  `on_murmur_unrecorded!`, no transcript: they add bots whose joins would change the other scenarios' transcripts). With the three B14/B15 voice scenarios
+  CR2 runs: `tunnel_voice_is_relayed`, `stopped_playback_ends_with_a_terminator`, `udp_voice_is_relayed`, `raw_receive_over_the_tunnel`,
+  `raw_receive_over_udp` (the last two are the plan's "receiver bot in `VoiceReceive::Raw`" form of the first and third; the receivers use their own
+  transport setting: `TunnelOnly` for the first, `Auto` for the second, which waits for a UDP pong before the speaker plays). They assert the session
+  numbers against Murmur's (D9).
+- Fail-before (scratch copy, own target directory, script with `set -euo pipefail` and a check that it runs inside the copy, deleted afterwards): decrypting
+  tunnel packets fails 4 tests; no known-session check 2; a full queue not counted 2; UDP audio not delivered 2 (and the real-socket test); the tunnel
+  queue's drops not counted 1; the actor ignoring `UdpTunnel` 4; `Raw` and `Off` swapped in `Bot` 5; a `Debug` that prints the audio 1.
+- Gate: fmt, clippy `-p mumble-bot -p mumble-bot-fake --all-targets -- -D warnings`, rustdoc `-D warnings`, whole `cargo test -p mumble-bot` (378 unit,
+  35 ignored conformance, 18 + 4 + 2 + 54 + 25 + 33 + 32 + 17 + 4 integration/transcripts) and `cargo test -p mumble-bot-fake` (185) green. `Cargo.lock`
+  unchanged, so no `cargo deny`.
+- Not verified on Murmur: the two raw receive scenarios and the sender numbering (CR2). Not done: decoded receive, `forget_sender` (no decoder exists).
