@@ -1020,7 +1020,7 @@ async fn a_full_channel_denies_the_move_unless_the_requester_may_write() {
 #[tokio::test(start_paused = true)]
 async fn moving_out_of_a_temporary_channel_removes_it_by_a_posted_effect() {
     // `userEnterChannel` posts `removeTemporaryChannelIfEmpty` (`Server.cpp:2184-2187`, `:1989-1994`): inside the
-    // window by default, after the next pong with `async_effects`.
+    // window with `async_effects(false)`, after the next pong by default.
     for asynchronous in [false, true] {
         let server = admin_server()
             .channel(5, 0, "temp")
@@ -1540,6 +1540,7 @@ async fn kicking_needs_kick_or_ban_at_the_root_and_a_ban_needs_ban() {
             };
             (perm::DEFAULT_GRANT | extra) & bit != 0
         }))
+        .async_effects(false)
         .build();
     let mut peers = join_all(&server, &["bob", "warden", "jailer", "victim"]).await;
     let w = kick(
@@ -1580,7 +1581,7 @@ async fn kicking_needs_kick_or_ban_at_the_root_and_a_ban_needs_ban() {
     assert_eq!(
         w.len(),
         2,
-        "the kick and the socket close both land inside the window by default"
+        "the kick and the socket close both land inside the window without async effects"
     );
 }
 
@@ -1588,7 +1589,7 @@ async fn kicking_needs_kick_or_ban_at_the_root_and_a_ban_needs_ban() {
 async fn a_kick_reaches_everybody_then_the_close_removes_the_user_without_an_actor() {
     // `sendAll(msg)` then `rejectConnection` (`Messages.cpp:1300-1306`); `connectionClosed` sends the
     // actor-less `UserRemove` to the others (`Server.cpp:1696-1702`).
-    let server = admin_server().build();
+    let server = admin_server().async_effects(false).build();
     let mut peers = join_all(&server, &["admin", "bob", "carol"]).await;
     let remove = proto::UserRemove {
         session: 2,
@@ -1729,7 +1730,7 @@ async fn nobody_can_kick_superuser_and_the_denial_names_the_permission() {
 async fn a_ban_by_address_and_certificate_refuses_the_same_client_afterwards() {
     // `Messages.cpp:1281-1306`; the address ban is checked at accept (`Server.cpp:1454-1462`), the certificate
     // ban after the `Version` (`Server.cpp:1590-1596`).
-    let server = admin_server().build();
+    let server = admin_server().async_effects(false).build();
     let mut admin = {
         let (id, client, outcome) = login_as(&server, None, "admin", None).await.unwrap();
         Peer {
@@ -1971,7 +1972,7 @@ async fn a_before_frame_action_runs_once() {
 
 #[tokio::test(start_paused = true)]
 async fn act_as_drives_a_seeded_user_and_reports_what_it_cannot_do() {
-    let server = admin_server().user(10, "dave", 0).build();
+    let server = admin_server().user(10, "dave", 0).async_effects(false).build();
     let mut peers = join_all(&server, &["admin"]).await;
     // A user without a connection acts like any other: its own state is broadcast, and the limiter does not apply.
     for n in 0..8 {

@@ -112,8 +112,9 @@ mod barrier_markers {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_actor_less_second_removal_of_a_kick_is_placed_by_the_markers() {
-        // Where the fake puts it relative to the barrier is what CR2 compares with Murmur.
+    async fn the_actor_less_second_removal_of_a_kick_follows_the_barrier() {
+        // Murmur handles the socket close after the frames it already read, so the second `UserRemove` falls behind
+        // the barrier of the kick (as the transcript of `kick_applied` recorded from Murmur shows).
         let backend = FakeBackend::new();
         user::kick_applied(&backend).await;
         let text = backend.transcript(false).await;
@@ -129,6 +130,10 @@ mod barrier_markers {
         assert!(
             removals[0] < barrier,
             "the kick's own echo is inside its window: {text}"
+        );
+        assert!(
+            barrier < removals[1],
+            "the socket close is handled after the barrier: {text}"
         );
     }
 

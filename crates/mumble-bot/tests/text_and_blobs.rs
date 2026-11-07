@@ -495,6 +495,8 @@ async fn w9_blob_of_departed_user_is_target_gone() {
                 }),
             )
             .unwrap();
+        // The socket close is handled after the next pong; here the user has to be gone before the request.
+        server.flush_effects();
     });
     let outcome = backend_admin.bot.user_comment(SessionId(7)).await.unwrap();
     assert_eq!(outcome, Outcome::NoEffect(NoEffectReason::TargetGone));

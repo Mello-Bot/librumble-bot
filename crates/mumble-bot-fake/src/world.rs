@@ -393,7 +393,7 @@ impl Default for FakeServerBuilder {
             )]),
             policy: PermissionPolicy::default(),
             read_only: false,
-            async_effects: false,
+            async_effects: true,
         }
     }
 }
@@ -532,7 +532,8 @@ impl FakeServerBuilder {
     }
 
     /// Whether effects Murmur posts to its event loop arrive after the next pong of the connection whose frame
-    /// posted them instead of right after the frame; see [`FakeServer::async_effects`].
+    /// posted them (the default, as on the server) instead of right after the frame; see
+    /// [`FakeServer::async_effects`].
     #[must_use]
     pub fn async_effects(mut self, asynchronous: bool) -> Self {
         self.async_effects = asynchronous;
@@ -990,7 +991,8 @@ impl FakeServer {
     /// Whether effects Murmur posts to its event loop (the socket close after a kick, which removes the user and
     /// broadcasts the actor-less `UserRemove`; the removal of an emptied temporary channel) arrive after the next
     /// pong of the connection whose frame posted them, as when the command and its barrier reach Murmur in one
-    /// read. With `false` (the default) they run right after the frame, inside the window of the command.
+    /// read, which is what the server does (the recorded transcripts have them after the command's barrier). With
+    /// `false` they run right after the frame, inside the window of the command.
     ///
     /// An effect caused by a connection that closes runs at once. [`FakeServer::flush_effects`] runs what is
     /// queued when no pong is coming.
