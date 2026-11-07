@@ -1,15 +1,25 @@
 ## admin1
 ChannelState channel=idsa parent=Lobby name="idsa" temporary=false
+-- barrier
 ChannelState channel=idsb parent=Lobby name="idsb" temporary=false
+-- barrier
 ChannelRemove channel=idsa
+-- barrier
 ChannelState channel=idsc parent=Lobby name="idsc" temporary=false
+-- barrier
 ChannelRemove channel=idsc
+-- barrier
 ChannelState channel=idsc parent=Lobby name="idsd" temporary=false
+-- barrier
 ChannelState channel=idst parent=Lobby name="idst" temporary=true
 PermissionQuery channel=idst permissions=0x8000fff
 PermissionQuery channel=Lobby permissions=0x8000fff
 UserState session=admin1 channel=idst
+-- barrier
 UserState session=admin1 actor=admin1 channel=Lobby
+-- barrier
 ChannelRemove channel=idst
 ChannelRemove channel=idsc
+-- barrier
 ChannelRemove channel=idsb
+-- barrier

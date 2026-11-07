@@ -78,7 +78,7 @@ mod barrier_markers {
 
     use super::*;
     use scenarios::Role;
-    use scenarios::record::{BARRIER, comparable, without_barriers};
+    use scenarios::record::BARRIER;
 
     fn section<'a>(text: &'a str, label: &str) -> Vec<&'a str> {
         text.lines()
@@ -114,7 +114,7 @@ mod barrier_markers {
     #[tokio::test(start_paused = true)]
     async fn the_actor_less_second_removal_of_a_kick_follows_the_barrier() {
         // Murmur handles the socket close after the frames it already read, so the second `UserRemove` falls behind
-        // the barrier of the kick (as the transcript of `kick_applied` recorded from Murmur shows).
+        // the barrier of the kick; the recorded transcript of `kick_applied` says so too.
         let backend = FakeBackend::new();
         user::kick_applied(&backend).await;
         let text = backend.transcript(false).await;
@@ -135,22 +135,5 @@ mod barrier_markers {
             barrier < removals[1],
             "the socket close is handled after the barrier: {text}"
         );
-    }
-
-    #[test]
-    fn a_transcript_without_markers_is_compared_without_the_markers_of_the_run() {
-        let run = format!("## a\nx\n{BARRIER}\ny\n{BARRIER}\n");
-        assert_eq!(comparable("## a\nx\ny\n", &run), "## a\nx\ny\n");
-        assert_eq!(without_barriers(&run), "## a\nx\ny\n");
-    }
-
-    #[test]
-    fn a_transcript_with_markers_is_compared_with_them() {
-        let committed = format!("## a\nx\n{BARRIER}\ny\n");
-        let same = format!("## a\nx\n{BARRIER}\ny\n");
-        assert_eq!(comparable(&committed, &same), committed);
-        // The message `y` moved in front of the barrier: no longer equal.
-        let moved = format!("## a\nx\ny\n{BARRIER}\n");
-        assert_ne!(comparable(&committed, &moved), committed);
     }
 }

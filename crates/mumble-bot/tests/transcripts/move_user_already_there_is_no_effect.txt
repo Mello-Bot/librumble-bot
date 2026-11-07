@@ -1,3 +1,4 @@
 ## admin1
 UserState session=target1 name="target1" channel=root
+-- barrier
 ## target1

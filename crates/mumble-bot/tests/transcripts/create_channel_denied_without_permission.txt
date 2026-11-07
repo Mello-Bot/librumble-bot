@@ -1,2 +1,3 @@
 ## guest1
 PermissionDenied type=Permission permission=64 channel=Lobby session=guest1
+-- barrier

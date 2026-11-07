@@ -8,10 +8,6 @@
 //! which after it; keepalive pings are left out because their number follows the clock. A run against Murmur writes
 //! the text to `tests/transcripts/<scenario>.txt` (`MUMBLE_BOT_RECORD=1`); every run against the fake compares its
 //! text with that file, so a divergence of the fake from Murmur fails a test that runs on every build.
-//!
-//! The transcripts recorded before the barrier markers existed have none. [`check`] recognises such a file and
-//! compares the text without its markers, until the next recording against Murmur (CR2) brings the markers in; from
-//! then on the placement of every message relative to the barrier is compared too.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "test code")]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -411,27 +407,6 @@ pub(crate) fn path(scenario: &str) -> PathBuf {
         .join(format!("{scenario}.txt"))
 }
 
-/// The text without its barrier lines.
-pub(crate) fn without_barriers(text: &str) -> String {
-    text.lines()
-        .filter(|line| *line != BARRIER)
-        .fold(String::new(), |mut out, line| {
-            out.push_str(line);
-            out.push('\n');
-            out
-        })
-}
-
-/// What `text` has to equal to match the committed transcript: the text itself, or, for a transcript recorded
-/// before the barrier markers existed (it has none), the text without its markers.
-pub(crate) fn comparable(committed: &str, text: &str) -> String {
-    if committed.lines().any(|line| line == BARRIER) {
-        text.to_owned()
-    } else {
-        without_barriers(text)
-    }
-}
-
 /// Writes the transcript when `MUMBLE_BOT_RECORD` is set, otherwise compares `text` with the committed one.
 pub(crate) fn check(scenario: &str, text: &str) {
     let file = path(scenario);
@@ -442,10 +417,9 @@ pub(crate) fn check(scenario: &str, text: &str) {
     }
     let committed = std::fs::read_to_string(&file)
         .unwrap_or_else(|error| panic!("no committed transcript {}: {error}", file.display()));
-    let expected = comparable(&committed, text);
     assert!(
-        expected == committed,
-        "the transcript of {scenario} differs from the one recorded from Murmur ({})\n--- recorded from Murmur\n{committed}--- this run\n{expected}",
+        text == committed,
+        "the transcript of {scenario} differs from the one recorded from Murmur ({})\n--- recorded from Murmur\n{committed}--- this run\n{text}",
         file.display()
     );
 }

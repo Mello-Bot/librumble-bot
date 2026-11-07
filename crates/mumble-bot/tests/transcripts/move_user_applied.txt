@@ -1,6 +1,7 @@
 ## admin1
 UserState session=target1 name="target1" channel=root
 UserState session=target1 actor=admin1 channel=Music
+-- barrier
 ## target1
 PermissionQuery channel=Music permissions=0x8000b0e
 UserState session=target1 actor=admin1 channel=Music

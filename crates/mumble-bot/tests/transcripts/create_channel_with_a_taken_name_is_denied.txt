@@ -1,4 +1,7 @@
 ## admin1
 ChannelState channel=twin parent=Lobby name="twin" temporary=false
+-- barrier
 PermissionDenied type=ChannelName
+-- barrier
 ChannelRemove channel=twin
+-- barrier

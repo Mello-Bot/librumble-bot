@@ -3,5 +3,7 @@ ChannelState channel=temp parent=Lobby name="temp" temporary=true
 PermissionQuery channel=temp permissions=0x8000fff
 PermissionQuery channel=Lobby permissions=0x8000fff
 UserState session=admin1 channel=temp
+-- barrier
 UserState session=admin1 actor=admin1 channel=Lobby
+-- barrier
 ChannelRemove channel=temp
