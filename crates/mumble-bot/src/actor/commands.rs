@@ -43,6 +43,9 @@ struct Queued {
 #[derive(Debug)]
 struct Parked {
     id: u64,
+    /// The hash whose file is being read: the content is cached under it, whatever the field holds when the read
+    /// returns.
+    hash: BlobHash,
     kind: CommandKind,
     reply: Reply,
 }
@@ -162,8 +165,8 @@ impl Actor {
                     return Some((kind, reply));
                 };
                 let id = live.next_read_id();
-                if store.try_read(id, hash, live.blob_sender()) {
-                    live.lanes.parked.push(Parked { id, kind, reply });
+                if store.try_read(id, hash.clone(), live.blob_sender()) {
+                    live.lanes.parked.push(Parked { id, hash, kind, reply });
                     None
                 } else {
                     // A full queue is a miss.
@@ -189,27 +192,44 @@ impl Actor {
         })
     }
 
-    /// The blob store answered a read: the parked command is answered from the file, or goes to the server on a
-    /// miss.
+    /// The blob store answered a read. The content is cached under the hash that was read. The command is then
+    /// routed against the state as it is now: answered from the content when the field still holds that hash,
+    /// sent to the server on a miss, and routed again from scratch when the field changed while the file was read.
     pub(super) fn blob_read(&mut self, live: &mut Live, read: BlobRead) {
         let Some(position) = live.lanes.parked.iter().position(|parked| parked.id == read.id) else {
             return;
         };
-        let Parked { kind, reply, .. } = live.lanes.parked.swap_remove(position);
+        let Parked { hash, kind, reply, .. } = live.lanes.parked.swap_remove(position);
         if reply.is_closed() {
             debug!(?kind, "blob command cancelled while its file was read");
             return;
         }
-        let hash = kind.blob_field(&self.state).and_then(|field| field.hash().cloned());
-        if let (Some(content), Some(hash)) = (read.content, hash) {
-            self.blobs.insert(hash, Arc::clone(&content));
-            let answer = match kind.check_present(&self.state) {
-                Ok(()) => Outcome::Applied(kind.blob_payload(&content)),
-                Err(_) => Outcome::NoEffect(NoEffectReason::TargetGone),
-            };
-            let _ = reply.send(Ok(Answer::Outcome(answer)));
-        } else {
-            // A miss, or a field that no longer holds a hash: ask the server, which answers either way.
+        let content = read.content;
+        if let Some(content) = &content {
+            self.blobs.insert(hash.clone(), Arc::clone(content));
+        }
+        let still_requested = kind
+            .blob_field(&self.state)
+            .and_then(|field| field.hash().cloned())
+            .is_some_and(|current| current == hash);
+        if still_requested {
+            if let Some(content) = content {
+                let answer = match kind.check_present(&self.state) {
+                    Ok(()) => Outcome::Applied(kind.blob_payload(&content)),
+                    Err(_) => Outcome::NoEffect(NoEffectReason::TargetGone),
+                };
+                let _ = reply.send(Ok(Answer::Outcome(answer)));
+            } else {
+                // A miss: ask the server, which answers either way.
+                let wire = kind.wire(live.own);
+                self.enqueue(live, wire, kind, reply);
+            }
+            return;
+        }
+        // The field changed while the file was read: what was read answers another blob.
+        if kind.check_present(&self.state).is_err() {
+            let _ = reply.send(Ok(Answer::Outcome(Outcome::NoEffect(NoEffectReason::TargetGone))));
+        } else if let Some((kind, reply)) = self.route_blob(live, kind, reply) {
             let wire = kind.wire(live.own);
             self.enqueue(live, wire, kind, reply);
         }
@@ -652,6 +672,61 @@ mod tests {
         let mut again = comment_of_bob(&mut actor, &mut live);
         assert_eq!(text_of(again.try_recv().unwrap().unwrap()), "from disk");
         assert!(live.lanes.parked.is_empty(), "no second read");
+    }
+
+    #[tokio::test]
+    async fn a_read_is_cached_and_answered_under_the_hash_it_read() {
+        let dir = scratch_dir("hash-changed");
+        let (mut actor, config) = actor_with_store(&dir);
+        let old = [0x61; 20];
+        let new = [0x62; 20];
+        actor_knowing_bob(&mut actor, None, Some(&old));
+        let (control, mut writer) = mpsc::channel(8);
+        let mut live = Live::detached(&config, SessionId(1), control);
+        let mut answers = comment_of_bob(&mut actor, &mut live);
+        let id = live.lanes.parked[0].id;
+        // Bob changes his comment while the file of the old hash is read.
+        actor
+            .state
+            .apply(&Message::UserState(ProtoUserState {
+                session: Some(BOB.0),
+                comment_hash: Some(new.to_vec()),
+                ..ProtoUserState::default()
+            }))
+            .unwrap();
+        actor.blob_read(
+            &mut live,
+            BlobRead {
+                id,
+                content: Some(Arc::from(&b"old comment"[..])),
+            },
+        );
+        assert_eq!(
+            actor.blobs.get(&BlobHash::new(&new)),
+            None,
+            "the new hash is not given the old content"
+        );
+        assert!(
+            actor.blobs.get(&BlobHash::new(&old)).is_some(),
+            "the old content is cached under its own hash"
+        );
+        assert!(
+            answers.try_recv().is_err(),
+            "the old content does not answer the new comment"
+        );
+        assert_eq!(
+            live.lanes.parked.len(),
+            1,
+            "the command is routed again and waits for the new file"
+        );
+        // The new file is missing: the server is asked.
+        let id = live.lanes.parked[0].id;
+        actor.blob_read(&mut live, BlobRead { id, content: None });
+        actor.dispatch(&mut live);
+        let WriterJob::Command { message, .. } = writer.try_recv().unwrap() else {
+            panic!("not a command");
+        };
+        assert!(matches!(*message, Wire::RequestBlob(_)));
     }
 
     #[tokio::test]
