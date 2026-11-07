@@ -94,9 +94,9 @@ mod barrier_markers {
         let admin = backend.bot(Role::Privileged).await;
         // Several keepalive pings go out and come back before the command.
         tokio::time::sleep(Duration::from_secs(17)).await;
-        admin.bot.set_self_mute(true).await.unwrap();
+        let _ = admin.bot.set_self_mute(true).await.unwrap();
         tokio::time::sleep(Duration::from_secs(17)).await;
-        admin.bot.set_self_mute(false).await.unwrap();
+        let _ = admin.bot.set_self_mute(false).await.unwrap();
         let text = backend.transcript(false).await;
         let lines = section(&text, "admin1");
         assert_eq!(
