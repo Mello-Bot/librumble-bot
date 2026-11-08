@@ -544,6 +544,36 @@ async fn texts_are_not_starved_by_blob_misses() {
     );
 }
 
+/// A burst larger than the actor's batch of requests is answered in full: the request that follows the last one of a
+/// batch stays queued for the next round instead of being dropped (which answers its caller `Terminated`). The
+/// comment of the bot itself is empty, so each command is answered at once without a lane or the server.
+#[tokio::test(start_paused = true)]
+async fn a_burst_over_the_request_batch_is_answered_in_full() {
+    for burst in [1_usize, 63, 64, 65, 128, 129, 200] {
+        let backend = FakeBackend::new();
+        let admin = backend.bot(Role::Privileged).await;
+        let calls: Vec<_> = (0..burst)
+            .map(|_| {
+                let bot = admin.bot.clone();
+                let own = admin.session;
+                tokio::spawn(async move { bot.user_comment(own).await })
+            })
+            .collect();
+        for (index, call) in calls.into_iter().enumerate() {
+            let outcome = timeout(Duration::from_secs(10), call)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_or_else(|error| panic!("request {index} of {burst} failed: {error:?}"));
+            assert_eq!(
+                outcome,
+                Outcome::NoEffect(NoEffectReason::Empty),
+                "request {index} of {burst}"
+            );
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn w9_blob_of_departed_user_is_target_gone() {
     let backend = with_blobs();
