@@ -292,7 +292,10 @@ fn applied_payload(matcher: &Matcher, state: &StateMut) -> Option<Payload> {
         CommandKind::MoveUser { user: session, .. }
         | CommandKind::SetMute { user: session, .. }
         | CommandKind::SetDeaf { user: session, .. } => user(*session),
-        CommandKind::SetSelfMute(_) | CommandKind::SetSelfDeaf(_) | CommandKind::SetOwnComment(_) => user(matcher.own),
+        CommandKind::JoinChannel(_)
+        | CommandKind::SetSelfMute(_)
+        | CommandKind::SetSelfDeaf(_)
+        | CommandKind::SetOwnComment(_) => user(matcher.own),
         CommandKind::CreateChannel { .. } => matcher.created.and_then(channel),
         CommandKind::RenameChannel { channel: id, .. }
         | CommandKind::SetChannelDescription { channel: id, .. }
@@ -310,6 +313,8 @@ fn applied_payload(matcher: &Matcher, state: &StateMut) -> Option<Payload> {
 
 fn recipient_present(to: Recipient, state: &StateMut) -> bool {
     match to {
+        // Resolved at acceptance, so a window never holds it.
+        Recipient::CurrentChannel => false,
         Recipient::User(session) => state.user(session).is_some(),
         Recipient::Channel(channel) | Recipient::Tree(channel) => state.channel(channel).is_some(),
     }
@@ -341,7 +346,9 @@ pub(crate) fn diagnose(kind: &CommandKind, state: &StateMut) -> NoEffectReason {
         CommandKind::SetSelfMute(_) | CommandKind::SetSelfDeaf(_) | CommandKind::SetOwnComment(_) => {
             NoEffectReason::Unexplained
         }
-        CommandKind::CreateChannel { parent: channel, .. }
+        // `JoinChannel` is resolved at acceptance, so a window never holds it.
+        CommandKind::JoinChannel(channel)
+        | CommandKind::CreateChannel { parent: channel, .. }
         | CommandKind::RenameChannel { channel, .. }
         | CommandKind::SetChannelDescription { channel, .. }
         | CommandKind::SetChannelMaxUsers { channel, .. }

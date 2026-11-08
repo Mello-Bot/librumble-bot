@@ -252,12 +252,14 @@ impl Bot {
 
     /// Moves the bot into `channel`; see [`Bot::move_user`].
     ///
+    /// The bot's own session is resolved when the actor accepts the command, against the connection that accepts
+    /// it: a command that waited across a reconnect never moves the session number of the connection before.
+    ///
     /// # Errors
     ///
     /// [`CommandError::NotConnected`] while the bot is not connected, otherwise as [`Bot::move_user`].
     pub async fn join_channel(&self, channel: ChannelId) -> CommandResult<Arc<User>> {
-        let own = self.own_session()?;
-        self.move_user(own, channel).await
+        self.user_command(CommandKind::JoinChannel(channel)).await
     }
 
     /// Mutes or unmutes `user` (the administrative flag, not the user's own).
@@ -365,26 +367,17 @@ impl Bot {
     /// Sends `html` to one target.
     ///
     /// One target per call: the server drops a message with several targets entirely when it denies one.
-    /// [`TextTarget::CurrentChannel`] is the channel the bot's latest snapshot shows it in. The server does not
+    /// [`TextTarget::CurrentChannel`] is the channel the bot is in on the connection that accepts the command: the
+    /// actor resolves it from its state, not the handle from a snapshot. The server does not
     /// echo a text to its sender, so delivery is never claimed: [`TextOutcome::NotRefused`] means no denial
     /// came back and the target still exists, which also holds for a text the server dropped silently (rate
     /// limit, filtering). Texts go through the rate-limited lane, so a burst is delayed, not dropped. Splitting a
     /// long message is the caller's job: a text above the server's limits is refused locally
     /// ([`CommandError::Rejected`]), an empty one is [`CommandError::InvalidArgument`].
     pub async fn send_text(&self, target: TextTarget, html: String) -> Result<TextOutcome, CommandError> {
-        let current = match target {
-            TextTarget::CurrentChannel => {
-                self.own_session()?;
-                self.state()
-                    .own_user()
-                    .map(|user| user.channel)
-                    .ok_or(CommandError::NotConnected)?
-            }
-            _ => ChannelId(0),
-        };
         let result = self
             .send_answer(CommandKind::Text {
-                to: target.resolve(current),
+                to: target.recipient(),
                 message: html,
             })
             .await
@@ -506,14 +499,6 @@ impl Bot {
             Err(_) => OutcomeKind::Failed,
         };
         self.shared.stats.count_outcome(kind);
-    }
-
-    fn own_session(&self) -> Result<SessionId, CommandError> {
-        match self.status() {
-            ConnectionStatus::Connected { own, .. } => Ok(own),
-            ConnectionStatus::Stopped => Err(CommandError::Terminated),
-            _ => Err(CommandError::NotConnected),
-        }
     }
 
     // ---- voice ----------------------------------------------------------------------------------------------
@@ -689,5 +674,105 @@ mod tests {
         assert!(text.contains("music"), "{text}");
         bot.shutdown().await;
         assert_eq!(bot.status(), ConnectionStatus::Stopped);
+    }
+
+    /// A handle whose requests arrive on the returned receiver, with no actor behind it. The status says the bot
+    /// is connected as session 1, a number that a later connection can give to somebody else.
+    fn handle_without_actor() -> (Bot, mpsc::Receiver<Request>) {
+        let (requests, request_rx) = mpsc::channel(4);
+        let (_status, status_rx) = watch::channel(ConnectionStatus::Connected {
+            connection: ConnectionSeq::new(1),
+            own: SessionId(1),
+        });
+        let (_state, state_rx) = watch::channel(Arc::new(ServerState::disconnected(0)));
+        let (events, _) = broadcast::channel(1);
+        let bot = Bot {
+            shared: Arc::new(Shared {
+                label: "test".into(),
+                requests,
+                status: status_rx,
+                state: state_rx,
+                events: events.downgrade(),
+                stats: Arc::default(),
+                voice_packets: Mutex::new(None),
+            }),
+        };
+        (bot, request_rx)
+    }
+
+    /// The kind of the one command a call hands to the actor; the call is answered `Terminated`.
+    async fn sent_kind<F: Future>(call: F, requests: &mut mpsc::Receiver<Request>) -> CommandKind {
+        let mut call = std::pin::pin!(call);
+        let request = tokio::select! {
+            _ = &mut call => panic!("the call ended before it sent a command"),
+            request = requests.recv() => request,
+        };
+        let Some(Request::Command { kind, reply }) = request else {
+            panic!("no command was sent");
+        };
+        // The reply sender is dropped, so the call ends; it has nothing more to say.
+        drop(reply);
+        call.await;
+        kind
+    }
+
+    #[tokio::test]
+    async fn join_channel_carries_no_session() {
+        let (bot, mut requests) = handle_without_actor();
+        let kind = sent_kind(bot.join_channel(ChannelId(3)), &mut requests).await;
+        assert_eq!(kind, CommandKind::JoinChannel(ChannelId(3)));
+    }
+
+    #[tokio::test]
+    async fn the_handle_does_not_decide_on_connectivity_for_join_channel() {
+        // Only the actor knows whether a connection accepts the command, so a status that is not `Connected` does
+        // not make the handle refuse it.
+        let (requests, mut request_rx) = mpsc::channel(4);
+        let (_status, status_rx) = watch::channel(ConnectionStatus::Connecting { attempt: 2 });
+        let (_state, state_rx) = watch::channel(Arc::new(ServerState::disconnected(0)));
+        let (events, _) = broadcast::channel(1);
+        let bot = Bot {
+            shared: Arc::new(Shared {
+                label: "test".into(),
+                requests,
+                status: status_rx,
+                state: state_rx,
+                events: events.downgrade(),
+                stats: Arc::default(),
+                voice_packets: Mutex::new(None),
+            }),
+        };
+        let kind = sent_kind(bot.join_channel(ChannelId(3)), &mut request_rx).await;
+        assert_eq!(kind, CommandKind::JoinChannel(ChannelId(3)));
+    }
+
+    #[tokio::test]
+    async fn send_text_to_the_current_channel_sends_the_target_unresolved() {
+        let (bot, mut requests) = handle_without_actor();
+        let kind = sent_kind(bot.send_text(TextTarget::CurrentChannel, "hi".into()), &mut requests).await;
+        assert_eq!(
+            kind,
+            CommandKind::Text {
+                to: crate::command::Recipient::CurrentChannel,
+                message: "hi".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn send_text_to_a_fixed_target_is_resolved_by_the_handle_alone() {
+        let (bot, mut requests) = handle_without_actor();
+        let kind = sent_kind(
+            bot.send_text(TextTarget::Channel(ChannelId(7)), "hi".into()),
+            &mut requests,
+        )
+        .await;
+        assert_eq!(
+            kind,
+            CommandKind::Text {
+                to: crate::command::Recipient::Channel(ChannelId(7)),
+                message: "hi".into()
+            }
+        );
     }
 }

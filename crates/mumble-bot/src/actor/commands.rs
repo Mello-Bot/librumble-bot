@@ -116,6 +116,14 @@ impl Actor {
             let _ = reply.send(Err(CommandError::Terminated));
             return;
         }
+        let kind = match kind.resolve(&self.state, live.own) {
+            Ok(kind) => kind,
+            Err(error) => {
+                debug!(%error, "command refused locally");
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
         let wire = match self.admit(live, &kind) {
             Ok(wire) => wire,
             Err(error) => {
@@ -531,7 +539,7 @@ mod tests {
     use mumble_client::handshake::HandshakeOutcome;
     use mumble_client::mumble_proto::tcp::{ChannelState, UserState as ProtoUserState};
 
-    use crate::ids::ConnectionSeq;
+    use crate::ids::{ChannelId, ConnectionSeq};
     use crate::state::{StateLimits, StateMut};
 
     const BOB: SessionId = SessionId(2);
@@ -805,5 +813,127 @@ mod tests {
         let _second = comment_of_bob(&mut actor, &mut live);
         let mut third = comment_of_bob(&mut actor, &mut live);
         assert_eq!(third.try_recv().unwrap().unwrap_err(), CommandError::QueueFull);
+    }
+
+    // ---- resolution against the accepting connection -------------------------------------------------------
+
+    const NEW_OWN: SessionId = SessionId(5);
+
+    /// The state of a reconnected bot: it is session 5 in channel 4, and session 1 (the bot's number on the
+    /// connection before) belongs to bob in the root.
+    fn actor_after_reconnect(actor: &mut Actor) {
+        let outcome = HandshakeOutcome {
+            session: NEW_OWN.0,
+            ..HandshakeOutcome::default()
+        };
+        let limits = StateLimits {
+            max_users: 10,
+            max_channels: 10,
+        };
+        let mut state = StateMut::from_handshake(&outcome, ConnectionSeq::new(2), limits).unwrap();
+        let mut feed = |message: Message| state.apply(&message).unwrap();
+        for (id, name) in [(0, "root"), (4, "lounge")] {
+            feed(Message::ChannelState(ChannelState {
+                channel_id: Some(id),
+                name: Some(name.into()),
+                ..ChannelState::default()
+            }));
+        }
+        for (session, name, channel) in [(1, "bob", 0), (NEW_OWN.0, "alice", 4)] {
+            feed(Message::UserState(ProtoUserState {
+                session: Some(session),
+                name: Some(name.into()),
+                channel_id: Some(channel),
+                ..ProtoUserState::default()
+            }));
+        }
+        actor.state = state;
+    }
+
+    fn accept_kind(actor: &mut Actor, live: &mut Live, kind: CommandKind) -> Answers {
+        let (reply, answers) = oneshot::channel();
+        actor.accept(live, kind, reply);
+        answers
+    }
+
+    fn written(writer: &mut mpsc::Receiver<WriterJob>) -> Wire {
+        let WriterJob::Command { message, .. } = writer.try_recv().unwrap() else {
+            panic!("not a command");
+        };
+        *message
+    }
+
+    #[tokio::test]
+    async fn join_channel_moves_the_own_session_of_the_accepting_connection() {
+        let (mut actor, config) = actor_with(BotConfig::new("mumble.example.org", 64738, "alice"));
+        actor_after_reconnect(&mut actor);
+        let (control, mut writer) = mpsc::channel(8);
+        let mut live = Live::detached(&config, NEW_OWN, control);
+        let answers = accept_kind(&mut actor, &mut live, CommandKind::JoinChannel(ChannelId(0)));
+        actor.dispatch(&mut live);
+        let Wire::UserState(message) = written(&mut writer) else {
+            panic!("not a user state");
+        };
+        assert_eq!(message.session, Some(NEW_OWN.0), "the bot moves, not bob");
+        assert_eq!(message.channel_id, Some(0));
+        assert_eq!(live.bound.in_flight(), 1, "a move of the bot is rate limited");
+        drop(answers);
+    }
+
+    #[tokio::test]
+    async fn join_channel_of_an_unknown_channel_is_refused_locally() {
+        let (mut actor, config) = actor_with(BotConfig::new("mumble.example.org", 64738, "alice"));
+        actor_after_reconnect(&mut actor);
+        let (control, mut writer) = mpsc::channel(8);
+        let mut live = Live::detached(&config, NEW_OWN, control);
+        let mut answers = accept_kind(&mut actor, &mut live, CommandKind::JoinChannel(ChannelId(77)));
+        assert_eq!(
+            answers.try_recv().unwrap().unwrap_err(),
+            CommandError::ChannelNotPresent(ChannelId(77))
+        );
+        actor.dispatch(&mut live);
+        assert!(writer.try_recv().is_err());
+    }
+
+    fn text_to_current(actor: &mut Actor, live: &mut Live) -> Answers {
+        let kind = CommandKind::Text {
+            to: crate::command::TextTarget::CurrentChannel.recipient(),
+            message: "hello".into(),
+        };
+        accept_kind(actor, live, kind)
+    }
+
+    #[tokio::test]
+    async fn a_text_to_the_current_channel_goes_to_the_channel_of_the_accepting_connections_own_session() {
+        let (mut actor, config) = actor_with(BotConfig::new("mumble.example.org", 64738, "alice"));
+        actor_after_reconnect(&mut actor);
+        let (control, mut writer) = mpsc::channel(8);
+        let mut live = Live::detached(&config, NEW_OWN, control);
+        let answers = text_to_current(&mut actor, &mut live);
+        actor.dispatch(&mut live);
+        let Wire::TextMessage(message) = written(&mut writer) else {
+            panic!("not a text");
+        };
+        assert_eq!(
+            message.channel_id,
+            [4],
+            "the lounge, where session 5 is; bob's root is not it"
+        );
+        assert!(message.session.is_empty() && message.tree_id.is_empty());
+        drop(answers);
+    }
+
+    #[tokio::test]
+    async fn a_text_to_the_current_channel_without_an_own_user_is_not_connected() {
+        let (mut actor, config) = actor_with(BotConfig::new("mumble.example.org", 64738, "alice"));
+        actor_after_reconnect(&mut actor);
+        let (control, mut writer) = mpsc::channel(8);
+        // The connection's own session is not in the state (the state of another connection is held).
+        let mut live = Live::detached(&config, SessionId(9), control);
+        let mut answers = text_to_current(&mut actor, &mut live);
+        assert_eq!(answers.try_recv().unwrap().unwrap_err(), CommandError::NotConnected);
+        actor.dispatch(&mut live);
+        assert!(writer.try_recv().is_err());
+        assert!(live.lanes.is_empty());
     }
 }

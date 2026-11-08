@@ -224,10 +224,11 @@ pub enum TextTarget {
 }
 
 impl TextTarget {
-    /// Replaces [`TextTarget::CurrentChannel`] with the bot's channel.
-    pub(crate) fn resolve(self, current: ChannelId) -> Recipient {
+    /// The recipient of the target; [`TextTarget::CurrentChannel`] stays unresolved until the actor accepts the
+    /// command ([`CommandKind::resolve`]).
+    pub(crate) fn recipient(self) -> Recipient {
         match self {
-            Self::CurrentChannel => Recipient::Channel(current),
+            Self::CurrentChannel => Recipient::CurrentChannel,
             Self::User(session) => Recipient::User(session),
             Self::Channel(channel) => Recipient::Channel(channel),
             Self::Tree(channel) => Recipient::Tree(channel),
@@ -235,9 +236,11 @@ impl TextTarget {
     }
 }
 
-/// A resolved text target.
+/// The recipient of a text command. `CurrentChannel` is the handle's unresolved form: the actor replaces it with
+/// the bot's channel on the accepting connection, so nothing past acceptance sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Recipient {
+    CurrentChannel,
     User(SessionId),
     Channel(ChannelId),
     Tree(ChannelId),
@@ -335,6 +338,9 @@ pub(crate) type Reply = oneshot::Sender<Result<Answer, CommandError>>;
 /// reasons are user content and never reach a log).
 #[derive(Clone, PartialEq)]
 pub(crate) enum CommandKind {
+    /// Moves the bot itself. The handle names no session: the actor resolves it to a [`CommandKind::MoveUser`] of
+    /// the accepting connection's own session ([`CommandKind::resolve`]).
+    JoinChannel(ChannelId),
     MoveUser {
         user: SessionId,
         channel: ChannelId,
@@ -403,6 +409,7 @@ impl fmt::Debug for CommandKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let len = |text: &str| text.len();
         match self {
+            Self::JoinChannel(channel) => f.debug_tuple("JoinChannel").field(channel).finish(),
             Self::MoveUser { user, channel } => f
                 .debug_struct("MoveUser")
                 .field("user", user)
@@ -501,6 +508,32 @@ impl Wire {
 }
 
 impl CommandKind {
+    /// Replaces what the handle leaves open with what the accepting connection knows: `JoinChannel` becomes a
+    /// move of `own`, and a text to [`Recipient::CurrentChannel`] goes to the channel `own` is in.
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::NotConnected`] when a text to the current channel finds no own user in the state.
+    pub(crate) fn resolve(self, state: &StateMut, own: SessionId) -> Result<Self, CommandError> {
+        match self {
+            Self::JoinChannel(channel) => Ok(Self::MoveUser { user: own, channel }),
+            Self::Text {
+                to: Recipient::CurrentChannel,
+                message,
+            } => {
+                let channel = state
+                    .user(own)
+                    .map(|user| user.channel)
+                    .ok_or(CommandError::NotConnected)?;
+                Ok(Self::Text {
+                    to: Recipient::Channel(channel),
+                    message,
+                })
+            }
+            other => Ok(other),
+        }
+    }
+
     /// Refuses an argument the server would drop silently.
     pub(crate) fn validate(&self) -> Result<(), InvalidArgument> {
         match self {
@@ -539,13 +572,15 @@ impl CommandKind {
             Self::UserComment(user) | Self::UserTexture(user) => (Some(*user), [None, None]),
             Self::SetSelfMute(_) | Self::SetSelfDeaf(_) | Self::SetOwnComment(_) => (None, [None, None]),
             Self::CreateChannel { parent, .. } => (None, [Some(*parent), None]),
-            Self::RenameChannel { channel, .. }
+            Self::JoinChannel(channel)
+            | Self::RenameChannel { channel, .. }
             | Self::SetChannelDescription { channel, .. }
             | Self::SetChannelMaxUsers { channel, .. }
             | Self::RemoveChannel(channel)
             | Self::ChannelDescription(channel) => (None, [Some(*channel), None]),
             Self::MoveChannel { channel, parent } => (None, [Some(*channel), Some(*parent)]),
             Self::Text { to, .. } => match *to {
+                Recipient::CurrentChannel => (None, [None, None]),
                 Recipient::User(user) => (Some(user), [None, None]),
                 Recipient::Channel(channel) | Recipient::Tree(channel) => (None, [Some(channel), None]),
             },
@@ -573,7 +608,8 @@ impl CommandKind {
     pub(crate) fn is_limited(&self, own: SessionId) -> bool {
         match self {
             Self::MoveUser { user, .. } | Self::SetMute { user, .. } | Self::SetDeaf { user, .. } => *user == own,
-            Self::SetSelfMute(_)
+            Self::JoinChannel(_)
+            | Self::SetSelfMute(_)
             | Self::SetSelfDeaf(_)
             | Self::SetOwnComment(_)
             | Self::CreateChannel { .. }
@@ -602,6 +638,10 @@ impl CommandKind {
             ..ChannelState::default()
         };
         match self {
+            Self::JoinChannel(channel) => Wire::UserState(UserState {
+                channel_id: Some(channel.0),
+                ..user_state(own)
+            }),
             Self::MoveUser { user, channel } => Wire::UserState(UserState {
                 channel_id: Some(channel.0),
                 ..user_state(*user)
@@ -665,6 +705,8 @@ impl CommandKind {
                     ..TextMessage::default()
                 };
                 match *to {
+                    // Resolved at acceptance; a message without a recipient is dropped by the server.
+                    Recipient::CurrentChannel => {}
                     Recipient::User(user) => text.session.push(user.0),
                     Recipient::Channel(channel) => text.channel_id.push(channel.0),
                     Recipient::Tree(channel) => text.tree_id.push(channel.0),
@@ -995,19 +1037,18 @@ mod tests {
     }
 
     #[test]
-    fn current_channel_resolves_to_the_given_channel() {
-        let current = ChannelId(8);
-        assert_eq!(TextTarget::CurrentChannel.resolve(current), Recipient::Channel(current));
+    fn text_targets_map_to_recipients_and_the_current_channel_stays_open() {
+        assert_eq!(TextTarget::CurrentChannel.recipient(), Recipient::CurrentChannel);
         assert_eq!(
-            TextTarget::User(SessionId(2)).resolve(current),
+            TextTarget::User(SessionId(2)).recipient(),
             Recipient::User(SessionId(2))
         );
         assert_eq!(
-            TextTarget::Channel(ChannelId(3)).resolve(current),
+            TextTarget::Channel(ChannelId(3)).recipient(),
             Recipient::Channel(ChannelId(3))
         );
         assert_eq!(
-            TextTarget::Tree(ChannelId(3)).resolve(current),
+            TextTarget::Tree(ChannelId(3)).recipient(),
             Recipient::Tree(ChannelId(3))
         );
     }
@@ -1211,5 +1252,120 @@ mod tests {
         assert!(long.check_limits(&limits).is_err());
         let short = CommandKind::SetOwnComment("hi".into()).wire(OWN);
         assert!(short.check_limits(&limits).is_ok());
+    }
+
+    // ---- resolution at acceptance --------------------------------------------------------------------------
+
+    /// A state with the root and channel 4, the bot (session 5) in channel 4, and session 1 in the root.
+    fn state_of_session_five() -> StateMut {
+        use mumble_client::message::Message;
+        use mumble_client::mumble_proto::tcp::{ChannelState, UserState};
+
+        let outcome = HandshakeOutcome {
+            session: 5,
+            ..HandshakeOutcome::default()
+        };
+        let limits = StateLimits {
+            max_users: 10,
+            max_channels: 10,
+        };
+        let mut state = StateMut::from_handshake(&outcome, ConnectionSeq::new(2), limits).unwrap();
+        for (id, name) in [(0, "root"), (4, "lounge")] {
+            state
+                .apply(&Message::ChannelState(ChannelState {
+                    channel_id: Some(id),
+                    name: Some(name.into()),
+                    ..ChannelState::default()
+                }))
+                .unwrap();
+        }
+        for (session, name, channel) in [(1, "bob", 0), (5, "alice", 4)] {
+            state
+                .apply(&Message::UserState(UserState {
+                    session: Some(session),
+                    name: Some(name.into()),
+                    channel_id: Some(channel),
+                    ..UserState::default()
+                }))
+                .unwrap();
+        }
+        state
+    }
+
+    #[test]
+    fn join_channel_resolves_to_a_move_of_the_given_own_session() {
+        let state = state_of_session_five();
+        let resolved = CommandKind::JoinChannel(ChannelId(0))
+            .resolve(&state, SessionId(5))
+            .unwrap();
+        assert_eq!(
+            resolved,
+            CommandKind::MoveUser {
+                user: SessionId(5),
+                channel: ChannelId(0)
+            }
+        );
+        // Whatever session the state names first, the own session of the accepting connection is the one moved.
+        let other = CommandKind::JoinChannel(ChannelId(0))
+            .resolve(&state, SessionId(1))
+            .unwrap();
+        assert_eq!(
+            other,
+            CommandKind::MoveUser {
+                user: SessionId(1),
+                channel: ChannelId(0)
+            }
+        );
+    }
+
+    #[test]
+    fn the_current_channel_is_the_one_the_given_own_session_is_in() {
+        let state = state_of_session_five();
+        let text = |to| CommandKind::Text {
+            to,
+            message: "hi".into(),
+        };
+        assert_eq!(
+            text(Recipient::CurrentChannel).resolve(&state, SessionId(5)).unwrap(),
+            text(Recipient::Channel(ChannelId(4)))
+        );
+        // Session 1 is in the root: the answer follows the session, not a remembered channel.
+        assert_eq!(
+            text(Recipient::CurrentChannel).resolve(&state, SessionId(1)).unwrap(),
+            text(Recipient::Channel(ChannelId(0)))
+        );
+        // A session the state does not know is not connected.
+        assert_eq!(
+            text(Recipient::CurrentChannel).resolve(&state, SessionId(9)),
+            Err(CommandError::NotConnected)
+        );
+    }
+
+    #[test]
+    fn resolution_leaves_every_other_command_alone() {
+        let state = state_of_session_five();
+        let others = [
+            CommandKind::SetSelfMute(true),
+            CommandKind::Text {
+                to: Recipient::Channel(ChannelId(4)),
+                message: "hi".into(),
+            },
+            CommandKind::MoveUser {
+                user: SessionId(1),
+                channel: ChannelId(4),
+            },
+        ];
+        for kind in others {
+            assert_eq!(kind.clone().resolve(&state, SessionId(5)), Ok(kind));
+        }
+    }
+
+    #[test]
+    fn join_channel_is_limited_and_sends_a_move_of_own() {
+        assert!(CommandKind::JoinChannel(ChannelId(0)).is_limited(SessionId(5)));
+        let Wire::UserState(m) = CommandKind::JoinChannel(ChannelId(3)).wire(SessionId(5)) else {
+            panic!("not a user state");
+        };
+        assert_eq!((m.session, m.channel_id), (Some(5), Some(3)));
     }
 }
