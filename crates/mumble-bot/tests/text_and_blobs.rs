@@ -477,6 +477,106 @@ async fn an_evicted_blob_is_requested_again() {
     assert_eq!(blob_requests(&backend, &admin), 3, "and the third read is cached again");
 }
 
+/// Texts queued with a lane full of blob misses are all written before the backlog of blob requests, not after it.
+/// The bot has no blob cache and no blob directory, so every comment is a request to the server.
+#[tokio::test(start_paused = true)]
+async fn texts_are_not_starved_by_blob_misses() {
+    // More than the window of 32, and with the texts fewer than the 64 requests the actor takes in one burst.
+    const BLOBS: u32 = 50;
+    const FIRST: u32 = 100;
+    let backend = FakeBackend::with(|builder| {
+        let mut builder = builder.max_users(BLOBS * 2 + 10);
+        for number in 0..BLOBS {
+            builder = builder
+                .user(FIRST + number, format!("user{number}"), 1)
+                .user_comment(FIRST + number, &format!("<p>{}{number}</p>", "x".repeat(300)));
+        }
+        builder
+    });
+    let admin = backend
+        .bot_with("admin0", |mut config| {
+            config.limits.blob_cache_bytes = 0;
+            config.with_password(scenarios::ADMIN_PASSWORD)
+        })
+        .await;
+    let blobs: Vec<_> = (0..BLOBS)
+        .map(|number| {
+            let bot = admin.bot.clone();
+            tokio::spawn(async move { bot.user_comment(SessionId(FIRST + number)).await })
+        })
+        .collect();
+    let texts: Vec<_> = (0..3)
+        .map(|number| {
+            let bot = admin.bot.clone();
+            tokio::spawn(async move {
+                bot.send_text(TextTarget::User(SessionId(FIRST)), format!("text {number}"))
+                    .await
+            })
+        })
+        .collect();
+    for text in texts {
+        let outcome = timeout(Duration::from_secs(10), text).await.unwrap().unwrap().unwrap();
+        assert_eq!(outcome, TextOutcome::NotRefused);
+    }
+    for blob in blobs {
+        blob.await.unwrap().unwrap().applied().unwrap();
+    }
+    let received = backend.server.received_messages(admin.conn.unwrap());
+    let texts: Vec<usize> = received
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| matches!(message, Message::TextMessage(_)))
+        .map(|(index, _)| index)
+        .collect();
+    let last_blob = received
+        .iter()
+        .rposition(|message| matches!(message, Message::RequestBlob(_)))
+        .expect("blobs were requested");
+    assert_eq!(
+        received
+            .iter()
+            .filter(|message| matches!(message, Message::RequestBlob(_)))
+            .count(),
+        BLOBS as usize,
+        "every comment was a miss"
+    );
+    assert_eq!(texts.len(), 3, "every text was written");
+    assert!(
+        texts.iter().all(|index| *index < last_blob),
+        "every text ({texts:?}) was written before the last blob request (message {last_blob})"
+    );
+}
+
+/// A burst larger than the actor's batch of requests is answered in full: the request that follows the last one of a
+/// batch stays queued for the next round instead of being dropped (which answers its caller `Terminated`). The
+/// comment of the bot itself is empty, so each command is answered at once without a lane or the server.
+#[tokio::test(start_paused = true)]
+async fn a_burst_over_the_request_batch_is_answered_in_full() {
+    for burst in [1_usize, 63, 64, 65, 128, 129, 200] {
+        let backend = FakeBackend::new();
+        let admin = backend.bot(Role::Privileged).await;
+        let calls: Vec<_> = (0..burst)
+            .map(|_| {
+                let bot = admin.bot.clone();
+                let own = admin.session;
+                tokio::spawn(async move { bot.user_comment(own).await })
+            })
+            .collect();
+        for (index, call) in calls.into_iter().enumerate() {
+            let outcome = timeout(Duration::from_secs(10), call)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_or_else(|error| panic!("request {index} of {burst} failed: {error:?}"));
+            assert_eq!(
+                outcome,
+                Outcome::NoEffect(NoEffectReason::Empty),
+                "request {index} of {burst}"
+            );
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn w9_blob_of_departed_user_is_target_gone() {
     let backend = with_blobs();

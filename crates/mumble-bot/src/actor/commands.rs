@@ -8,6 +8,14 @@
 //! bucket never overflows. There is no order between the lanes; within a lane commands are written in the order
 //! they were accepted.
 //!
+//! The limited lane is dispatched first, so that it is never behind the unlimited lane for a free slot, and the
+//! unlimited lane then stops short of the window by as many slots as the limited lane can use at once (the commands
+//! it holds, at most the bucket's burst and at most all but one slot). Without that a lane of blob requests refills
+//! every slot a pong frees before the limited lane is looked at, and texts would wait until the blob requests ran
+//! out. A limited command that arrives when the window is already full of unlimited commands waits for the answers
+//! that free its slots, one window at most, and not for the backlog of the unlimited lane; the commands of its group
+//! that did not find room wait for the answer of the first part of the group, which is one more window.
+//!
 //! The actor only ever `try_send`s to the writer. A full control lane leaves the command at the head of its lane
 //! and the next event (a pong frees a slot) dispatches again.
 //!
@@ -25,7 +33,7 @@ use tracing::{debug, error};
 use super::Actor;
 use super::live::Live;
 use crate::blob_store::BlobRead;
-use crate::command::{Answer, CommandError, CommandKind, Matcher, NoEffectReason, Outcome, Reply, Wire};
+use crate::command::{Answer, CommandError, CommandKind, Matcher, NoEffectReason, Outcome, Reply, Requested, Wire};
 use crate::correlate::InFlight;
 use crate::ids::BlobHash;
 use crate::io::WriterJob;
@@ -111,11 +119,19 @@ enum Step {
 
 impl Actor {
     /// Checks a command and queues it, or answers it at once with the reason it cannot be sent.
-    pub(super) fn accept(&mut self, live: &mut Live, kind: CommandKind, reply: Reply) {
+    pub(super) fn accept(&mut self, live: &mut Live, requested: impl Into<Requested>, reply: Reply) {
         if live.closing.is_some() {
             let _ = reply.send(Err(CommandError::Terminated));
             return;
         }
+        let kind = match requested.into().resolve(&self.state, live.own) {
+            Ok(kind) => kind,
+            Err(error) => {
+                debug!(%error, "command refused locally");
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
         let wire = match self.admit(live, &kind) {
             Ok(wire) => wire,
             Err(error) => {
@@ -246,15 +262,20 @@ impl Actor {
         Ok(wire)
     }
 
-    /// Writes what the lanes and the limiter allow.
+    /// Writes what the lanes and the limiter allow: the limited lane first, then the unlimited lane up to the
+    /// window less the slots the limited lane keeps.
     pub(super) fn dispatch(&mut self, live: &mut Live) {
+        self.dispatch_limited(live);
         let max_in_flight = self.config.limits.max_in_flight;
-        while live.fifo.len() < max_in_flight {
+        // A window of one slot has nothing to keep: the unlimited lane would never be sent. The limited lane is
+        // paced by the bucket, so it does not shut the other lane out either.
+        let burst = usize::try_from(self.config.rate_limit.burst).unwrap_or(usize::MAX);
+        let kept = live.lanes.limited.len().min(burst).min(max_in_flight.saturating_sub(1));
+        while live.fifo.len() < max_in_flight - kept {
             if !matches!(self.send_head(live, false), Step::Sent) {
                 break;
             }
         }
-        self.dispatch_limited(live);
     }
 
     /// Sends one group of the limited lane when the bucket bound allows it and arms the wake-up otherwise.
@@ -531,7 +552,7 @@ mod tests {
     use mumble_client::handshake::HandshakeOutcome;
     use mumble_client::mumble_proto::tcp::{ChannelState, UserState as ProtoUserState};
 
-    use crate::ids::ConnectionSeq;
+    use crate::ids::{ChannelId, ConnectionSeq};
     use crate::state::{StateLimits, StateMut};
 
     const BOB: SessionId = SessionId(2);
@@ -805,5 +826,322 @@ mod tests {
         let _second = comment_of_bob(&mut actor, &mut live);
         let mut third = comment_of_bob(&mut actor, &mut live);
         assert_eq!(third.try_recv().unwrap().unwrap_err(), CommandError::QueueFull);
+    }
+
+    // ---- resolution against the accepting connection -------------------------------------------------------
+
+    const NEW_OWN: SessionId = SessionId(5);
+
+    /// The state of a reconnected bot: it is session 5 in channel 4, and session 1 (the bot's number on the
+    /// connection before) belongs to bob in the root.
+    fn actor_after_reconnect(actor: &mut Actor) {
+        let outcome = HandshakeOutcome {
+            session: NEW_OWN.0,
+            ..HandshakeOutcome::default()
+        };
+        let limits = StateLimits {
+            max_users: 10,
+            max_channels: 10,
+        };
+        let mut state = StateMut::from_handshake(&outcome, ConnectionSeq::new(2), limits).unwrap();
+        let mut feed = |message: Message| state.apply(&message).unwrap();
+        for (id, name) in [(0, "root"), (4, "lounge")] {
+            feed(Message::ChannelState(ChannelState {
+                channel_id: Some(id),
+                name: Some(name.into()),
+                ..ChannelState::default()
+            }));
+        }
+        for (session, name, channel) in [(1, "bob", 0), (NEW_OWN.0, "alice", 4)] {
+            feed(Message::UserState(ProtoUserState {
+                session: Some(session),
+                name: Some(name.into()),
+                channel_id: Some(channel),
+                ..ProtoUserState::default()
+            }));
+        }
+        actor.state = state;
+    }
+
+    fn accept_kind(actor: &mut Actor, live: &mut Live, kind: impl Into<Requested>) -> Answers {
+        let (reply, answers) = oneshot::channel();
+        actor.accept(live, kind, reply);
+        answers
+    }
+
+    fn written(writer: &mut mpsc::Receiver<WriterJob>) -> Wire {
+        let WriterJob::Command { message, .. } = writer.try_recv().unwrap() else {
+            panic!("not a command");
+        };
+        *message
+    }
+
+    #[tokio::test]
+    async fn join_channel_moves_the_own_session_of_the_accepting_connection() {
+        let (mut actor, config) = actor_with(BotConfig::new("mumble.example.org", 64738, "alice"));
+        actor_after_reconnect(&mut actor);
+        let (control, mut writer) = mpsc::channel(8);
+        let mut live = Live::detached(&config, NEW_OWN, control);
+        let answers = accept_kind(&mut actor, &mut live, Requested::JoinChannel(ChannelId(0)));
+        actor.dispatch(&mut live);
+        let Wire::UserState(message) = written(&mut writer) else {
+            panic!("not a user state");
+        };
+        assert_eq!(message.session, Some(NEW_OWN.0), "the bot moves, not bob");
+        assert_eq!(message.channel_id, Some(0));
+        assert_eq!(live.bound.in_flight(), 1, "a move of the bot is rate limited");
+        drop(answers);
+    }
+
+    #[tokio::test]
+    async fn join_channel_of_an_unknown_channel_is_refused_locally() {
+        let (mut actor, config) = actor_with(BotConfig::new("mumble.example.org", 64738, "alice"));
+        actor_after_reconnect(&mut actor);
+        let (control, mut writer) = mpsc::channel(8);
+        let mut live = Live::detached(&config, NEW_OWN, control);
+        let mut answers = accept_kind(&mut actor, &mut live, Requested::JoinChannel(ChannelId(77)));
+        assert_eq!(
+            answers.try_recv().unwrap().unwrap_err(),
+            CommandError::ChannelNotPresent(ChannelId(77))
+        );
+        actor.dispatch(&mut live);
+        assert!(writer.try_recv().is_err());
+    }
+
+    fn text_to_current(actor: &mut Actor, live: &mut Live) -> Answers {
+        accept_kind(actor, live, Requested::TextToCurrentChannel("hello".into()))
+    }
+
+    #[tokio::test]
+    async fn a_text_to_the_current_channel_goes_to_the_channel_of_the_accepting_connections_own_session() {
+        let (mut actor, config) = actor_with(BotConfig::new("mumble.example.org", 64738, "alice"));
+        actor_after_reconnect(&mut actor);
+        let (control, mut writer) = mpsc::channel(8);
+        let mut live = Live::detached(&config, NEW_OWN, control);
+        let answers = text_to_current(&mut actor, &mut live);
+        actor.dispatch(&mut live);
+        let Wire::TextMessage(message) = written(&mut writer) else {
+            panic!("not a text");
+        };
+        assert_eq!(
+            message.channel_id,
+            [4],
+            "the lounge, where session 5 is; bob's root is not it"
+        );
+        assert!(message.session.is_empty() && message.tree_id.is_empty());
+        drop(answers);
+    }
+
+    #[tokio::test]
+    async fn a_text_to_the_current_channel_without_an_own_user_is_not_connected() {
+        let (mut actor, config) = actor_with(BotConfig::new("mumble.example.org", 64738, "alice"));
+        actor_after_reconnect(&mut actor);
+        let (control, mut writer) = mpsc::channel(8);
+        // The connection's own session is not in the state (the state of another connection is held).
+        let mut live = Live::detached(&config, SessionId(9), control);
+        let mut answers = text_to_current(&mut actor, &mut live);
+        assert_eq!(answers.try_recv().unwrap().unwrap_err(), CommandError::NotConnected);
+        actor.dispatch(&mut live);
+        assert!(writer.try_recv().is_err());
+        assert!(live.lanes.is_empty());
+    }
+
+    // ---- the limited lane against a lane of blob requests --------------------------------------------------
+
+    /// A bot with a window of `max_in_flight` commands and a bucket of `burst` that knows `bob` holding an announced
+    /// comment, so that every `comment_of_bob` is a blob request on the unlimited lane (no store, nothing cached).
+    fn window_of(max_in_flight: usize, burst: u32) -> (Actor, Live, Written) {
+        let limits = ResourceLimits {
+            max_in_flight,
+            ..ResourceLimits::default()
+        };
+        let config = BotConfig::new("mumble.example.org", 64738, "alice")
+            .with_limits(limits)
+            .with_rate_limit(RateLimitConfig {
+                burst,
+                ..RateLimitConfig::default()
+            });
+        let (mut actor, config) = actor_with(config);
+        actor_knowing_bob(&mut actor, None, Some(&[0x77; 20]));
+        let (control, writer) = mpsc::channel(64);
+        let live = Live::detached(&config, SessionId(1), control);
+        (
+            actor,
+            live,
+            Written {
+                writer,
+                pending: VecDeque::new(),
+            },
+        )
+    }
+
+    /// What the writer received, with the barriers of the commands still waiting for their pong.
+    struct Written {
+        writer: mpsc::Receiver<WriterJob>,
+        pending: VecDeque<u64>,
+    }
+
+    impl Written {
+        /// The kinds of the commands written since the last call, in order of writing.
+        fn written(&mut self) -> Vec<&'static str> {
+            let mut kinds = Vec::new();
+            while let Ok(WriterJob::Command { message, barrier }) = self.writer.try_recv() {
+                self.pending.push_back(barrier);
+                kinds.push(match *message {
+                    Wire::RequestBlob(_) => "blob",
+                    Wire::UserState(_) => "user",
+                    _ => "other",
+                });
+            }
+            kinds
+        }
+
+        /// Answers the oldest command in flight, as the server's pong does.
+        fn pong(&mut self, live: &mut Live) {
+            let barrier = self.pending.pop_front().unwrap();
+            let crate::correlate::PongResult::Closed(closed) = live.fifo.on_pong(barrier, Instant::now()) else {
+                panic!("no window closed");
+            };
+            if closed.limited {
+                live.bound.on_pong(Instant::now());
+            }
+        }
+    }
+
+    fn blobs(actor: &mut Actor, live: &mut Live, count: usize) -> Vec<Answers> {
+        (0..count).map(|_| comment_of_bob(actor, live)).collect()
+    }
+
+    #[tokio::test]
+    async fn the_limited_lane_is_written_before_the_unlimited_lane() {
+        let (mut actor, mut live, mut wire) = window_of(4, 5);
+        let _mutes: Vec<_> = (0..3).map(|_| self_mute(&mut actor, &mut live, true)).collect();
+        let _blobs = blobs(&mut actor, &mut live, 6);
+        actor.dispatch(&mut live);
+        assert_eq!(
+            wire.written(),
+            ["user", "user", "user", "blob"],
+            "the whole group of the limited lane, then what is left of the window"
+        );
+        assert_eq!(live.bound.in_flight(), 3);
+    }
+
+    #[tokio::test]
+    async fn without_a_limited_command_the_unlimited_lane_uses_every_slot() {
+        let (mut actor, mut live, mut wire) = window_of(4, 5);
+        let _blobs = blobs(&mut actor, &mut live, 6);
+        actor.dispatch(&mut live);
+        assert_eq!(wire.written(), ["blob"; 4]);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_limited_command_keeps_no_slot() {
+        let (mut actor, mut live, mut wire) = window_of(4, 5);
+        let _blobs = blobs(&mut actor, &mut live, 6);
+        actor.dispatch(&mut live);
+        assert_eq!(wire.written(), ["blob"; 4]);
+        drop(self_mute(&mut actor, &mut live, true));
+        wire.pong(&mut live);
+        actor.dispatch(&mut live);
+        assert_eq!(wire.written(), ["blob"], "the freed slot goes to the unlimited lane");
+        assert_eq!(live.fifo.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn texts_queued_behind_a_full_window_wait_for_one_window_not_for_the_backlog() {
+        // The window is full of blob requests when three texts arrive and the unlimited lane holds 14 more.
+        let (mut actor, mut live, mut wire) = window_of(6, 5);
+        let _blobs = blobs(&mut actor, &mut live, 20);
+        actor.dispatch(&mut live);
+        assert_eq!(wire.written(), ["blob"; 6]);
+        let _mutes: Vec<_> = (0..3).map(|_| self_mute(&mut actor, &mut live, true)).collect();
+        actor.dispatch(&mut live);
+        assert!(wire.written().is_empty(), "the window is full");
+        // The first answer frees a slot: the first text takes it at once.
+        wire.pong(&mut live);
+        actor.dispatch(&mut live);
+        assert_eq!(wire.written(), ["user"]);
+        // The answers of the five blob requests ahead of it free the other slots, which the unlimited lane only
+        // fills up to the slots the other two texts need.
+        let mut written = Vec::new();
+        for _ in 0..5 {
+            wire.pong(&mut live);
+            actor.dispatch(&mut live);
+            written.extend(wire.written());
+        }
+        assert!(
+            !written.contains(&"user"),
+            "a text of the group waits for the group's answer"
+        );
+        // The answer of the first text lets the other two out together.
+        wire.pong(&mut live);
+        actor.dispatch(&mut live);
+        let after = wire.written();
+        assert_eq!(&after[..2], ["user", "user"], "{after:?}");
+        assert!(
+            live.lanes.unlimited.len() >= 8,
+            "the texts were written while {} blob requests still wait",
+            live.lanes.unlimited.len()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_slot_is_kept_while_the_bucket_is_closed() {
+        // The bucket holds three, one of them taken by the handshake, and is spent by two texts; the third text has to wait for it, and the window fills
+        // with blob requests meanwhile. When the bucket opens the text is written at once, without any answer.
+        let (mut actor, mut live, mut wire) = window_of(4, 3);
+        let _first: Vec<_> = (0..2).map(|_| self_mute(&mut actor, &mut live, true)).collect();
+        actor.dispatch(&mut live);
+        assert_eq!(wire.written(), ["user", "user"]);
+        wire.pong(&mut live);
+        wire.pong(&mut live);
+        let _third = self_mute(&mut actor, &mut live, true);
+        let _blobs = blobs(&mut actor, &mut live, 10);
+        actor.dispatch(&mut live);
+        assert_eq!(
+            wire.written(),
+            ["blob"; 3],
+            "the bucket is closed; one slot is kept for the text"
+        );
+        let wake = live.limiter_wake.expect("the limiter waits for the bucket");
+        tokio::time::sleep_until(wake).await;
+        actor.dispatch(&mut live);
+        assert_eq!(wire.written(), ["user"], "no answer was needed");
+    }
+
+    #[tokio::test]
+    async fn the_slots_are_kept_while_a_group_is_in_flight() {
+        // Text A is in flight when texts B and C arrive. The blob requests ahead of A answer first; while they do,
+        // the unlimited lane leaves the slots B and C need, so that A's answer lets both out together.
+        let (mut actor, mut live, mut wire) = window_of(6, 5);
+        let _blobs = blobs(&mut actor, &mut live, 20);
+        actor.dispatch(&mut live);
+        let _a = self_mute(&mut actor, &mut live, true);
+        wire.written();
+        wire.pong(&mut live);
+        actor.dispatch(&mut live);
+        assert_eq!(wire.written(), ["user"]);
+        let _rest: Vec<_> = (0..2).map(|_| self_mute(&mut actor, &mut live, true)).collect();
+        for _ in 0..5 {
+            wire.pong(&mut live);
+            actor.dispatch(&mut live);
+            wire.written();
+        }
+        assert_eq!(live.fifo.len(), 4, "A and the three blob requests the window allows");
+        wire.pong(&mut live);
+        actor.dispatch(&mut live);
+        assert_eq!(&wire.written()[..2], ["user", "user"]);
+    }
+
+    #[tokio::test]
+    async fn a_window_of_one_gives_the_limited_lane_the_slot_first() {
+        let (mut actor, mut live, mut wire) = window_of(1, 5);
+        let _mute = self_mute(&mut actor, &mut live, true);
+        let _blobs = blobs(&mut actor, &mut live, 2);
+        actor.dispatch(&mut live);
+        assert_eq!(wire.written(), ["user"]);
+        wire.pong(&mut live);
+        actor.dispatch(&mut live);
+        assert_eq!(wire.written(), ["blob"], "the unlimited lane is not shut out");
     }
 }

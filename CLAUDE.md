@@ -18,8 +18,8 @@ library. It is a workspace of two crates:
 Licence: `MIT OR Apache-2.0`. Versions stay `0.0.0` in every `Cargo.toml`; the real version is computed from commits
 and tags.
 
-Design and task list: `near/docs/plans/WP-B01-librumble-bot.md` and ADR-0014 in the `near` repository. The work log of
-this repository is `docs/WP-B01.md`.
+Design and task list: `near/docs/plans/WP-B01-librumble-bot.md` and ADR-0014 in the `near` repository, and section 9 of
+`near/docs/plans/WP-N11-mumble.md` (WP-B02). The work logs of this repository are `docs/WP-B01.md` and `docs/WP-B02.md`.
 
 ## Commands
 

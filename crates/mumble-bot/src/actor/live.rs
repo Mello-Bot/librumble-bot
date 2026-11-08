@@ -289,7 +289,9 @@ impl Actor {
     /// before the first dispatch and the limiter can send it as one group.
     fn live_request(&mut self, live: &mut Live, request: Option<Request>) -> Flow {
         let mut next = request;
-        for _ in 0..REQUEST_BATCH_LIMIT {
+        // A request is only read when there is room to handle it: what stays in the channel is read by the next
+        // round of the event loop.
+        for handled in 1..=REQUEST_BATCH_LIMIT {
             match next {
                 Some(Request::Command { kind, reply }) => self.accept(live, kind, reply),
                 Some(Request::Play(request)) => {
@@ -311,6 +313,9 @@ impl Actor {
                 }
                 #[cfg(test)]
                 Some(Request::Panic) => super::panic_for_test(),
+            }
+            if handled == REQUEST_BATCH_LIMIT {
+                break;
             }
             next = match self.requests.try_recv() {
                 Ok(request) => Some(request),
