@@ -8,6 +8,11 @@
 //! bucket never overflows. There is no order between the lanes; within a lane commands are written in the order
 //! they were accepted.
 //!
+//! One slot of the in-flight window is kept for the limited lane: while that lane holds a command, the unlimited
+//! lane leaves the last slot free. Without it a lane of blob requests refills every slot a pong frees before the
+//! limited lane is looked at, and texts would wait until the blob requests ran out. A command that arrives
+//! when the window is already full of unlimited commands waits for one answer, then takes the kept slot.
+//!
 //! The actor only ever `try_send`s to the writer. A full control lane leaves the command at the head of its lane
 //! and the next event (a pong frees a slot) dispatches again.
 //!
@@ -257,7 +262,10 @@ impl Actor {
     /// Writes what the lanes and the limiter allow.
     pub(super) fn dispatch(&mut self, live: &mut Live) {
         let max_in_flight = self.config.limits.max_in_flight;
-        while live.fifo.len() < max_in_flight {
+        live.lanes.skip_cancelled_limited();
+        // A window of one slot has nothing to keep: the unlimited lane would never be sent.
+        let kept = usize::from(max_in_flight > 1 && !live.lanes.limited.is_empty());
+        while live.fifo.len() < max_in_flight - kept {
             if !matches!(self.send_head(live, false), Step::Sent) {
                 break;
             }
@@ -935,5 +943,132 @@ mod tests {
         actor.dispatch(&mut live);
         assert!(writer.try_recv().is_err());
         assert!(live.lanes.is_empty());
+    }
+
+    // ---- the slot kept for the limited lane ---------------------------------------------------------------
+
+    /// A bot with a window of `max_in_flight` commands that knows `bob` holding an announced comment, so that every
+    /// `comment_of_bob` is a blob request on the unlimited lane (no store, nothing cached).
+    fn window_of(max_in_flight: usize) -> (Actor, Live, mpsc::Receiver<WriterJob>) {
+        let limits = ResourceLimits {
+            max_in_flight,
+            ..ResourceLimits::default()
+        };
+        let (mut actor, config) = actor_with(BotConfig::new("mumble.example.org", 64738, "alice").with_limits(limits));
+        actor_knowing_bob(&mut actor, None, Some(&[0x77; 20]));
+        let (control, writer) = mpsc::channel(64);
+        let live = Live::detached(&config, SessionId(1), control);
+        (actor, live, writer)
+    }
+
+    fn kinds_written(writer: &mut mpsc::Receiver<WriterJob>) -> Vec<&'static str> {
+        let mut kinds = Vec::new();
+        while let Ok(WriterJob::Command { message, .. }) = writer.try_recv() {
+            kinds.push(match *message {
+                Wire::RequestBlob(_) => "blob",
+                Wire::UserState(_) => "user",
+                _ => "other",
+            });
+        }
+        kinds
+    }
+
+    /// Answers the oldest window, as the server's pong does.
+    fn pong_front(live: &mut Live, barrier: u64) {
+        let crate::correlate::PongResult::Closed(closed) = live.fifo.on_pong(barrier, Instant::now()) else {
+            panic!("no window closed");
+        };
+        if closed.limited {
+            live.bound.on_pong(Instant::now());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_limited_lane_keeps_a_slot_against_a_lane_of_blob_requests() {
+        let (mut actor, mut live, mut writer) = window_of(4);
+        let _mute = self_mute(&mut actor, &mut live, true);
+        let _blobs: Vec<_> = (0..6).map(|_| comment_of_bob(&mut actor, &mut live)).collect();
+        actor.dispatch(&mut live);
+        assert_eq!(live.fifo.len(), 4);
+        assert_eq!(
+            kinds_written(&mut writer),
+            ["blob", "blob", "blob", "user"],
+            "three blob requests and the own state, not four blob requests"
+        );
+        assert_eq!(live.bound.in_flight(), 1);
+    }
+
+    #[tokio::test]
+    async fn without_a_limited_command_the_unlimited_lane_uses_every_slot() {
+        let (mut actor, mut live, mut writer) = window_of(4);
+        let _blobs: Vec<_> = (0..6).map(|_| comment_of_bob(&mut actor, &mut live)).collect();
+        actor.dispatch(&mut live);
+        assert_eq!(kinds_written(&mut writer), ["blob"; 4]);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_limited_command_keeps_no_slot() {
+        let (mut actor, mut live, mut writer) = window_of(4);
+        drop(self_mute(&mut actor, &mut live, true));
+        let _blobs: Vec<_> = (0..6).map(|_| comment_of_bob(&mut actor, &mut live)).collect();
+        actor.dispatch(&mut live);
+        assert_eq!(kinds_written(&mut writer), ["blob"; 4]);
+    }
+
+    #[tokio::test]
+    async fn a_slot_freed_while_blob_requests_wait_goes_to_the_limited_lane() {
+        // The window is full of blob requests when the command arrives: it waits for one answer, no longer.
+        let (mut actor, mut live, mut writer) = window_of(4);
+        let _blobs: Vec<_> = (0..8).map(|_| comment_of_bob(&mut actor, &mut live)).collect();
+        actor.dispatch(&mut live);
+        let mut barriers = Vec::new();
+        while let Ok(WriterJob::Command { barrier, .. }) = writer.try_recv() {
+            barriers.push(barrier);
+        }
+        assert_eq!(barriers.len(), 4);
+        let _mute = self_mute(&mut actor, &mut live, true);
+        actor.dispatch(&mut live);
+        assert!(writer.try_recv().is_err(), "the window is full");
+        pong_front(&mut live, barriers[0]);
+        actor.dispatch(&mut live);
+        assert_eq!(
+            kinds_written(&mut writer),
+            ["user"],
+            "the freed slot is the limited lane's, the four blob requests still queued wait"
+        );
+        assert_eq!(live.fifo.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn the_unlimited_lane_runs_again_once_the_limited_lane_is_empty() {
+        let (mut actor, mut live, mut writer) = window_of(4);
+        let _mute = self_mute(&mut actor, &mut live, true);
+        let _blobs: Vec<_> = (0..8).map(|_| comment_of_bob(&mut actor, &mut live)).collect();
+        actor.dispatch(&mut live);
+        let mut barriers = Vec::new();
+        while let Ok(WriterJob::Command { barrier, .. }) = writer.try_recv() {
+            barriers.push(barrier);
+        }
+        // Four jobs: blob, blob, blob, user. The three pongs of the blob requests free three slots.
+        assert_eq!(barriers.len(), 4);
+        for barrier in &barriers[..3] {
+            pong_front(&mut live, *barrier);
+        }
+        actor.dispatch(&mut live);
+        // The own state is still in flight and holds its group; nothing limited waits, so the slots fill again.
+        assert_eq!(kinds_written(&mut writer), ["blob"; 3]);
+    }
+
+    #[tokio::test]
+    async fn a_window_of_one_has_no_slot_to_keep() {
+        let (mut actor, mut live, mut writer) = window_of(1);
+        let _mute = self_mute(&mut actor, &mut live, true);
+        let _blobs: Vec<_> = (0..2).map(|_| comment_of_bob(&mut actor, &mut live)).collect();
+        actor.dispatch(&mut live);
+        assert_eq!(
+            kinds_written(&mut writer),
+            ["blob"],
+            "the unlimited lane is not shut out"
+        );
     }
 }

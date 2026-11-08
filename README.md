@@ -104,7 +104,8 @@ outcome) and `Terminated`.
 
 Commands the server rate-limits (texts, moving the bot itself) go through a client-side limiter that mirrors Murmur's
 leaky bucket (1 per second, burst 5 by default), so a burst is delayed, not dropped. The other commands use a second lane
-and are not delayed by it. The `error` module re-exports every error enum of the crate.
+and are not delayed by it; one of the 32 slots is kept for the limited lane while it holds a command, so a lane of blob
+requests cannot hold texts back for longer than one answer. The `error` module re-exports every error enum of the crate.
 
 ### State snapshots and the event stream
 
