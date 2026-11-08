@@ -265,9 +265,10 @@ pub struct ResourceLimits {
     pub request_queue: usize,
     /// Capacity of each writer lane (default 256).
     pub lane_capacity: usize,
-    /// Commands in flight at once (default 32). While the rate-limited lane holds a command, one of the slots is
-    /// kept from the other lane, so that blob requests cannot delay texts and the bot's own moves without bound;
-    /// a value of 1 has nothing to keep and gives the slot to the other lane.
+    /// Commands in flight at once (default 32). The rate-limited lane is written first, and while it holds commands
+    /// the other lane leaves free as many slots as the limited lane can use at once (its commands, at most the
+    /// burst and at most all but one slot), so that blob requests cannot delay texts and the bot's own moves for
+    /// longer than the answers of one window.
     pub max_in_flight: usize,
     /// Bytes of incoming messages queued for the actor (default 16 MiB).
     pub inbound_bytes: usize,

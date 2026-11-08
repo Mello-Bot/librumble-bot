@@ -477,8 +477,8 @@ async fn an_evicted_blob_is_requested_again() {
     assert_eq!(blob_requests(&backend, &admin), 3, "and the third read is cached again");
 }
 
-/// Texts queued behind a lane full of blob misses are sent after one round trip, not after the blob requests ran
-/// out. The bot has no blob cache and no blob directory, so every comment is a request to the server.
+/// Texts queued with a lane full of blob misses are all written before the backlog of blob requests, not after it.
+/// The bot has no blob cache and no blob directory, so every comment is a request to the server.
 #[tokio::test(start_paused = true)]
 async fn texts_are_not_starved_by_blob_misses() {
     // More than the window of 32, and with the texts fewer than the 64 requests the actor takes in one burst.
@@ -522,10 +522,12 @@ async fn texts_are_not_starved_by_blob_misses() {
         blob.await.unwrap().unwrap().applied().unwrap();
     }
     let received = backend.server.received_messages(admin.conn.unwrap());
-    let first_text = received
+    let texts: Vec<usize> = received
         .iter()
-        .position(|message| matches!(message, Message::TextMessage(_)))
-        .expect("a text was sent");
+        .enumerate()
+        .filter(|(_, message)| matches!(message, Message::TextMessage(_)))
+        .map(|(index, _)| index)
+        .collect();
     let last_blob = received
         .iter()
         .rposition(|message| matches!(message, Message::RequestBlob(_)))
@@ -538,9 +540,10 @@ async fn texts_are_not_starved_by_blob_misses() {
         BLOBS as usize,
         "every comment was a miss"
     );
+    assert_eq!(texts.len(), 3, "every text was written");
     assert!(
-        first_text < last_blob,
-        "the first text (message {first_text}) was written before the last blob request (message {last_blob})"
+        texts.iter().all(|index| *index < last_blob),
+        "every text ({texts:?}) was written before the last blob request (message {last_blob})"
     );
 }
 
