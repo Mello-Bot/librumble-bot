@@ -23,7 +23,7 @@ use crate::backoff::Backoff;
 use crate::blob::BlobCache;
 use crate::blob_store::BlobStore;
 use crate::bot::ConnectionStatus;
-use crate::command::{CommandError, CommandKind, Reply};
+use crate::command::{CommandError, Reply, Requested};
 use crate::config::{BotConfig, RejectPolicy};
 use crate::connect::{ConnectError, Connector, Established, establish};
 use crate::event::{Event, EventEnvelope};
@@ -36,7 +36,7 @@ use crate::voice::{ConnectionVoice, PlayError, PlayRequest, RawSink, VoicePacket
 #[derive(Debug)]
 pub(crate) enum Request {
     /// Send a command and answer it through `reply`.
-    Command { kind: CommandKind, reply: Reply },
+    Command { kind: Requested, reply: Reply },
     /// Start a playback.
     Play(Box<PlayRequest>),
     /// Set the bandwidth voice asks for, now and on later connections.

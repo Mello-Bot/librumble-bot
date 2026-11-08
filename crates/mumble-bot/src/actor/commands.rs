@@ -30,7 +30,7 @@ use tracing::{debug, error};
 use super::Actor;
 use super::live::Live;
 use crate::blob_store::BlobRead;
-use crate::command::{Answer, CommandError, CommandKind, Matcher, NoEffectReason, Outcome, Reply, Wire};
+use crate::command::{Answer, CommandError, CommandKind, Matcher, NoEffectReason, Outcome, Reply, Requested, Wire};
 use crate::correlate::InFlight;
 use crate::ids::BlobHash;
 use crate::io::WriterJob;
@@ -116,12 +116,12 @@ enum Step {
 
 impl Actor {
     /// Checks a command and queues it, or answers it at once with the reason it cannot be sent.
-    pub(super) fn accept(&mut self, live: &mut Live, kind: CommandKind, reply: Reply) {
+    pub(super) fn accept(&mut self, live: &mut Live, requested: impl Into<Requested>, reply: Reply) {
         if live.closing.is_some() {
             let _ = reply.send(Err(CommandError::Terminated));
             return;
         }
-        let kind = match kind.resolve(&self.state, live.own) {
+        let kind = match requested.into().resolve(&self.state, live.own) {
             Ok(kind) => kind,
             Err(error) => {
                 debug!(%error, "command refused locally");
@@ -858,7 +858,7 @@ mod tests {
         actor.state = state;
     }
 
-    fn accept_kind(actor: &mut Actor, live: &mut Live, kind: CommandKind) -> Answers {
+    fn accept_kind(actor: &mut Actor, live: &mut Live, kind: impl Into<Requested>) -> Answers {
         let (reply, answers) = oneshot::channel();
         actor.accept(live, kind, reply);
         answers
@@ -877,7 +877,7 @@ mod tests {
         actor_after_reconnect(&mut actor);
         let (control, mut writer) = mpsc::channel(8);
         let mut live = Live::detached(&config, NEW_OWN, control);
-        let answers = accept_kind(&mut actor, &mut live, CommandKind::JoinChannel(ChannelId(0)));
+        let answers = accept_kind(&mut actor, &mut live, Requested::JoinChannel(ChannelId(0)));
         actor.dispatch(&mut live);
         let Wire::UserState(message) = written(&mut writer) else {
             panic!("not a user state");
@@ -894,7 +894,7 @@ mod tests {
         actor_after_reconnect(&mut actor);
         let (control, mut writer) = mpsc::channel(8);
         let mut live = Live::detached(&config, NEW_OWN, control);
-        let mut answers = accept_kind(&mut actor, &mut live, CommandKind::JoinChannel(ChannelId(77)));
+        let mut answers = accept_kind(&mut actor, &mut live, Requested::JoinChannel(ChannelId(77)));
         assert_eq!(
             answers.try_recv().unwrap().unwrap_err(),
             CommandError::ChannelNotPresent(ChannelId(77))
@@ -904,11 +904,7 @@ mod tests {
     }
 
     fn text_to_current(actor: &mut Actor, live: &mut Live) -> Answers {
-        let kind = CommandKind::Text {
-            to: crate::command::TextTarget::CurrentChannel.recipient(),
-            message: "hello".into(),
-        };
-        accept_kind(actor, live, kind)
+        accept_kind(actor, live, Requested::TextToCurrentChannel("hello".into()))
     }
 
     #[tokio::test]
