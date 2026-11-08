@@ -204,3 +204,79 @@ Result: exit 0. fmt clean; clippy clean; tests 604 passed, 0 failed (411 unit, `
 `connect_loopback` 4, `identity_tls` 2, `lifecycle` 54, `text_and_blobs` 27, `transcripts` 31, `user_commands` 32,
 `voice` 17, `voice_udp` 4, README doc tests 4), `conformance` 39 ignored (not run); rustdoc without warnings. The
 Murmur conformance tests and the live examples were not run.
+
+## Re-check
+
+Range `af21cbd..36254d6`: 890eaa1 (`Requested`), 2ca3cda (limited lane first, kept slots sized to the group), 36254d6
+(docs).
+
+**Verdict: merge-ready.** Major 1 and minors 2-5 are closed and the nits of finding 7 are handled. Minor 6 (ADR
+wording) is still open on the near side. The points below are nits and do not block the merge.
+
+### Status of the findings
+
+| # | Status | Evidence |
+| --- | --- | --- |
+| 1 (major) | **Closed** | `commands.rs:267-279`: `dispatch_limited` runs first, then the unlimited lane stops `kept = min(limited.len(), burst, max_in_flight - 1)` short of the window. Batch case: `texts_are_not_starved_by_blob_misses` asserts that every text (3 of 3) is written before the last blob request. Late case (texts arriving at a full window): `texts_queued_behind_a_full_window_wait_for_one_window_not_for_the_backlog` writes the first text at the first answer and the other two together at that text's answer, while 8 or more blob requests are still queued. |
+| 2 | Closed | `the_slot_is_kept_while_the_bucket_is_closed` and `the_slots_are_kept_while_a_group_is_in_flight` kill the two mutants that survived before (table below). |
+| 3 | Closed | `max_in_flight = 1`: the limited lane gets the slot first (`a_window_of_one_gives_the_limited_lane_the_slot_first`); the bucket paces it, so the unlimited lane still runs (backlog test below). |
+| 4, 5 | Closed | `Request::Command` carries `Requested::{JoinChannel, TextToCurrentChannel, Kind}` (`command.rs:333-390`); `CommandKind` and `Recipient` have no unresolved form and the six dead arms are gone. Bypassing `resolve` in `accept` no longer compiles (E0308, below). `Requested`'s `Debug` prints only the length of a text, and a test pins it. |
+| 6 | Open (near) | The ADR-0014 amendment and ADR-0023 [D7] still say "when it has a sendable group"; the rule is now "the limited lane first, and up to `min(commands, burst, window - 1)` slots kept while it holds commands". |
+| 7 | Done | Work log names `5b77374`; `CLAUDE.md` names WP-B02; one handle helper takes a status and covers `send_text(CurrentChannel)` in `Connecting` and `Waiting`; the failed-command counting is recorded. I cannot verify the work log's statement that the orchestrator acknowledged the batch fix: the orchestrator should confirm it in the plan or in PROGRESS. |
+
+**Against the plan's criterion** ("each text within the bucket's schedule plus one round trip"): texts that fit the
+bucket and are queued together leave as one group as soon as a slot is free; the blob backlog no longer counts. A text
+that arrives while a limited group is in flight waits for that group's pong: that is D4's one-group-in-flight rule,
+which applies just as much without blob load. That pong can still queue behind at most one window of unlimited answers
+already in flight (FIFO pongs), so the residual delay is bounded by the window, never by the backlog. This meets the
+criterion as the plan means it (the module comment `commands.rs:11-17` and `README.md:105-109` state exactly this).
+
+### Starvation and deadlock with small windows (point 2 of the brief)
+
+`kept <= max_in_flight - 1`, so `max_in_flight - kept >= 1` and nothing underflows; `burst >= 1` is validated
+(`config.rs:529`). I added a reviewer test on a scratch copy: 20 self-mutes and 20 blob requests queued at once, a
+paused clock, then a loop that answers the oldest command or sleeps to `limiter_wake`, failing on a state with nothing
+in flight and no wake-up. I ran it for (window, burst) = (1,5), (2,5), (3,5), (6,5), (32,5), (2,1), (6,1). Every case
+drains all 40 commands without a deadlock. With burst 5, the first 4 texts go out (the handshake's `Version` takes one
+token), then all 20 blob requests run at pong speed while the bucket is closed, then the paced texts follow. With
+burst 1, all blob requests go first. The unlimited lane is never starved.
+
+Nit (throughput, not correctness): while the limited lane has a backlog longer than the bucket allows, `kept` stays
+at `min(burst, window - 1)` even while the bucket is closed. The unlimited lane then has `window - kept` slots: 27 of
+32 by default, but 1 of 6 with `max_in_flight = 6`. `config.rs:268-272` documents it. Removing the burst cap
+(`kept = min(len, window - 1)`) survives every test; a test with a limited backlog longer than the burst would pin
+the cap.
+
+### Mutations of my own
+
+Scratch `git archive` of 36254d6 with its own `CARGO_TARGET_DIR`, `set -euo pipefail` and a path guard; I deleted
+the copy and its target afterwards. "Actor" means `actor::commands::tests`.
+
+| Mutation | Result |
+| --- | --- |
+| `kept` = one slot while the lane is not empty | 1 actor test fails (`the_slots_are_kept_while_a_group_is_in_flight`) |
+| `kept = 0` | 3 actor tests fail; `texts_are_not_starved_by_blob_misses` passes, because everything arrives in one batch and the limited lane goes first, as the implementer says |
+| `kept` only while no group is in flight | 2 actor tests fail |
+| `kept` only while the bucket is open and no group flies | 3 actor tests fail |
+| `kept` without the burst cap | nothing fails (nit above) |
+| limited lane dispatched last, kept rule unchanged | 4 actor tests fail (the work log says 5; its mutant probably differs, e.g. without `skip_cancelled_limited`); the fake-server test passes |
+| `accept` takes the `Requested` as a `CommandKind` without `resolve` | does not compile (E0308) |
+| `resolve` moves a session other than `own` | `join_channel_moves_the_own_session_of_the_accepting_connection` and the `resolve` unit test fail; the actor test now pins the resolution (finding 4) |
+
+### Nits
+
+- `README.md:107` is 149 characters and the comment at the top of `the_slot_is_kept_while_the_bucket_is_closed`
+  (`commands.rs`) is 154. Both are wider than the 120 of `rustfmt.toml`, which does not wrap comments; ce42575 wrapped
+  the last such README line.
+- The actor tests named after texts (`texts_queued_behind_a_full_window_...`, the comments "text A/B/C") use
+  self-mutes: both are limited commands, so the behaviour is the same, but the names could say "limited commands".
+- `docs/WP-B02.md`: the mutation count for "limited lane written last" (5) differs from mine (4), see above.
+
+### Gate
+
+`CARGO_BUILD_JOBS=2`, `set -o pipefail`, one command chained with `&&`: `cargo fmt --check && cargo clippy -p
+mumble-bot --all-targets -- -D warnings && timeout 1200 cargo test -p mumble-bot && RUSTDOCFLAGS='-D warnings' cargo
+doc --no-deps`. Exit 0: 605 passed, 0 failed (412 unit, `channel_commands` 18, `connect_loopback` 4, `identity_tls`
+2, `lifecycle` 54, `text_and_blobs` 27, `transcripts` 31, `user_commands` 32, `voice` 17, `voice_udp` 4, README doc
+tests 4); `conformance` 39 ignored (not run); clippy and rustdoc clean. No new dependency, `unsafe` or `unwrap`
+outside tests; comments are timeless; there is no personal data.
