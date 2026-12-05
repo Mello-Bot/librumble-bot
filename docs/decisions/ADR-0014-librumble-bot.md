@@ -1,0 +1,193 @@
+> Moved from the `near` repository (`docs/decisions/0014-librumble-bot.md` at `b6a213c`) on 2026-12-05: plans and decisions live in the repository they are about. Paths inside the text are the original ones in `near`; ADR numbers are kept as stable names.
+
+# ADR-0014: librumble-bot, the deterministic bot layer (WP-B01)
+
+**Status:** Accepted
+**Date:** 2026-11-06
+**Deciders:** Project owner
+**Plan:** `docs/plans/WP-B01-librumble-bot.md` (rev. 6), review `WP-B01-librumble-bot.review.md`
+**Amended:** 2026-11-06 after WP-L02 (ADR-0015): D3, D11, D13, D21, D24; D11 again for UDP recovery (plan rev. 5) and for loss detection after pymumble-typed (plan rev. 6)
+
+## Context
+
+ADR-0006 put the bot layer in a separate repository, `librumble-bot` (`MIT OR Apache-2.0`), on top of librumble,
+which near uses by git rev. It proposed a trailing `Ping` barrier for command correlation and left the final strategy
+to this plan. ADR-0012 recorded what librumble offers after WP-L01. The plan proposed the design decision by decision
+(D1-D27). The adversary review found 2 blockers and 4 majors: a rate-limit mirror that still dropped messages, decode
+errors that let any user disconnect the bots, text outcomes that claimed delivery, Murmur's autoban, events ahead of
+snapshots, and tests resting on a home-made Murmur model. Rev. 2 answered them and rev. 3 applies the owner's answers.
+Evidence (upstream Murmur and client at `08ac9b7`, simulations, protobuf checks) is in §2 of the plan.
+
+## Decision
+
+**Correlation and outcomes**
+- **D1** Each command is followed by a `Ping` barrier. Commands are pipelined, up to 32 in flight. Every message
+  between two pongs is attributed to the window's command: any `PermissionDenied` in the window is that command's and
+  takes precedence; echoes are matched on the actor and on content. There are no per-command timeouts.
+- **D2** User, channel and blob commands return `Result<Outcome<T>, CommandError>`, with
+  `Outcome::{Applied, Denied, NoEffect(reason)}`. `NoEffect` is diagnosed from the state after the barrier. Text
+  returns `TextOutcome::{NotRefused, Denied, TargetGone}`, because delivery itself is not observable.
+- **D2b** Channel edits are sent as one command per field.
+- **D5** Commands fail fast while disconnected; `wait_connected()` is offered; `connect` and `spawn` are both offered.
+- **D9** User ids are the plain Mumble session numbers (`SessionId(u32)`), the same ones near, Mello and the MPS use.
+  There is no epoch: other users keep their sessions across a reconnect of the bot. A command for a session or channel
+  absent from the current state returns a definite `UserNotPresent` / `ChannelNotPresent`, and nothing is sent.
+
+**Rate limit and connections**
+- **D4** Client-side limiting uses an upper bound of the server's leaky bucket, anchored on barrier pongs. Groups of
+  rate-limited commands are sent only when none is in flight. The bound is proven never to overflow a server that is
+  configured no stricter than the client (defaults 1/s, burst 5). There are two lanes, rate-limited and unlimited.
+- **D6** Backoff runs from 1 s to 60 s with equal jitter and resets after 60 s of stable connection. `SlowRetry` is
+  the default for rejects. No state is re-applied after a reconnect.
+- **D25** A process-wide connection-attempt budget applies per server host: 8 attempts per 120 s by default, every TCP
+  attempt counted, waiting for a slot instead of connecting. It keeps Murmur's autoban from triggering.
+- **D23** Timeouts follow the official client (`Settings.h:486-509`):
+  - ping every 5 000 ms;
+  - disconnect when a tick finds 4 keepalive pings unanswered; any pong resets the count;
+  - connection timeout 30 000 ms per address (TCP + TLS);
+  - handshake bounded by 5 000 ms × (4 + 1).
+
+**State and events**
+- **D7** State is published as `watch<Arc<ServerState>>` snapshots made of `Arc` entries.
+- **D8** Events go out on `tokio::sync::broadcast`, which is bounded and reports `Lagged`. The actor is never
+  back-pressured by consumers. A batch's snapshot is published before its events.
+- **D27** `Connected` is emitted after the first post-sync `ServerConfig`.
+- **D10** Blobs are fetched lazily, only on request. They are cached in memory (LRU, 8 MiB) and on disk under
+  `BotConfig::blob_dir`, keyed by the hash Mumble announces, one subdirectory per server, written atomically. Known
+  blobs are never requested again after a restart. Hashes are not verified, and no dependency is added.
+
+**Voice**
+- **D11** *(amended twice)* The bot starts like the official client and detects loss and recovery after
+  pymumble-typed:
+  - UDP is used optimistically from the start of each connection, as the official client does
+    (`ServerHandler.cpp:120, 830`). The exception is a server where UDP was lost at the end of an earlier connection
+    in the bot's runtime; that fact is kept in memory only and never persisted, because the probe is fast.
+  - A UDP ping goes with every TCP ping (every 5 000 ms), on UDP and also on the TCP tunnel.
+  - **Loss**, including a break mid-connection: while on UDP, no valid UDP pong for 15 s switches to the tunnel.
+  - **Recovery**: while on the tunnel, two consecutive valid UDP pongs switch back to UDP.
+  - With `UdpMode::TunnelOnly` (forced TCP) there is no UDP at all.
+
+  The deviation from the official client is modelled **after pymumble-typed** (`network/ping.py:124-143`,
+  `network/voice.py:176-190` at `efc27cd`), which tries to detect a failure mid-connection so as to always recover UDP
+  when possible. The official client stops UDP pings once on the tunnel (`ServerHandler.cpp:631-644`) and decides on
+  cumulative good counters (`:704-727`), so it neither notices a mid-connection break nor recovers. The bot adds a
+  second pong before recovering, where pymumble switches on the first, so that a lossy path does not flap.
+  rumble's confirm-first `UdpPolicy` is not used.
+- **D12** Playback pulls 48 kHz s16le PCM from an `AsyncRead`, behind a `Playback` handle. One playback runs per bot,
+  and it ends on disconnect.
+- **D13** Encoding uses 20 ms frames, `Preset::Audio` and CBR. The channel count comes from configuration. The
+  bitrate is the configured or server value minus upstream's overhead, with a floor of 8 kb/s and a ceiling of
+  `MAX_OPUS_PAYLOAD × 8 / frame duration` (384 kb/s at 20 ms, 192 kb/s at 40 ms, 128 kb/s at 60 ms; librumble caps the Opus payload at 960 bytes, ADR-0015 D-L9). Below the minimum,
+  playback reports `BandwidthTooLow`. A terminator is sent at the end, on stop and after an underrun.
+- **D14** Voice receive is `Off` by default. `Raw` is implemented as the oracle of the conformance tests; nothing is
+  decoded.
+- **D15** The bot does not self-deafen: a deafened user is also muted, so the bot could not play.
+- **D22** Legacy (pre-1.5) voice sending is deferred to a later work package. On such servers control works and
+  voice reports `VoiceUnavailable(LegacyServer)`.
+
+**Comments**
+- **D26** The bot only offers `set_own_comment`. Murmur applies a comment reset sent for another user to the
+  requester; that upstream behaviour is documented only, and nothing is reported upstream in the owner's name.
+
+**Dependencies, repository, code reuse**
+- **D17**
+  - Approved for librumble-bot: `zeroize` 1.9 (a new decision) and direct `bytes` ≥ 1.12.1.
+  - Already approved: `mumble-client` (git rev), `tokio`, `rustls` with its PEM API, `thiserror`, `tracing`; for tests,
+    `tokio-rustls` and tokio's `test-util`.
+  - Not used: `rand`, `tokio-util`, `futures`, `arc-swap`, `lru`, `sha1`.
+- **D18** The repository follows near's conventions: edition 2024, Rust 1.97, version `0.0.0`, near's lints,
+  `rustfmt.toml` and `deny.toml`.
+- **D19** The `Connector` trait is public. The unpublished `mumble-bot-fake` crate (a multi-connection in-process
+  Murmur) is reusable by near.
+- **D21** The owner owns rumble and permits reusing rumble code in librumble-bot under librumble-bot's
+  `MIT OR Apache-2.0` licence. Reused code names its rumble source. Not reused: the tunnel voice path,
+  `ResyncPolicy`, and `UdpPolicy` (confirm-first; the owner judges it wrong compared with the official client, D11).
+
+**librumble prerequisite**
+- **D3** WP-L02 is a librumble work package with its own plan (`WP-L02-librumble-tunnel-and-decoding.md`). It is
+  additive and non-breaking for rumble:
+  - plaintext TCP-tunnel voice encode and decode;
+  - `ClientType` (BOT) through `ConnectionOptions`;
+  - lenient decoding as the C++ protobuf runtime does, only when strict decoding fails:
+    - invalid UTF-8 in string fields becomes U+FFFD;
+    - known fields with an unexpected wire type are ignored;
+    - unknown groups are skipped;
+    - the field table is generated from the proto descriptors;
+    - repairs are counted by `repaired_decodes()`.
+
+  Decided in ADR-0015.
+- **D16** rumble's encrypted-tunnel bug and its confirm-first UDP policy get their own work item, WP-R02, planned
+  after WP-L02.
+- **D24** *(amended)* Murmur discards unknown fields of every parsed message before handling or forwarding it
+  (`msg.DiscardUnknownFields()`, `Server.cpp:1864, 1878` at `08ac9b7`, present since at least 1.4.230). Through an
+  upstream server, therefore, the only malformed input another user can get to the bot is invalid UTF-8 in a string
+  field.
+  - After WP-L02, librumble repairs that invalid UTF-8 to U+FFFD, as Murmur's `QString::fromUtf8` reads it. As
+    hardening it also ignores wrong-wire-type fields and skips unknown groups, like the C++ runtime. Both only happen
+    when strict decoding fails, and each repair is counted by `repaired_decodes()`.
+  - A decode error that remains (truncation, bad varint, unbalanced group) cannot be forwarded by Murmur, whose own
+    parser rejects such a message (`Server.cpp:1863`). It ends the connection, and the reconnect is charged to the
+    connection budget.
+  - The bot must not be deployed before its pin includes WP-L02 (task B13).
+
+**Verification**
+- **D20** A conformance run against a real Murmur is mandatory at gates CR1 (after B12) and CR2 (after B16). It uses
+  the official image `docker.io/mumblevoip/mumble-server:v1.5.939-0` pinned by digest
+  `sha256:2373aaf071dfcea95b0d45bc2ddf6c10318674a313a7e4816e826e9ba4bca942`, run only on the work machine.
+  - Scenarios run unchanged against the fake and against Murmur, and transcripts recorded from Murmur are checked on
+    every fake run.
+  - The read-only live check stays optional.
+  - Docker Hub is reachable through the agent proxy; the Docker daemon's proxy configuration is checked at CR1.
+
+## Consequences
+
+**Positive**
+- Every command has a definite answer: no hanging futures and no FIFO poisoning. Denials are visible for every
+  command, text included.
+- Server-side rate-limit drops are prevented by construction. Reconnect storms of many bots cannot ban the near host.
+- One user can no longer disconnect every bot with invalid UTF-8 (once WP-L02 is in).
+- Session ids stay those of near and the MPS. Blobs survive restarts without SQLite.
+- Real-server conformance is part of the acceptance, not optional.
+
+**Negative**
+- One extra `Ping` and one RTT per command. At saturation, rate-limited commands run slightly below the server's rate
+  (≈ 0.96 msg/s at 60 ms RTT).
+- Text delivery remains unobservable (a Mumble protocol limit).
+- A session number reused by the server for a later user is indistinguishable, as in Python.
+- The on-disk blob cache is not size-bounded and its hashes are not verified (per-server directories limit poisoning).
+- An external container image enters the test process (work machine only). The fake server is a large test asset to
+  keep aligned through the transcripts.
+- The bot depends on WP-L02 before production use.
+
+## Alternatives considered
+
+The plan's §10 lists the options of every decision. Rejected among others:
+- C1/C3/C4 correlation and one-command-in-flight;
+- the rev. 1 bucket mirror with a token margin;
+- epoch-scoped user ids;
+- in-memory-only blobs;
+- per-bot backoff without a shared budget;
+- skipping undecodable frames;
+- `clear_user_comment` for other users;
+- self-deafening.
+
+## Open
+
+- Legacy (pre-1.5) voice sending: a later work package (D22).
+- rumble tunnel bug and UDP policy: WP-R02, planned after WP-L02 (D16).
+- ~~Remembering "UDP broken" across process restarts~~ — resolved (owner): memory only, never persisted; UDP pings
+  continue on the tunnel, so loss and recovery are detected at runtime (D11).
+- SHA-1 verification of on-disk blobs: would need `aws-lc-rs` as a direct dependency; not planned.
+
+**Owner confirmation (2026-11-06):** switching back to UDP requires two consecutive good pongs (deviation from pymumble-typed's single pong, to avoid flapping on lossy paths).
+
+**Amendment (D25, found during B8/B9):** the default budget is 8 attempts per **130 s**, i.e. Murmur's autoban timeframe (120 s, counted inclusively, `Meta.cpp:131-134, 1001-1020`) plus a 10 s margin for jitter; with exactly 120 s two back-to-back bursts of 8 reach 16 > 10 inside Murmur's window (reproduced against the fake server). librumble-bot `b5c7a33`.
+
+**Amendment (D25, review fixes M-3 and m-1):** a slot is dated when the TCP connect completes, not when it is reserved. Murmur counts an attempt when it accepts the connection, which a lost SYN can delay by up to the 30 s connect timeout, and the accept is never later than the completion of our connect; a connect that fails or is abandoned is dated when it ends. Until then the slot is pending: it counts against the limit and has no date. The budget is keyed by the resolved IP address alone, the port left out (IPv4-mapped IPv6 folded onto IPv4), instead of the host string: Murmur's autoban is process-wide per source address (`Meta::banCheck` keeps `qhAttempts[addr]` on the `Meta` singleton, shared by all virtual servers on any port), so bots that connect to several ports of one host share one budget. A connector without addresses keys by host name. The default stays 8 attempts per 130 s.
+
+**Amendment (2026-11-08, accepted; WP-B02, ADR-0023):** before near's Mumble work package depends on the crate,
+`join_channel` and `send_text(CurrentChannel)` resolve the bot's own session and current channel in the actor when the
+command is accepted (review item m-4: no command built from a previous connection's session can act on another user),
+and up to the bucket's burst of the 32-command window is reserved for the rate-limited lane while it holds a live command (waiting for its bucket included), and the limited lane is dispatched before the unlimited one (m-6: blob
+requests can no longer delay texts and the bot's own moves without bound). WP-B02 also fixes a request dropped
+when more than 64 arrive at once (the request read past the batch limit). Public signatures are unchanged.
