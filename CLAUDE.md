@@ -18,8 +18,10 @@ library. It is a workspace of two crates:
 Licence: `MIT OR Apache-2.0`. Versions stay `0.0.0` in every `Cargo.toml`; the real version is computed from commits
 and tags.
 
-Design and task list: `near/docs/plans/WP-B01-librumble-bot.md` and ADR-0014 in the `near` repository, and section 9 of
-`near/docs/plans/WP-N11-mumble.md` (WP-B02). The work logs of this repository are `docs/WP-B01.md` and `docs/WP-B02.md`.
+Design and task list: `docs/plans/WP-B01-librumble-bot.md` (with its reviews) and `docs/decisions/ADR-0014-librumble-bot.md`,
+moved here from the `near` repository on 2026-12-05. Plans and decisions about this library live in this repository;
+`near` may ask for library work, but the library's decisions are recorded here. WP-B02 was planned in section 9 of
+`near/docs/plans/WP-N11-mumble.md` before that rule. The work logs are `docs/WP-B01.md` and `docs/WP-B02.md`.
 
 ## Commands
 
