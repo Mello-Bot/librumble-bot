@@ -1,44 +1,73 @@
 # WP-B04 — librumble-bot: align to librumble WP-L05 (voice transport policy and resync rule), then near
 
-**Status:** revision 1 (planner), waiting for the adversarial review. Nothing in "Decisions for the owner" (§10) is
-implemented before the owner answers.
-**Owner's go.** ADR-0052 D-9 of librumble lets the bot align to WP-L05 "only when the owner says so, with an ADR-0014
-D11 amendment" (`L05:decisions/ADR-0052-udp-transport-policy.md`, D-9). The owner chose on 2026-12-06, through the
-coordinator, to do it now as a package of its own with WP-B03's pipeline (plan, adversary, owner decisions,
-implementation, review, one Murmur conformance run by the reviewer). The D11 amendment itself is decision B04-1.
-**Target repositories:** `librumble-bot` (branch `claude/b04-librumble-l05`, from `main` `b291c3f`, the merge of WP-B03,
-Mello-Bot/librumble-bot#5), then `near` (its own branch, after this package's pull request is merged; §6).
-librumble is not changed by this package.
-**Upstream:** librumble `origin/main` `c1568222868fe0bec4d54435ce65cbb8b3f3b8e3`, the merge of WP-L05
-(Mello-Bot/librumble#5), fetched on 2026-12-06 (`git fetch origin main`): it is the only merge after the bot's pin
-`6132f2e` (root `Cargo.toml:14`), and nothing has landed after it. The pin moves to `c156822`.
-**Inputs:** librumble `porting/plans/WP-L05-udp-transport-policy.md` (rev. 2, §2.1, §3.2-§3.5, §7.2) and its review;
-`porting/decisions/ADR-0052-udp-transport-policy.md`; `porting/WP-L05.md` ("Consumer checks", "Deviations",
-"Follow-ups"); the prototype `porting/prototypes/WP-L05-librumble-bot-alignment.diff`; the sources of
-`mumble_client::transport` and `mumble_client::voice::ResyncRule`; this repository's
-`docs/decisions/ADR-0014-librumble-bot.md` (D11 and its amendments), `docs/plans/WP-B03-librumble-l03-alignment.md`
-(the model of this plan), `docs/WP-B03.md`, `docs/FOLLOW-UPS.md`; near `docs/process/WORKFLOW.md`,
-`docs/process/LESSONS.md`, `docs/decisions/0023-mumble.md`, `docs/FOLLOW-UPS.md`.
+**Status:** revision 2 (planner), after the adversarial review (`WP-B04-librumble-l05-alignment.review.md`, `3d8776b`:
+0 blockers, 3 major, 9 minor; every finding is answered in §13). It also folds in two remarks the owner made on
+2026-12-06 about the review, relayed by the coordinator (§13.0). Nothing in "Decisions for the owner" (§10) is
+implemented before the owner answers. The tunnelled ping waits for librumble (P-1, §10.4): its parts sit in separate
+tasks (T3t, T5t) that can be kept or dropped without touching the rest.
 
-Citation conventions. `bot:` is `crates/mumble-bot/` of this repository at `b291c3f`, `fake:` is
-`crates/mumble-bot-fake/` at `b291c3f`; `lib:` is `crates/mumble-client/` of librumble at `c156822`; `L05:` is
-librumble's `porting/` directory at `c156822` (read with `git show c156822:<path>`, the checkout untouched); `proto:`
-is the prototype diff `L05:prototypes/WP-L05-librumble-bot-alignment.diff`, whose line numbers are those of the diff
-file; `near:` is the near branch `claude/tender-turing-yan0p4` at `5078118` (read with git only). Upstream Mumble
-(`mumble@ca092bfa`) is cited through WP-L05 §2.1, which read it; no upstream clone is on this machine, so those
-citations are second-hand and marked "(via WP-L05 §2.1)".
+**Owner's go.** ADR-0052 D-9 of librumble lets the bot align to WP-L05 "only when the owner says so, with an ADR-0014
+D11 amendment" (`L05:decisions/ADR-0052-udp-transport-policy.md:62-64`). The owner chose on 2026-12-06, through the
+coordinator, to do it now as a package of its own with WP-B03's pipeline: plan, adversary, owner decisions,
+implementation, review, and one Murmur conformance run by the reviewer. The D11 amendment itself is decision B04-1.
+
+**Target repositories.**
+- `librumble-bot`: branch `claude/b04-librumble-l05`, from `main` `b291c3f` (the merge of WP-B03, Mello-Bot/librumble-bot#5).
+- `near`: its own branch from near `main` `3e830b1`, after this package's pull request is merged (§6). `3e830b1` is the
+  merge of near#53, which adopted WP-B03.
+- librumble is not changed by this package.
+
+**Upstream.** librumble `origin/main` `c1568222868fe0bec4d54435ce65cbb8b3f3b8e3` is the merge of WP-L05
+(Mello-Bot/librumble#5), fetched on 2026-12-06. It is the only merge after the bot's pin `6132f2e` (root
+`Cargo.toml:14`). The pin moves to `c156822`, **or to a later librumble merge** if the rumble session changes D-10
+(the tunnelled ping) before T1 runs (P-1, §3.1).
+
+**Inputs.**
+- From librumble:
+  - `porting/plans/WP-L05-udp-transport-policy.md` (rev. 2, §2.1, §3.2-§3.5, §7.2) and its review;
+  - `porting/decisions/ADR-0052-udp-transport-policy.md`;
+  - `porting/WP-L05.md` ("Consumer checks", "Deviations", "Follow-ups");
+  - the prototype `porting/prototypes/WP-L05-librumble-bot-alignment.diff`;
+  - the sources of `mumble_client::transport` and `mumble_client::voice::ResyncRule`.
+- From this repository: `docs/decisions/ADR-0014-librumble-bot.md` (D11 and its amendments),
+  `docs/plans/WP-B03-librumble-l03-alignment.md` (the model of this plan), `docs/WP-B03.md`, `docs/FOLLOW-UPS.md`.
+- From near: `docs/process/WORKFLOW.md`, `docs/process/LESSONS.md`, `docs/decisions/0023-mumble.md`,
+  `docs/FOLLOW-UPS.md`.
+
+**Citation conventions.**
+
+| Prefix | Means | Read at |
+| --- | --- | --- |
+| `bot:` | `crates/mumble-bot/` of this repository | `b291c3f` |
+| `fake:` | `crates/mumble-bot-fake/` | `b291c3f` |
+| `lib:` | `crates/mumble-client/` of librumble | `c156822`, with `git show c156822:<path>` (the checkout is untouched) |
+| `L05:` | librumble's `porting/` directory | `c156822` |
+| `proto:` | the prototype diff `L05:prototypes/WP-L05-librumble-bot-alignment.diff` | line numbers of the diff file |
+| `near:` | near | `main` `3e830b1` |
+| `murmur:` | the Mumble repository (`mumble-voip/mumble`) | `master`, read through the web on 2026-12-06; no clone is on this machine |
+
+Line numbers in `murmur:` citations are not given, because `master` moves; each one names the function. Citations
+with `ca092bfa` line numbers come from WP-L05 §2.1 and are marked "(via WP-L05 §2.1)".
 
 ---
 
 ## Decisions (owner)
 
-Pending. The options, consequences and recommendations are in §10; the table is filled in when the owner answers.
+Pending. The options, their consequences and the recommendations are in §10; this table is filled in when the owner
+answers.
 
 | Decision | Recommended | Owner's answer |
 | --- | --- | --- |
-| B04-1 Replace D11's own rule with librumble's upstream rule (ADR-0052), tunnelled ping included; the conformance outage grows from 22 s to 35 s | **A** | — |
-| B04-2 Which TCP pongs feed the transport rule | **A**, the keep-alive pongs only | — |
-| B04-3 `UdpMode::TunnelOnly` (and a connection without a UDP path) | **A**, no policy and no tunnelled ping, as at `b291c3f` | — |
+| B04-1 Replace D11's own rule with librumble's rule (ADR-0052 `TransportPolicy` and `ResyncRule`), the mark kept in memory only, the conformance outage from 22 s to 35 s | **A** | — |
+| B04-2 Which TCP pongs feed the rule | **A**, the keep-alive pongs only | — |
+| B04-3 `UdpMode::TunnelOnly` and connections without a UDP path | **A**, no policy, as at `b291c3f` | — |
+| P-1 The tunnelled ping (ADR-0052 D-10) | **pending on librumble** (rumble session); not an owner question here (§10.4) | — |
+| B04-4 *(conditional: asked only if librumble keeps D-10)* Which bots send the tunnelled ping | **A′**, only bots with raw receive | — |
+
+Already settled by the owner (2026-12-06, through the coordinator; §13.0):
+- The timings are "not really a problem".
+- The order of the pings follows upstream and is not a decision (§3.3).
+- The tunnelled ping is not asked here: it waits for librumble (P-1).
 
 ---
 
@@ -48,39 +77,45 @@ Pending. The options, consequences and recommendations are in §10; the table is
 
 librumble WP-L05 put the official client's voice-transport rule and crypt-resync rule into `mumble-client`
 (`lib:src/transport.rs`, `lib:src/voice.rs:259-306`; ADR-0052). The bot has its own copies of both rules
-(`bot:src/voice/udp.rs`), modelled on pymumble-typed rather than on the official client (ADR-0014 D11). WP-B04 moves
-the bot's pin to WP-L05 and replaces its rules by the library's, **with the bot's public API unchanged** (types,
-signatures, variants, `Display` texts); the documented behaviour of `UdpMode::Auto` changes, by an ADR-0014 D11
-amendment (B04-1). Then near's pin moves to the result.
+(`bot:src/voice/udp.rs`), modelled on pymumble-typed rather than on the official client (ADR-0014 D11).
+
+WP-B04 does three things:
+1. moves the bot's librumble pin to WP-L05;
+2. replaces the bot's rules with the library's, **with the bot's public API unchanged** (types, signatures, variants,
+   `Display` texts);
+3. moves near's pin to the result.
+
+The documented behaviour of `UdpMode::Auto` changes, by an ADR-0014 D11 amendment (B04-1).
 
 ### In scope
 
-1. librumble-bot:
-   - the decisions recorded as an ADR-0014 amendment, and the register rows (T0);
-   - the librumble pin `6132f2e` → `c156822` (T1);
-   - the actor hands the server's `good` count of the keep-alive pongs to the voice task (T2, B04-2);
-   - the voice task over `mumble_client::transport::TransportPolicy` and `mumble_client::voice::ResyncRule`, with the
-     tunnelled ping of ADR-0052 D-10; `voice/udp.rs` keeps only the ping timestamps and the RTT matching (T3, B04-1,
-     B04-3);
-   - an end-to-end test of the fallback through the actor against the fake server (T4);
-   - the Murmur conformance tests the rule changes, and one that proves D-10 against Murmur (T5);
-   - the docs that describe the rule (`UdpMode::Auto`, README, module docs; in T3) and the work log (T6).
-2. near (§6): the `mumble-bot`/`mumble-bot-fake` rev, the lockfile, an ADR-0023 amendment, the register rows, a pointer
-   to this plan, `docs/PROGRESS.md`.
+1. In librumble-bot:
+   - T0: the decisions, recorded as an ADR-0014 amendment, and the register rows.
+   - T1: the librumble pin, `6132f2e` → `c156822` (or later, P-1).
+   - T2: the actor hands the server's `good` count of the keep-alive pongs to the voice task (B04-2), and asks for the
+     tick's UDP ping before it queues the TCP ping (§3.3).
+   - T3: the voice task runs on `TransportPolicy` and `ResyncRule`, **without a tunnelled ping**.
+     `voice/udp.rs` keeps only the ping timestamps and the RTT matching (B04-1, B04-3).
+   - T4: an end-to-end test of the fallback through the actor, against the fake server.
+   - T5: the Murmur conformance tests that the rule changes.
+   - T3t and T5t (conditional on P-1): the tunnelled ping and its Murmur conformance test.
+   - T6: the work log. The docs that describe the rule (`UdpMode::Auto`, README, module docs) change in T3.
+2. In near (§6): the `mumble-bot`/`mumble-bot-fake` rev, the lockfile, an ADR-0023 amendment, the register rows (if
+   any), a pointer to this plan, and `docs/PROGRESS.md`.
 
 ### Non-goals
 
-- **No change of the bot's public API** (types, signatures, variants, texts). The transport state is not exposed
-  (§3.10; follow-up F-B04-1).
-- **No change to librumble.** Its own follow-ups of WP-L05 (`L05:WP-L05.md` "Follow-ups": a legacy ping encoder, how
-  uMurmur and Grumble treat a tunnelled ping, the removal of `UdpFallbackPolicy`) stay there; the one that can reach
-  near is registered as F-B04-2 (§11).
-- **No persistence of the "UDP broken" mark.** The owner decided on 2026-11-06 that it lives in memory for the bot's
-  runtime and is never persisted (ADR-0014 "Open", resolved; D11). ADR-0052 O-3 lets the consumer persist it; the bot
-  keeps not doing so.
-- **No runtime Force TCP.** The bot has no API to switch `UdpMode` during a connection, so `TransportPolicy::set_mode`
-  is not used (§3.4).
-- **No change to the keep-alive, the connection budget or the reconnect policy** (§3.7).
+- **No change of the bot's public API.** The transport state is not exposed (§3.10; follow-up F-B04-1).
+- **No change to librumble.** P-1 is settled by the rumble session with the owner, in librumble. WP-L05's other
+  follow-ups (`L05:WP-L05.md` "Follow-ups") stay in librumble:
+  - a legacy ping encoder;
+  - the removal of `UdpFallbackPolicy`;
+  - how non-Murmur servers treat a tunnelled ping. Only this one can reach near, and only through T3t (F-B04-2).
+- **No persistence of the "UDP broken" mark.** It stays in memory, as the owner decided (ADR-0014 "Open"); B04-1
+  restates that decision on the changed premise (m-8).
+- **No runtime Force TCP.** The bot has no API to switch `UdpMode` during a connection, so
+  `TransportPolicy::set_mode` is not used.
+- **No change** to the keep-alive, the connection budget or the reconnect policy (§3.7).
 - F-B03-2 (the unbiased `select!` of the actor) is not touched.
 
 ---
@@ -89,109 +124,146 @@ amendment (B04-1). Then near's pin moves to the result.
 
 ### 2.1 What the pin move brings (`git log 6132f2e..c156822` in librumble)
 
-Fourteen commits, all of WP-L05: the plan and its review (`52613a9`, `07f87e0`, `3ffcabe`), ADR-0052 (`7063663`), the
-code (`7c4e2bc`, `4ebae4d`, `15a109e`, `f7f299d`, `14f9f94`, `1876900`, `3944bf3`), the work log and the prototypes
-(`ffc353f`, `9a358bf`), and the merge `c156822`.
+Fourteen commits, all of WP-L05:
+- the plan and its review: `52613a9`, `07f87e0`, `3ffcabe`;
+- ADR-0052: `7063663`;
+- the code: `7c4e2bc`, `4ebae4d`, `15a109e`, `f7f299d`, `14f9f94`, `1876900`, `3944bf3`;
+- the work log and the prototypes: `ffc353f`, `9a358bf`;
+- the merge, `c156822`.
 
+What they change:
 - **No manifest or lockfile change.** `git diff --stat 6132f2e c156822 -- Cargo.toml Cargo.lock 'crates/*/Cargo.toml'`
-  is empty; `crates/mumble-crypto` and `crates/mumble-proto` are unchanged (`git diff --stat` empty). Source changes are
-  in `mumble-client` only: `src/transport.rs` (new, 930 lines), `src/voice.rs` (+129), `src/udp.rs`,
-  `src/connection.rs`, `src/lib.rs`, `tests/transport_timeline.rs` (new).
-- **Additive** (`L05:WP-L05.md` "Breaking changes for consumers: None"): module `transport` (`TransportMode`,
-  `VoiceRoute`, `PingPlan`, `TransportState`, `FallbackCause` `#[non_exhaustive]`, `TransportChange`,
-  `TransportPolicy`, `UDP_LOSS_AFTER`, `UDP_LOSS_PINGS`, `UDP_RECOVERY_PACKETS`); `voice::{ResyncRule, RESYNC_AFTER}`;
-  `VoiceSession::encode_tunnel_ping_into`; `udp::UdpFallbackPolicy` `#[deprecated]`. The bot does not name
-  `UdpFallbackPolicy` (`grep -rn UdpFallbackPolicy crates/` is empty), so no deprecation warning reaches its
-  `-D warnings` gate.
-- **The bot against it, unchanged.** WP-L05's consumer check (a) moved the bot of `a299bd6` (pre-WP-B03) to the WP-L05
-  code `3944bf3` without a code change: no warning, 605 passed, 39 ignored (`L05:WP-L05.md` "Consumer checks").
-  `c156822` adds only documents to `3944bf3` (`ffc353f`, `9a358bf`). That check predates WP-B03 and was not repeated on
-  `b291c3f` here (§12); T1 repeats it.
-- **Lockfile effect of T1, by reading:** the three git packages `mumble-client`, `mumble-crypto`, `mumble-proto` move
-  from `6132f2e` to `c156822` (`bot:../../Cargo.lock:402-431`); no crates.io package moves, since no manifest changed.
+  is empty, and so is the diff of `crates/mumble-crypto` and `crates/mumble-proto`. Source changes are in
+  `mumble-client` only:
+  - `src/transport.rs` (new, 930 lines);
+  - `src/voice.rs` (+129);
+  - `src/udp.rs`, `src/connection.rs`, `src/lib.rs`;
+  - `tests/transport_timeline.rs` (new).
+- **The changes are additive** (`L05:WP-L05.md` "Breaking changes for consumers: None"):
+  - a module `transport`, with `TransportMode`, `VoiceRoute`, `PingPlan`, `TransportState`, `FallbackCause`
+    (`#[non_exhaustive]`), `TransportChange`, `TransportPolicy`, `UDP_LOSS_AFTER`, `UDP_LOSS_PINGS` and
+    `UDP_RECOVERY_PACKETS`;
+  - `voice::{ResyncRule, RESYNC_AFTER}`;
+  - `VoiceSession::encode_tunnel_ping_into`;
+  - `udp::UdpFallbackPolicy` marked `#[deprecated]`. The bot never names `UdpFallbackPolicy`, so no deprecation
+    warning reaches its `-D warnings` gate.
+- **The bot builds against it unchanged.** WP-L05's consumer check (a) moved the bot of `a299bd6` to the WP-L05 code
+  `3944bf3` with no code change: no warning, 605 passed, 39 ignored. `c156822` adds only documents to `3944bf3`. That
+  check predates WP-B03; T1 repeats it on `b291c3f`.
+- **The lockfile effect of T1**, by reading: the three git packages move to `c156822`, and no crates.io package moves.
 
 ### 2.2 The bot's rule at `b291c3f` (to be replaced)
 
 | Part | Where | What it does |
 | --- | --- | --- |
-| Start | `bot:src/voice/task.rs:211-227`; `bot:src/voice/udp.rs` `UdpPolicy::new` | UDP, unless `known_broken` (an `Arc<AtomicBool>` per bot, memory only) is set, then the tunnel |
-| UDP ping | `bot:src/voice/task.rs:256-258` (one at the start of the voice task), `:419-438` (`ping_tick`, at every `VoiceCommand::PingTick` the actor sends at its keep-alive tick, `bot:src/actor/live.rs:211-219`) | one encrypted ping per tick on either transport, encoded into the reused `datagram_out` (WP-B03 T5b) |
-| Loss | `UdpPolicy::tick` (`bot:src/voice/udp.rs`, `LOSS_AFTER` 15 s) | on UDP, a tick that finds no good UDP pong for more than 15 s switches to the tunnel |
-| Recovery | `UdpPolicy::on_pong` (`RECOVERY_PONGS` 2) | on the tunnel, two consecutive UDP pongs whose timestamps are outstanding switch to UDP; an unanswered ping or a stray pong resets the run |
+| Start | `bot:src/voice/task.rs:211-227` | starts on UDP, or on the tunnel when `known_broken` (an `Arc<AtomicBool>` per bot, memory only) is set |
+| UDP ping | `bot:src/voice/task.rs:256-258` (one ping at the task's start); `:419-438` (`ping_tick`, at every `VoiceCommand::PingTick`) | one encrypted ping per tick on either transport, encoded into the reused `datagram_out` |
+| Ping order | `bot:src/actor/live.rs:211-218` | **the TCP ping is queued first, then `PingTick`** (§3.3) |
+| Loss | `UdpPolicy::tick` (`LOSS_AFTER` 15 s) | on UDP, a tick that finds no good UDP pong for more than 15 s moves voice to the tunnel |
+| Recovery | `UdpPolicy::on_pong` (`RECOVERY_PONGS` 2) | on the tunnel, two consecutive outstanding UDP pongs move voice back to UDP |
 | Mark | `bot:src/voice/task.rs:441-452` (`switched`) | `known_broken = (to == Tunnel)` at every switch |
-| Resync | `bot:src/voice/udp.rs` `ResyncRule` (`RESYNC_AFTER` 5 s); `bot:src/voice/task.rs:483-502` | any `Decrypt(_)` error is a failure; a request when nothing decrypted for more than 5 s and the last request is more than 5 s old |
-| RTT | `bot:src/voice/task.rs:507-512`; `udp.rs` (4 outstanding timestamps) | `BotStats::udp_rtt` from matched pongs |
-| Server's `good` | `bot:src/actor/live.rs:374-376` | the actor reads only `ping.timestamp` of a TCP pong; the server's counters are not used |
+| Resync | `bot:src/voice/udp.rs` `ResyncRule`; `bot:src/voice/task.rs:483-502` | any `Decrypt(_)` error is a failure; a request goes out after more than 5 s without a good datagram, at most every 5 s |
+| RTT | `bot:src/voice/task.rs:507-512` | `BotStats::udp_rtt` from matched pongs |
+| The server's `good` | `bot:src/actor/live.rs:374-376` | not used: the actor reads only `ping.timestamp` |
 
-`bot:src/voice/udp.rs` holds 13 unit tests (`grep -c '#\[test\]'`); `bot:src/voice/udp_tests.rs` 19 task-level tests
-under paused time. The rule is documented in `bot:src/config.rs:102-111` (`UdpMode::Auto`) and `README.md:191-200`.
+`bot:src/voice/udp.rs` holds 13 unit tests, and `bot:src/voice/udp_tests.rs` holds 19 task-level tests under paused
+time. The rule is documented in `bot:src/config.rs:102-111` and `README.md:191-200`.
 
 ### 2.3 The library's rule (ADR-0052), in the bot's terms
 
-From `lib:src/transport.rs:1-32, 143-478` and ADR-0052 D-1 to D-10:
+Sources: `lib:src/transport.rs:1-121, 143-478` and ADR-0052 D-1 to D-10.
 
-- **Start** (`TransportPolicy::new`, `:318-329`): `Udp`, or `Fallback { RememberedBroken }` with the hint, or `Forced`
-  under `TransportMode::ForceTcp`.
-- **Pings** (`ping_plan`, `:352-354`): a UDP ping at every tick unless forced; a tunnelled ping while the route is the
-  tunnel (D-10). The consumer calls `on_udp_ping_sent` after attempting a UDP ping (`:360-363`).
-- **Signal** (`on_tcp_pong`, `:382-424`): at each TCP pong, the server's `good` (its count of our datagrams that
-  decrypted) and the local `VoiceCryptState::good()`, counted as monotonic deltas (`Direction::count`, `:272-281`).
-  Both sides count every datagram that decrypts, pings included (via WP-L05 §2.1: `ServerHandler.cpp:275-286`,
-  Murmur `Server.cpp:986-990`).
-- **Loss** (`Direction::stale`, `:285-287`): a direction that has not risen for more than `UDP_LOSS_AFTER` (20 s)
-  **and** with at least `UDP_LOSS_PINGS` (4) UDP pings attempted since its last rise. Cause per direction.
-- **Return**: both directions counted at least `UDP_RECOVERY_PACKETS` (4) since the fallback (`:411-422`).
-- **Mark** (`TransportChange::memory_update`, `:237-247`): `Some(true)` only when a direction never rose since the
-  start of the connection (upstream's condition, via WP-L05 §2.1 `ServerHandler.cpp:708-722`), `None` for a fallback
-  after UDP worked both ways, `Some(false)` at a return.
-- **Tunnelled ping** (D-10, a deliberate deviation from upstream): Murmur sends a client's voice over UDP until it
-  receives any `UDPTunnel` message from it (via WP-L05 §2.1: `Server.cpp:1785-1795`, `:1099`, `:1038`), so a client
-  that falls back without talking keeps receiving on a dead path. `TransportChange::FellBack` asks for one tunnelled
-  ping at once (`:222-224`), and `ping_plan().tunnel` for one per tick while on the tunnel.
-- **Resync** (`lib:src/voice.rs:264-306`): only `Decrypt(Rejected)` is a failure; `Decrypt(TooShort)` is neither
-  failure nor good (upstream drops it before decrypting, via WP-L05 §2.1 `ServerHandler.cpp:261-263`); both clocks start
-  at `new`.
-- **Thresholds are fixed** public constants (ADR-0052 D-7), independent of the ping interval, as upstream's 20 s is
-  (via WP-L05 §2.1 `ServerHandler.cpp:708-709`).
+- **Start** (`new`, `:318-329`): `Udp`; `Fallback { RememberedBroken }` when the hint is set; `Forced` under
+  `ForceTcp`.
+- **Pings** (`ping_plan`, `:352-354`): a UDP ping at every tick unless forced, plus a tunnelled ping while on the tunnel
+  (D-10, P-1). The consumer calls `on_udp_ping_sent` after any attempt, "whatever the send result" (`:356-363`).
+  - **Order:** "The UDP ping goes just before the TCP ping of the same tick, so the reply usually counts it"
+    (`:36-38`; the example at `:100-121`).
+- **Signal** (`on_tcp_pong`, `:382-424`):
+  - At each TCP pong, the rule reads two counts: the server's `good` and the local `VoiceCryptState::good()`.
+  - Each is taken as a monotonic delta (`count`, `:272-281`).
+  - Both sides count every datagram that decrypts.
+- **Loss** (`stale`, `:285-287`): a direction that has not risen for more than 20 s, **and** saw at least 4 UDP pings
+  attempted since its last rise.
+- **Return:** both directions counted at least 4 datagrams since the fallback (`:411-422`).
+- **Mark** (`memory_update`, `:237-247`):
+  - `Some(true)` only when a direction never rose since the reference point (the start of the connection, or the last
+    return to UDP);
+  - `None` after UDP had worked both ways;
+  - `Some(false)` at a return.
+- **Resync** (`lib:src/voice.rs:264-306`):
+  - only `Decrypt(Rejected)` counts as a failure;
+  - `TooShort` (fewer than the 4-byte wire header, `lib:src/voice_crypto.rs:32, 61`) counts as neither a failure nor a
+    good datagram;
+  - both clocks start at `new`.
+- **The thresholds are fixed** (D-7).
+
+What upstream does, read on 2026-12-06 (`murmur:src/mumble/ServerHandler.cpp` `sendPingInternal` and `message`):
+- `sendPingInternal` sends the UDP ping first, with `force = true`, and skips it under TCP mode or `!bUdp`. Then it
+  sends the TCP `Ping`.
+- It falls back when `m_statsRemote.good == 0 || m_statsLocal.good == 0`, and returns when both are greater than 3.
+- It persists the mark by server digest (`database->setUdp`).
+- It never sends a tunnelled ping. Its only `UDPTunnel` traffic is non-forced voice while `!bUdp`.
+
+ADR-0052 deviates from upstream in three ways:
+- it detects a mid-connection break, which upstream never does;
+- the ping gate (`UDP_LOSS_PINGS`);
+- the tunnelled ping (D-10).
+
+The first two come with B04-1; the third is P-1.
 
 ### 2.4 The prototype and what changed under it
 
-`proto:` was written against the bot of `a299bd6` (code `dbd1b79`), before WP-B03: 6 files, +239 −407, `cargo test -p
-mumble-bot` 595 passed, 39 ignored (`L05:WP-L05.md` "Consumer checks" (b)). Its shape is this plan's §3.2: the actor
-sends `VoiceCommand::TcpPong { remote_good }` (`proto:209-219`), `UdpState` holds `TransportPolicy`, a `PingClock`
-and the library's `ResyncRule` (`proto:293-312`), `ping_tick` follows `ping_plan()` (`proto:330-371`), `switched` takes
-a `TransportChange` (`proto:400-430`), `datagram` maps the decrypt errors (`proto:431-479`), `voice/udp.rs` keeps only
-`PingClock` (`proto:507-924`), and `udp_tests.rs` and `tests/conformance.rs` change as listed in `L05:WP-L05.md`.
+`proto:` was written against the bot of `a299bd6` (code `dbd1b79`): 595 passed, 39 ignored. Its shape:
+- `VoiceCommand::TcpPong { remote_good }` (`proto:209-219`);
+- `UdpState` holding the policy, a `PingClock` and the library's `ResyncRule` (`proto:293-312`);
+- `ping_tick` following `ping_plan()` (`proto:330-371`);
+- `switched` taking a `TransportChange` (`proto:400-430`);
+- `datagram` mapping the decrypt errors (`proto:431-479`);
+- `PingClock` in `voice/udp.rs` (`proto:507-924`).
 
-What WP-B03 changed under it (`git log dbd1b79..b291c3f`):
-
-| File of the prototype | Changed by WP-B03? | Consequence for the rebase |
+| Prototype file | Changed by WP-B03? | Consequence |
 | --- | --- | --- |
-| `src/voice/udp.rs`, `src/voice/udp_tests.rs`, `src/voice/mod.rs`, `tests/conformance.rs` | no | the hunks apply as they are, with the corrections of §3 (conformance classifier, the tunnelled ping's timestamp) |
-| `src/voice/task.rs` | yes: `4aa2e08` (T5b, the allocation-free hot path), `16a0c4d` (m-2), `f0f207f` (T6) | **`ping_tick` must keep `encode_ping_into` into `datagram_out`**: `proto:346-365` reverts to the owned `encode_ping`, which `the_udp_send_path_allocates_nothing` (`bot:src/voice/task.rs:1832-1851`) fails with 50 allocations (WP-B03 §12, rev. 3 mutant). `datagram` uses `decode_packet_raw_ref` and `RawSink::deliver_ref` at `b291c3f` (`:481-502`), not `decode_packet_raw`/`deliver` as in `proto:437-445`. The `UdpState` literal of the test `the_receive_pause_is_cleared_once_it_is_over` moved to `:1704-1713` |
-| `src/actor/live.rs` | yes: `7b1cb75` (T5, `Live::keepalive_tick`), `f0f207f` | the pong capture is at `:374-376`; and B04-2 A replaces `proto:209-219` (§3.3) |
+| `src/voice/udp.rs`, `udp_tests.rs`, `voice/mod.rs`, `tests/conformance.rs` | no | the hunks apply, with the corrections of §3 and §5 (no tunnelled ping in T3, the classifier, the order of the rig) |
+| `src/voice/task.rs` | yes (`4aa2e08`, `16a0c4d`, `f0f207f`) | **`ping_tick` keeps `encode_ping_into` into `datagram_out`**: `proto:346-365` goes back to the owned `encode_ping`, which `the_udp_send_path_allocates_nothing` (`:1832-1851`) fails. `datagram` keeps `decode_packet_raw_ref` and `deliver_ref` (`:481-502`). The `UdpState` literal of a test moved to `:1704-1713` |
+| `src/actor/live.rs` | yes (`7b1cb75`, `f0f207f`) | the pong capture is at `:374-376`. B04-2 A replaces `proto:209-219` (§3.3) |
 
 ### 2.5 The public surface the change must keep
 
-`config::UdpMode::{Auto, TunnelOnly}` (`bot:src/config.rs:95-114`, `#[non_exhaustive]`), `config::Timeouts`
-(`:226-262`), `BotStats::udp_rtt` (`bot:src/stats.rs:130`), `Bot::play` and its doc (`bot:src/bot.rs:520-530`),
-`event::Event` and `DisconnectReason` (no transport variant exists: `grep -in 'transport\|udp\|tunnel'
-bot:src/event.rs` finds only "A transport error", `:225`), `ConnectionStatus`. The README snippets are doc tests.
+- `config::UdpMode::{Auto, TunnelOnly}` (`bot:src/config.rs:98-114`), `config::VoiceReceive` (`:119-129`),
+  `config::Timeouts`.
+- `BotStats::udp_rtt` (`bot:src/stats.rs:130`).
+- `Bot::play` (`bot:src/bot.rs:520-530`) and `Bot::voice_packets` (`:590`).
+- `event::Event`, which has no transport variant, `DisconnectReason`, `ConnectionStatus`.
+- The README snippets, which are doc tests.
 
-### 2.6 near at `5078118`
+### 2.6 near at `main` `3e830b1`
 
-- Pins `mumble-bot` and `mumble-bot-fake` at `b291c3f` (`near:Cargo.toml:39-40`); its lockfile has the three librumble
-  git packages at `6132f2e` (`near:Cargo.lock:1863-1892`).
-- near builds `VoiceConfig::default()` with only the channel count and the bandwidth set
-  (`near:crates/near-mumble/src/config.rs`, `bot_config`): `UdpMode::Auto`, raw receive off, default `Timeouts`.
-- **near-mumble reads nothing of the transport.** `git grep -i 'udp\|tunnel\|known_broken\|udp_rtt\|UdpMode'` in
-  `crates/near-mumble` finds only `udp_peer: None` in test transports (`src/convert/tests.rs:403`,
-  `src/pump/tests.rs:38`, `tests/stack.rs:79`, `tests/support/rig.rs:91`) and two helpers that count the `UDPTunnel`
-  frames the fake received (`tests/stack.rs:257-269`, `tests/support/rig.rs:302-316`). With `udp_peer: None` the bot
-  has no UDP path and creates no policy (§3.4, B04-3 A), so those counts do not change.
-- `near:docs/process/CONFORMANCE.md:74-75` ("librumble-bot falls back to the TCP tunnel; either path satisfies step
-  4") stays true. `near:docs/PROGRESS.md:325` records the WP-B01 conformance result ("nonce resync after 8 s and 22 s UDP
-  outages"), a record of that run, not a description of the code.
+- It pins `mumble-bot` and `mumble-bot-fake` at `b291c3f` (`near:Cargo.toml:39-40`). Its lockfile has the three
+  librumble git packages at `6132f2e` (`near:Cargo.lock:1863-1892`).
+- `near:crates/near-mumble/src/config.rs:55-65` builds `VoiceConfig::default()` with only the channel count and the
+  bandwidth set:
+  - `UdpMode::Auto`;
+  - **raw receive off**;
+  - the default `Timeouts`.
+- **near-mumble reads nothing of the transport.** Its test transports use `udp_peer: None`, and the `voice_frames`
+  helpers count the `UDPTunnel` frames the fake received (`tests/stack.rs:257-269`, `tests/support/rig.rs:302-316`).
+  With `udp_peer: None` the bot has no UDP path and no policy (B04-3 A), so those counts do not change.
+- `near:docs/process/CONFORMANCE.md:75` ("falls back to the TCP tunnel; either path satisfies step 4") stays true.
+
+### 2.7 Murmur facts (read on 2026-12-06, `murmur:src/murmur/`, `master`)
+
+| Fact | Where | Used by |
+| --- | --- | --- |
+| A user starts with `aiUdpFlag = 1` and `sUdpSocket = INVALID_SOCKET` | `ServerUser.cpp`, constructor | B04-3 A: a bot that never sends a datagram has no UDP address, so Murmur sends its voice over TCP |
+| The `UDPTunnel` branch returns on `len < 2 \|\| len > MAX_UDP_PACKET_SIZE` **before** `u->aiUdpFlag = 0` | `Server.cpp`, `Server::message` | T3t: a 1-byte tunnelled ping (timestamp 0) leaves the downstream on UDP, so `.max(1)` is required |
+| Any other `UDPTunnel` message clears the flag, audio or not | `Server.cpp`, `Server::message` | P-1: the effect of the tunnelled ping |
+| The flag returns to 1 only in the UDP audio path | `Server.cpp`, `Server::run` (`if (ok) { u->aiUdpFlag = 1; ...`) | §3.6: a silent bot keeps a TCP downstream after the return |
+| UDP is used when `(aiUdpFlag == 1 \|\| force) && sUdpSocket != INVALID_SOCKET`; otherwise the packet goes through `tcpTransmit` | `Server.cpp`, `Server::sendMessage` | P-1 |
+| A UDP ping echo is sent with `force = true` | `Server.cpp`, `Server::run` | the return to UDP never depends on the downstream flag |
+| A TCP `Ping` does not touch `aiUdpFlag` | `Server.cpp`: the flag appears only in the three places above | P-1: the TCP ping does not move the downstream |
+
+The fake follows the same length check (`fake:src/voice.rs:10-11, 115-117`).
 
 ---
 
@@ -199,32 +271,37 @@ bot:src/event.rs` finds only "A transport error", `:225`), `ConnectionStatus`. T
 
 ### 3.1 The pin move (T1)
 
-- Root `Cargo.toml:14`: `rev = "6132f2e"` → `rev = "c156822"` (short form, as before; `c156822` is the merge commit on
-  librumble `main`, by the convention WP-B03 §2.1 states).
-- `cargo update -p mumble-client`: the three git packages move to `c156822`, nothing else (§2.1). The commit body lists
-  the observed effect; any crates.io package that moves stops the task (a dependency change is the owner's).
-- `cargo deny check` (the lockfile changes). No code change; the whole suites pass unchanged (expected 625 passed, 39
-  ignored for `mumble-bot`, 186 for `mumble-bot-fake`, `docs/WP-B03.md` "Gates"), and `cargo clippy --all-targets -D
-  warnings` shows no deprecation warning.
+- Root `Cargo.toml:14`: `rev = "6132f2e"` → `rev = "c156822"`.
+- **If the rumble session has merged its answer to P-1 into librumble `main` before T1 runs**, the rev is that merge
+  instead. The implementer reads the `git log` and the diff since `c156822` and lists them in the commit body. Any
+  change beyond D-10 (the policy's numbers, the resync rule, a public signature) stops the task and comes back to the
+  planner.
+- `cargo update -p mumble-client` moves the three git packages, and nothing else. A crates.io package that moves stops
+  the task.
+- `cargo deny check`; the whole suites pass unchanged (625 passed, 39 ignored for `mumble-bot`; 186 for
+  `mumble-bot-fake`); no deprecation warning.
+- **If librumble's answer lands after T3**, a second pin move (T1′, `build(deps)`) follows it. T3 never names
+  `PingPlan::tunnel`, `encode_tunnel_ping_into` or the tunnelled-ping doc of `TransportChange::FellBack`, so removing
+  or changing them in librumble needs only the pin move. T3t is then planned against the result or dropped (§10.4).
 
 ### 3.2 The voice task over `TransportPolicy` and `ResyncRule` (T3, B04-1 A)
 
-Files: `bot:src/voice/task.rs`, `src/voice/udp.rs`, `src/voice/udp_tests.rs`, `src/voice/mod.rs` (module doc),
-`src/config.rs` (doc of `UdpMode::Auto`), `README.md`.
+Files: `bot:src/voice/task.rs`, `src/voice/udp.rs`, `src/voice/udp_tests.rs`, `src/voice/datagram.rs` (test support
+only), `src/voice/mod.rs` (doc), `src/config.rs` (doc of `UdpMode::Auto`), `README.md`.
 
 ```rust
 // bot:src/voice/task.rs
 use mumble_client::transport::{TransportChange, TransportMode, TransportPolicy, VoiceRoute};
-use mumble_client::voice::{/* as before, */ ResyncRule};
+use mumble_client::voice::ResyncRule;
 use mumble_client::voice_crypto::DecryptError;
 use super::udp::PingClock;
 
 /// The datagram path of a connection with the policy and bookkeeping that go with it.
 struct UdpState {
     path: DatagramPath,
-    policy: TransportPolicy,   // was UdpPolicy
-    clock: PingClock,          // the timestamps and the RTT matching the library leaves to the caller
-    resync: ResyncRule,        // librumble's, was the bot's
+    policy: TransportPolicy,   // replaces UdpPolicy
+    clock: PingClock,          // the timestamps and the RTT matching, which the library leaves to the caller
+    resync: ResyncRule,        // librumble's, replaces the bot's
     known_broken: Arc<AtomicBool>,
     rx: Vec<u8>,
     rtt: Welford,
@@ -233,61 +310,53 @@ struct UdpState {
 }
 ```
 
-- **Creation** (`VoiceTask::new`, `bot:src/voice/task.rs:211-227`): `TransportPolicy::new(TransportMode::Auto,
-  known_broken.load(Relaxed), now)`, `PingClock::new(now)`, `ResyncRule::new(now)`, `now` the same
-  `tokio::time::Instant::now()` as at `b291c3f` (ADR-0052 D-4 A). `transport` comes from `udp.policy.route()` through a
-  private `fn transport_of(VoiceRoute) -> VoiceTransport` (the bitrate planner's own type, `bot:src/voice/bitrate.rs`).
-- **`ping_tick`** (`:419-438`), at the voice task's start and at every `VoiceCommand::PingTick`:
-  1. `plan = udp.policy.ping_plan()`, `now = Instant::now()`, `timestamp = udp.clock.next(now)` (milliseconds since
-     the connection, strictly increasing, as at `b291c3f`);
-  2. if `plan.udp`: `datagram_out.clear()`, `session.encode_ping_into(timestamp, &mut datagram_out)`, then
-     `path.try_send(&datagram_out)` (a send error is logged at debug as before), and `policy.on_udp_ping_sent(now)` after
-     **any attempt**, whatever the send result (`lib:src/transport.rs:356-363`); an encoding error is logged at warn and
-     not reported to the policy. The session is never legacy here: `build_session` refuses a non-protobuf session
-     (`bot:src/voice/mod.rs`, `VoiceUnavailable::LegacyServer`), which is the guard `on_udp_ping_sent`'s doc asks for
-     (`L05:WP-L05.md` "Deviations", first item);
-  3. if `plan.tunnel`: `tunnel_ping(timestamp.max(1))` (below).
-  The UDP send path stays free of allocations (WP-B03 D13, B03-5 A): `on_udp_ping_sent` and `PingClock::next` touch
-  only fields.
-- **`tcp_pong(remote_good: u32)`**, new, at `VoiceCommand::TcpPong`: without `udp` it returns (no UDP path, §3.4).
-  Otherwise `udp.policy.on_tcp_pong(remote_good, session.crypt_state().good(), Instant::now())`, and a returned change
-  goes to `switched`. The local count is read at the pong, as `TransportPolicy::observe` does (`:430-435`); the bot calls
-  `on_tcp_pong` directly because the `Message` stays in the actor (§3.3).
-- **`switched(change: TransportChange)`** replaces `switched(to: VoiceTransport)` (`:441-452`):
-  - `self.transport` from the change (`FellBack` → `Tunnel`, `Recovered` → `Udp`);
-  - `known_broken.store(b, Relaxed)` only for `Some(b) = change.memory_update()`; `None` leaves the mark (a fallback
-    after UDP worked both ways);
-  - `info!` with the cause and `remember` on a fallback, a plain line on a return (log texts are not asserted
-    anywhere: `grep` of `bot:` tests and `near:crates`);
-  - on `FellBack`, one tunnelled ping at once (`TransportChange::FellBack` doc, `lib:src/transport.rs:222-224`), with
-    the timestamp of the last UDP ping (`udp.clock.last().max(1)`);
-  - `replan()` as before (the tunnel's overhead lowers the bitrate).
-- **`tunnel_ping(timestamp)`**, new: `out.reserve(MAX_UDP_PACKET_SIZE)`, `session.encode_tunnel_ping_into(timestamp,
-  &mut out)`, `out.split().freeze()`, `lane.try_send(VoiceJob::Tunnel(packet))`: the same buffer and the same writer
-  lane as tunnelled audio (`:697-710`). A full lane drops it with a debug line (a later tick sends the next one); an
-  encoding error (only `LegacySendingNotSupported`, impossible here) is a warn line with `out` unchanged.
-  **Never timestamp 0** (`.max(1)` at both call sites): a protobuf `Ping` with timestamp 0 encodes to the one type byte
-  (proto3 omits the default), and both the fake and, per its sources, Murmur drop a `UDPTunnel` payload shorter than 2
-  bytes (`fake:src/voice.rs:10-11, 115-117`, from `Server.cpp:1780-1812` at `08ac9b7`). Whether Murmur clears its UDP
-  flag before that length check is not settled by the sources at hand (§9), so the bot never relies on it. The first
-  ping of a connection is the only one whose timestamp is 0 (`PingClock`, `[0, 1, 5000, ...]`), and it is a
-  tunnelled ping only at a remembered-broken start.
-- **`datagram`** (`:454-517`), mapping of the decode result (`lib:src/voice.rs:266-279`):
-  - `Ok(event)` → `resync.on_decrypted(now)`; a `Ping` event goes to `udp.clock.pong(timestamp, now)` for the RTT
-    (`stats.set_udp_rtt` as before), audio to the raw sink as at `b291c3f` (`decode_packet_raw_ref`,
-    `deliver_ref`);
-  - `Err(Decrypt(Rejected))` → `resync.on_decrypt_failure(now)`, and a `true` sends `build_resync_request()` through
-    the actor as before;
-  - `Err(Decrypt(TooShort))` → nothing (a change, §4 row 10);
-  - any other `Err` (decrypted, not decodable) → `resync.on_decrypted(now)`.
-  A pong no longer switches anything: the transport changes only at a TCP pong.
-- **`voice/udp.rs`** keeps `PingClock { connected, outstanding: [Option<(u64, Instant)>; 4], next_slot, last_timestamp }`
-  with `new(now)`, `next(now) -> u64`, `last() -> u64`, `pong(timestamp, now) -> Option<Duration>` (`proto:583-735`);
-  its module doc points to the library for the rules. `UdpPolicy`, `PingPlan`, `PongOutcome`, `LOSS_AFTER`,
-  `RECOVERY_PONGS`, the bot's `ResyncRule` and `RESYNC_AFTER` go, with their 10 tests; the three `PingClock` tests stay
-  (renamed as in `proto:783-923`).
+**Creation** (`VoiceTask::new`, `:211-227`):
+- `TransportPolicy::new(TransportMode::Auto, known_broken.load(Relaxed), now)`, `PingClock::new(now)` and
+  `ResyncRule::new(now)`, all with the same `tokio::time::Instant::now()`.
+- The route comes from `udp.policy.route()`, through a private `fn transport_of(VoiceRoute) -> VoiceTransport`.
 
-### 3.3 The actor hands the keep-alive pongs to the voice task (T2, B04-2 A)
+**`ping_tick`** (`:419-438`):
+1. `now`, then `timestamp = udp.clock.next(now)`.
+2. If `udp.policy.ping_plan().udp`:
+   - `datagram_out.clear()`, `encode_ping_into(timestamp, &mut datagram_out)`, then `path.try_send(&datagram_out)`;
+   - then `policy.on_udp_ping_sent(now)` **whatever the send result**.
+   - An encoding error is a warn line and is not reported to the policy. The session is never legacy here, because
+     `build_session` refuses one.
+3. T3 does not read `plan.tunnel` (P-1; T3t).
+
+The path stays free of allocations: `on_udp_ping_sent` and `PingClock::next` touch only fields.
+
+**`tcp_pong(remote_good: u32)`**, at `VoiceCommand::TcpPong`:
+- It returns at once without `udp` (§3.4).
+- Otherwise it calls `udp.policy.on_tcp_pong(remote_good, session.crypt_state().good(), Instant::now())`, and a change
+  goes to `switched`.
+- It reads the local count at the pong, as `observe` does (`:430-435`).
+
+**`switched(change: TransportChange)`** replaces `switched(to)` (`:441-452`):
+- the route follows the change;
+- `known_broken.store(b)` only when `Some(b) = change.memory_update()`;
+- an `info!` line with the cause and `remember`, or for the return (no test asserts log texts);
+- `replan()` as before.
+
+T3 sends no tunnelled ping at a `FellBack`. That is upstream's behaviour and the open point P-1. The code carries a
+comment naming P-1, so that T3t or the work log closes it.
+
+**`datagram`** (`:454-517`) maps the decode result:
+
+| Decode result | Action |
+| --- | --- |
+| `Ok(event)` | `resync.on_decrypted(now)`. A `Ping` event goes to `udp.clock.pong` for the RTT; audio goes to the raw sink (`decode_packet_raw_ref`, `deliver_ref`, as at `b291c3f`) |
+| `Err(Decrypt(Rejected))` | `resync.on_decrypt_failure(now)`; a `true` sends `build_resync_request()` through the actor |
+| `Err(Decrypt(TooShort))` | nothing |
+| any other `Err` (decrypted, not decodable) | `resync.on_decrypted(now)` |
+
+A pong no longer switches anything: the route changes only at a TCP pong.
+
+**`voice/udp.rs`** keeps only `PingClock`, with `new`, `next`, `last` and `pong` (`proto:583-735`), and its 3 tests.
+`UdpPolicy`, `PingPlan`, `PongOutcome`, `LOSS_AFTER`, `RECOVERY_PONGS`, the bot's `ResyncRule` and `RESYNC_AFTER` go,
+with their 10 tests.
+
+### 3.3 The actor: keep-alive pongs to the voice task, UDP ping first (T2, B04-2 A)
 
 Files: `bot:src/actor/live.rs`, `src/correlate.rs`, `src/voice/mod.rs`, `src/voice/task.rs` (the arm).
 
@@ -298,7 +367,6 @@ pub(crate) enum VoiceCommand {
     /// The pong of a keep-alive ping arrived with the server's count of the bot's datagrams that decrypted (absent:
     /// 0): the voice task applies the transport rule.
     TcpPong { remote_good: u32 },
-    // ...
 }
 
 // bot:src/correlate.rs
@@ -308,178 +376,201 @@ impl Closed {
 }
 ```
 
-- `handle_inbound` (`bot:src/actor/live.rs:361-433`) keeps the pong's `good` with its timestamp:
-  `pong = Some((ping.timestamp, ping.good))` at `:374-376`.
-- `on_pong(live, timestamp, good)` (`:437-461`): in the `PongResult::Closed(closed)` arm, when `closed.is_keepalive()`,
-  `live.voice.notify(VoiceCommand::TcpPong { remote_good: good.unwrap_or(0) })` (absent = 0, as upstream's
-  `msg.good()`, `lib:src/transport.rs:371-372`). The barrier pongs of commands (D1) are not handed over; nor are
-  `Unknown` and `Lost` pongs. `notify` (not `notify_control`): one per keep-alive interval, like `PingTick`.
-- Why only keep-alive pongs (B04-2 A, §10): they are exactly the pongs upstream evaluates (the official client sends no
-  other `Ping`, via WP-L05 §2.1 `ServerHandler.cpp:614-674, 689-733`), and the cadence the library's timeline tests
-  prove (`lib:tests/transport_timeline.rs`, one pong 50 ms after each keep-alive tick). Barrier pongs come at the
-  command rate, up to 32 in flight (`ResourceLimits::max_in_flight`, `bot:src/config.rs:312`), and the voice task's
-  command channel holds 16 with 2 reserved for `CryptSetup` and `Close` (`bot:src/voice/mod.rs:60-64`): a burst of
-  pongs handed over one by one fills it, and `VoiceLink::play` then answers `PlayError::NotConnected`
-  (`bot:src/voice/mod.rs:312-327`) and `notify` drops a `PingTick`, a `Bandwidth` or a `ServerBandwidth` with a warn
-  line (`:334-343`). The prototype hands every pong over (`proto:209-219`) and has that defect; T2's test
-  `a_burst_of_barrier_pongs_does_not_crowd_out_a_play` pins it.
-- Until T3 the voice task's arm for `TcpPong` does nothing, so T2 changes no behaviour (§8).
-- A `TcpPong` lost to a full channel loses no information: the counters are cumulative and the next pong's deltas
-  include it (`Direction::count`, `lib:src/transport.rs:269-281`); it delays the evaluation by one interval.
+**The pongs.**
+- `handle_inbound` keeps the pong's `good` with its timestamp (`:374-376`).
+- `on_pong` (`:437-461`) acts only in its `PongResult::Closed(closed)` arm, and only when `closed.is_keepalive()`. It
+  then calls `live.voice.notify(VoiceCommand::TcpPong { remote_good: good.unwrap_or(0) })`.
+- No other pong reaches the voice task: not the barrier pongs, not `Unknown`, not `Lost`.
+- `is_keepalive` is exact: only `InFlight::keepalive` (`bot:src/actor/live.rs:214`) has no command
+  (`bot:src/actor/commands.rs:335` always sets one).
+
+**Why only keep-alive pongs (B04-2 A).**
+- They are upstream's evaluation points, and the cadence of the library's timeline tests.
+- Barrier pongs arrive at the command rate, with up to 32 in flight. Handed over one by one through `notify`, 14 of
+  them leave `capacity() <= CONTROL_RESERVE`:
+  - `play` then answers `NotConnected`;
+  - `notify` drops a `PingTick` or a bandwidth change (`bot:src/voice/mod.rs:60-64, 312-343`).
+- On a multi-thread runtime this is more likely than one might think. The woken voice task waits in the worker's LIFO
+  slot until the actor yields (review, B04-2).
+- A `TcpPong` lost to a full channel loses no count, since the counters are cumulative.
+
+**The order of the pings** (M-2; the owner, §13.0).
+- `keepalive_tick` (`:211-218`) calls `self.voice.notify(VoiceCommand::PingTick)` **before**
+  `self.control.try_send(WriterJob::Ping { .. })` and the FIFO push.
+- This is the order of upstream (`sendPingInternal`, §2.3) and of the library's integration note (`lib:src/transport.rs:36-38`).
+- It changes nothing else:
+  - the two sends go to different channels and neither depends on the other;
+  - the keep-alive count, the FIFO entry and the TCP ping's `CryptCounters` are untouched;
+  - at `b291c3f` the voice task's loss rule does not read the TCP pong, so T2 changes no behaviour.
+- It is not a guarantee. The voice task and the writer task race, so the wire order may still be TCP first. The timings
+  of §3.5 carry one tick of slack for that, and T3 tests both orders (§5.2).
+- No test can observe the order of two synchronous sends on two channels, so the line carries a comment citing upstream
+  and the library.
+
+Until T3, the voice task's arm for `TcpPong` does nothing.
 
 ### 3.4 `TunnelOnly` and connections without a UDP path (B04-3 A)
 
-`UdpState` exists only with a datagram path: `UdpMode::TunnelOnly`, a transport without an address (the in-memory
-connector), or a socket that could not be bound leave `TaskParts::udp` at `None` (`bot:src/voice/mod.rs`, `start`;
-`bot:src/voice/task.rs:92-93`). Then, as at `b291c3f`: no policy, no UDP ping, **no tunnelled ping**, voice on the
-tunnel, `TcpPong` ignored. Such a bot never sends a datagram, so Murmur never learns a UDP address for it and sends its
-voice over TCP already (via WP-L05 §2.1: `Server.cpp:1099` needs a known address); the upstream client in TCP mode
-sends neither a UDP nor a tunnelled ping (via WP-L05 §2.1, #7302). The prototype does the same (`L05:WP-L05.md`
-"Deviations", last item). The alternative, a `ForceTcp` policy whose plan asks for a tunnelled ping every tick
-(ADR-0052 D-10's letter), is B04-3 B.
+`UdpState` exists only with a datagram path. In these cases `TaskParts::udp` stays `None`, as at `b291c3f`:
+- `UdpMode::TunnelOnly`;
+- a transport without an address (the in-memory connector);
+- a socket that could not be bound.
+
+Such a connection has no policy, no UDP ping and no tunnelled ping (not even after T3t); its voice goes through the
+tunnel, and `TcpPong` is ignored.
+
+Murmur never learns a UDP address for such a bot (`sUdpSocket` starts invalid, §2.7), so it sends the bot's voice over
+TCP already. The upstream client in TCP mode sends no UDP ping (`forcedTcp`, §2.3) and no tunnelled ping.
 
 ### 3.5 Timing with the default settings
 
-Ticks every 5 s; `r` is the round trip of a TCP ping. The policy is created in `voice::start`, just before the
-`KeepAlive` (`bot:src/actor/live.rs:98-136`), so the keep-alive pong of the 20 s tick is `20 s + r` after the policy's
-start. Derived from `lib:src/transport.rs:272-287, 382-424` and the library's timelines (`L05:WP-L05.md`, timeline
-table).
+Assumptions:
+- ticks every 5 s; `r` is a TCP round trip;
+- `P` is the instant a path breaks, `H` the instant it heals;
+- all timings are measured from the policy's start (created in `voice::start`, before `KeepAlive`,
+  `bot:src/actor/live.rs:100, 131`).
 
-| Case | `b291c3f` (D11) | After (ADR-0052, B04-2 A) |
+**Slack.** Whether the server has counted a tick's UDP ping when it answers that tick's TCP ping is a race (§3.3). When
+it has not, the rise shows one tick later. Every bound below includes that tick; the "usually" column is the order the
+library documents. The owner does not need exact numbers (§13.0), and the ADR texts of T0 and T8 use the bounds.
+
+| Case | `b291c3f` (D11) | After (ADR-0052, B04-2 A): bound | Usually |
+| --- | --- | --- | --- |
+| UDP blocked from the start | fallback at the 20 s tick; marked | at the 20 s keep-alive pong (`20 s + r`); marked. Nothing ever rises, so the order does not matter | same |
+| UDP breaks mid-connection | `P + 10 s` to `P + 20 s` | `P + 15 s` to `P + 30 s` (re-derived by the review with the lag); **not marked** | — |
+| Return after a fallback | 5-10 s after `H` | 15-25 s after `H`: four pings must be counted each way | 15-20 s |
+| Remembered-broken start, UDP works | at the 5 s tick | at the 15 s or the 20 s pong | 15 s |
+| UDP round trip longer than a tick | never returns | returns | — |
+| Process stall or suspend over 15 s | fallback, marked | none (the ping gate) | — |
+| While on the tunnel | one UDP ping per tick | the same; the tunnelled ping is P-1 | — |
+
+**Non-default `Timeouts::ping_interval` `p`.**
+- The loss needs `max(20 s, 4 p)` of silence; the return needs four pings, about `4 p` to `5 p`.
+- `p = Duration::MAX` (no keep-alive) sends only the first ping and never falls back, as at `b291c3f`.
+- near keeps the defaults.
+
+**The relay outage of the conformance suite** (`bot:tests/conformance.rs:599-651`; review "Checked and sound").
+
+| Outage | `b291c3f` (fallback at `P + 10..20 s`) | After (fallback at `P + 15..30 s + r`) |
 | --- | --- | --- |
-| UDP blocked from the start, no mark | fallback at the 20 s tick (the first tick more than 15 s after the start); marked | fallback at the 20 s keep-alive pong (`20 s + r`; five pings attempted: the voice task's first and four ticks); marked (`remember: true`) |
-| UDP breaks in mid-connection | at the first tick more than 15 s after the last good UDP pong: 15-20 s after it | at the first keep-alive pong more than 20 s after the last observed rise, with four pings since: 20-30 s after the last datagram that got through; **not marked** |
-| Return after a fallback | two consecutive good pongs: 5-10 s | four good datagrams each way since the fallback; with one ping (and one echo) per tick, 15-20 s |
-| Remembered-broken start, UDP works | the second good pong, at the 5 s tick | the pong that shows four each way: the 15 s keep-alive pong (pings at 0, 5, 10, 15 s) |
-| Round trip of UDP above 5 s | never returns (an unanswered ping resets the run) | returns (counters, no matching) |
-| Process stall or suspend over 15 s, TCP alive | fallback at the first tick after it, marked | no fallback: one ping since the last rise (the ping gate, `UDP_LOSS_PINGS`) |
-| While on the tunnel | one UDP ping per tick | one UDP ping and one tunnelled ping per tick; one tunnelled ping at the fallback; at a remembered-broken start, one with the voice task's first ping |
+| 8 s | never a fallback | never a fallback |
+| 22 s | always a fallback | **sometimes**: the test would be flaky |
+| 35 s | — | always a fallback, at least about 5 s before the end of the outage |
 
-**Non-default `Timeouts::ping_interval` `p`.** `UDP_LOSS_AFTER` and `UDP_LOSS_PINGS` are fixed (D-7), so the loss
-needs `max(20 s, 4 p)` of silence (checked at keep-alive pongs) and the return four pings, `≈ 4 p`. At `b291c3f` it was
-the first tick after 15 s and two ticks. `p = Duration::MAX` (B03-1 C: no keep-alive) sends only the first ping and
-never falls back, as at `b291c3f`. near keeps the defaults (§2.6).
+The speaker in that test is the bot whose UDP breaks, and it plays throughout. Its tunnelled *audio* clears Murmur's
+flag, so these tests do not depend on P-1.
 
-**The relay outage of the conformance suite.** The relay drops both directions from the pause `P`
-(`bot:tests/conformance.rs:599-651`). The speaker plays throughout, so the server's count rises until `P`; the local
-count rises with the ping echoes, the last one sent at `T_k ≥ P - 5 s` and observed at its pong (`T_k + r`) or at the
-next (`T_k + 5 s + r`). The fallback is the first keep-alive pong more than 20 s after the last observed rise of a
-direction: between `P + 15 s` and `P + 30 s`. At `b291c3f` it was the first tick more than 15 s after the last good pong
-(`P - 5 s` to `P`): between `P + 10 s` and `P + 20 s`. Hence:
+### 3.6 Murmur's downstream after a fallback, without the tunnelled ping (T3)
 
-| Outage | `b291c3f` | After |
-| --- | --- | --- |
-| 8 s (`udp_outage_below_the_grace_period_is_repaired`) | never a fallback (< 10 s) | never a fallback (< 15 s) |
-| 22 s (`udp_outage_beyond_the_grace_period_is_repaired`) | always a fallback (≥ 20 s), 2-12 s on the tunnel | a fallback **only sometimes** (15-30 s): the test's `end > during` assertion would be flaky |
-| 35 s (proposed) | — | always a fallback, with at least 5 s on the tunnel for the listener to hear it |
+Without a tunnelled ping, Murmur keeps sending a bot's received voice to the bot's UDP address until it receives a
+`UDPTunnel` message from that bot (§2.7). For the bot's own audio this works as follows:
 
-That is the 22 s → 35 s of `L05:WP-L05.md` "Follow-ups" and B04-1: the outage must exceed the latest fallback (30 s)
-by enough tunnelled voice for the assertion. The test helper's classifier changes from "below 15 s: stays on UDP" to an
-honest three-way rule (§5.4).
-
-### 3.6 The tunnelled ping and Murmur's downstream
-
-Under B04-1 A, a bot that falls back sends a `UDPTunnel` ping at once and one per tick while on the tunnel. On Murmur
-the first one moves the bot's downstream to TCP (via WP-L05 §2.1: the flag `aiUdpFlag` drops on any tunnelled
-message, `Server.cpp:1785-1795`, and only UDP audio sets it back, `:1038`). Consequences:
-
-- A silent bot with raw receive (a listener or recorder) receives the channel's voice again after its fallback; at
-  `b291c3f` it kept receiving nothing until it talked or reconnected. T5's new conformance test proves it on Murmur.
-- A bot that does not receive (near's: raw receive off) now receives the channel's voice over its TLS connection
-  during a fallback and drops it in the actor (`bot:src/actor/live.rs:514-528`, `tunnel_packet` without a sink). At
-  `b291c3f` the same happened as soon as the bot played anything through the tunnel, since any tunnelled audio clears
-  the flag; near's bots are music players, so the cost is the one they already had while playing.
-- About a dozen bytes per 5 s on the TCP connection; `UDPTunnel` is not rate-limited by Murmur (`fake:src/ratelimit.rs:1-8`
-  lists the rate-limited types after `Messages.cpp`), and a tunnelled ping is not a TCP `Ping`, so it creates no FIFO
-  entry, no liveness count and no pong (Murmur decodes and drops it, via WP-L05 §2.1 `Server.cpp:1798-1816`; the fake
-  drops it too, `fake:src/voice.rs:115-131`).
-- On a non-Murmur server the reaction to a tunnelled ping is unverified (ADR-0052 R-1): F-B04-2.
+- **A bot that plays during a fallback** sends its audio through the tunnel. The first frame clears the flag, so Murmur
+  sends the channel's voice over TCP:
+  - with raw receive, the bot hears it;
+  - without raw receive (near), the actor drops it (`bot:src/actor/live.rs:517`).
+  This is the same as at `b291c3f`.
+- **A silent bot during a fallback** keeps a UDP downstream:
+  - it receives nothing if the path is broken that way;
+  - it receives normally if only its upstream is broken.
+  This is the same as at `b291c3f`, and it is what P-1 is about.
+- **After the return to UDP**, the flag returns to 1 only with the bot's next UDP audio. A bot that played through the
+  tunnel and is silent after the return keeps a TCP downstream until it plays again. This is the same as at `b291c3f`;
+  §4 row 14 lists it.
 
 ### 3.7 The keep-alive, the connection budget and reconnects
 
-- **Keep-alive** (WP-L03's `KeepAlive`, `bot:src/actor/live.rs:202-221`, `:437-440`): unchanged. The policy never ends
-  a connection; a dead TCP path still ends at the fifth tick and takes the voice task with it. The forwarding of §3.3
-  sits after `live.keepalive.on_pong()` and changes nothing in the liveness count.
-- **Connection budget** (D25): untouched. The transport rule opens no TCP connection and causes no reconnect; the
-  tunnelled ping travels on the existing connection.
-- **Reconnects** (D6): each connection gets a fresh policy, `PingClock` and `ResyncRule`; the `known_broken` flag is the
-  one thing that crosses connections, as at `b291c3f`, with the new meaning of §3.2 (set only when a direction never
-  worked in the connection, cleared at a return, left alone by a mid-connection fallback).
-- **The TCP pings' counters** (`PingSource`, `CryptCounters`) are unchanged: the voice task publishes them after each
-  datagram as before.
+- **Keep-alive** (`bot:src/actor/live.rs:202-221, 437-440`): unchanged. The policy never ends a connection. The
+  forwarding of §3.3 comes after `keepalive.on_pong()`; the order change of §3.3 does not touch the liveness count.
+- **Connection budget** (D25): untouched. The rule opens no connection and causes no reconnect.
+- **Reconnects** (D6): each connection gets a fresh policy, `PingClock` and `ResyncRule`. Only `known_broken` crosses
+  connections, with the meaning of §2.3.
+- **`CryptCounters` on TCP pings**: unchanged.
 
 ### 3.8 Error model
 
-No new error type or variant. Encoding failures of a ping are warn lines as at `b291c3f`; a full voice lane drops a
-tunnelled ping with a debug line; a full command channel drops a `TcpPong` with `notify`'s warn line (§3.3).
-`PlayError`, `PlaybackEnd`, `VoiceUnavailable` and `DisconnectReason` are unchanged.
+No new error type or variant.
+- A ping that fails to encode is a warn line.
+- A `TcpPong` that does not fit is dropped with `notify`'s warn line.
+- `PlayError`, `PlaybackEnd`, `VoiceUnavailable` and `DisconnectReason` are unchanged.
 
 ### 3.9 Concurrency, ownership, cancellation
 
-- `TransportPolicy`, `PingClock` and `ResyncRule` are plain values owned by the voice task inside `UdpState`; nothing
-  is shared, no lock is added (`lib:src/transport.rs:296-298`: "a plain value owned by the task that runs the
-  connection").
-- The actor-to-voice path is the existing bounded `mpsc` command channel (`CHANNEL_CAPACITY` 16); `TcpPong` adds one
-  message per keep-alive interval, as `PingTick` does. No task, channel or timer is added.
-- `known_broken` stays an `Arc<AtomicBool>` owned by the actor for the bot's lifetime and written by the voice task
-  (`Relaxed`, as at `b291c3f`: one writer at a time, read only when the next voice task starts).
-- Cancellation: unchanged. The voice task ends with its connection (`Close`, or the actor dropping its end); the policy
-  ends with it. Every method of the library's types is synchronous and has no `.await` (`lib:src/transport.rs`,
-  ADR-0052 "Consequences").
-- Clock: `tokio::time::Instant::now()` at each call site, so the paused-clock tests drive the rule (ADR-0052 D-4 A).
+- `TransportPolicy`, `PingClock` and `ResyncRule` are plain values owned by the voice task. Nothing is shared and no
+  lock is added.
+- `TcpPong` takes the existing bounded command channel, once per keep-alive interval. No task, channel or timer is
+  added.
+- `known_broken` keeps one writer at a time (`Relaxed`).
+- Cancellation is unchanged. The library's methods are synchronous.
+- The clock is `tokio::time::Instant::now()`, so paused-clock tests drive it.
 
 ### 3.10 Public API diff
 
-None for `mumble-bot` and `mumble-bot-fake` (types, signatures, variants, texts). Doc changes of public items:
-`UdpMode::Auto` (the rule, its numbers, the tunnelled ping, the mark), README "UDP and the TCP tunnel". Internal items
-removed: `UdpPolicy`, `PingPlan`, `PongOutcome`, `LOSS_AFTER`, `RECOVERY_PONGS`, the bot's `ResyncRule` and
-`RESYNC_AFTER` (all `pub(super)`). Internal items added: `PingClock` (`pub(super)`), `VoiceCommand::TcpPong`
-(`pub(crate)` enum), `Closed::is_keepalive` (`pub(crate)`), `VoiceTask::{tcp_pong, tunnel_ping}`, `transport_of`
-(private). `mumble-bot-fake` needs no change.
+**None** for `mumble-bot` and `mumble-bot-fake`.
 
-The transport state (`TransportState`, `FallbackCause`) stays internal: no consumer asks for it (near reads nothing of
-the transport, §2.6). Exposing it later is additive (a `BotStats` field or an `Event` variant; `Event` is
-`#[non_exhaustive]`), registered as F-B04-1.
+Doc changes:
+- `UdpMode::Auto`;
+- README "UDP and the TCP tunnel".
 
-### 3.11 Documentation
+Internal items removed: `UdpPolicy`, `PingPlan`, `PongOutcome`, `LOSS_AFTER`, `RECOVERY_PONGS`, the bot's
+`ResyncRule` and `RESYNC_AFTER`.
 
-- `UdpMode::Auto` (`bot:src/config.rs:102-111`): starts on UDP unless the bot's in-memory mark is set; a UDP ping with
-  every keep-alive, also on the tunnel; the official client's counters, checked at keep-alive pongs: fallback when a
-  direction has not risen for more than 20 s while four pings went out (about 20 s on a path broken from the start,
-  20-30 s after a break), return after four good datagrams each way (about 15-20 s); the mark only when a direction
-  never worked in the connection; a tunnelled ping while on the tunnel so that the server moves the bot's incoming
-  voice to TCP; the thresholds do not scale with `ping_interval`. librumble's `transport::TransportPolicy` named as the
-  implementation.
-- README `:191-200`: the same in prose; `TunnelOnly` and the in-memory connector as before.
-- Module docs of `voice` (`bot:src/voice/mod.rs:9-11`) and `voice::task` (`bot:src/voice/task.rs:1-12`), and the comment
-  of the UDP receive error (`:466-469`: "the policy finds out ... by the missing pongs" becomes "by the counters"). The
-  comment of `keepalive_tick` (`bot:src/actor/live.rs:217`).
-- `Bot::play` (`bot:src/bot.rs:526-527`) stays true and unchanged.
+Internal items added:
+- `PingClock`;
+- `VoiceCommand::TcpPong`;
+- `Closed::is_keepalive`;
+- `VoiceTask::tcp_pong`;
+- `transport_of`;
+- `MemoryPeer::fail_sends` (test support);
+- `VoiceTask::tunnel_ping`, in T3t only.
+
+The transport state stays internal (F-B04-1).
+
+### 3.11 Documentation (T3)
+
+**`UdpMode::Auto`** describes:
+- a start on UDP unless the in-memory mark is set;
+- a UDP ping with every keep-alive, on either route;
+- the official client's counters, checked at keep-alive pongs: the fallback after about 20 s on a path broken from the
+  start and 15-30 s after a break, and the return after four good datagrams each way (15-25 s);
+- that the mark is set only when a direction never worked in the connection;
+- that the thresholds do not scale with `ping_interval`;
+- that librumble's `transport::TransportPolicy` is the implementation.
+
+The doc gives no exact instants. Also changed:
+- the README `:191-200`, in prose;
+- the module docs of `voice` and `voice::task`;
+- the comment of the UDP receive error (`:466-469`);
+- the comment of `keepalive_tick`.
 
 ---
 
 ## 4. Behaviour changes, one by one
 
+Rows 1-15 come with T2-T5, rows 16-19 with T3t (P-1).
+
 | # | Aspect | Before (`b291c3f`) | After | Observable? | Proved by |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Signal | UDP pongs matched to outstanding pings | the server's `good` from keep-alive pongs and the local crypt `good` (every datagram that decrypts, voice included) | timing only | `stays_on_udp_while_both_directions_count`; the changed `udp_tests` of §5.1 |
-| 2 | Loss at the start | first tick > 15 s after the start (20 s) | the 20 s keep-alive pong, `20 s + r` | same instant up to `r` | `falls_back_at_the_20s_pong_when_nothing_is_received` (task), `udp_blocked_from_the_start_falls_back_and_pings_through_the_tunnel` (fake, T4) |
-| 3 | Loss in mid-connection | 15-20 s after the last good pong | 20-30 s after the last datagram counted | yes, up to 10 s more voice lost | `mid_connection_break_falls_back_and_recovers` (fallback at the 35 s pong); conformance `udp_outage_beyond_the_grace_period_is_repaired` (35 s) |
-| 4 | Return | two consecutive pongs, 5-10 s | four each way, 15-20 s | yes, longer on the tunnel | `mid_connection_break_…` (return at 55 s), `a_lossy_path_returns_once_four_echoes_arrived`, `known_broken_server_starts_on_tunnel_after_reconnect_and_recovers` (15 s) |
-| 5 | Long UDP round trip (> tick) | never returns | returns | yes | `a_lossy_path_returns_once_four_echoes_arrived` (echoes late and missing); the library's `a_lossy_path_does_not_flap` |
-| 6 | Stray pong | resets the run of good pongs | counts as a good datagram; no RTT sample | timing only | `a_stray_pong_is_not_a_round_trip` |
-| 7 | Mark | set at every fallback, cleared at every return | set only when a direction never rose in the connection; cleared at a return; left by a mid-connection fallback | yes: the next connection starts on UDP after a mid-connection break | `mid_connection_break_…` (`!broken`), `known_broken_is_not_persisted`, `falls_back_at_the_20s_pong_…` (`broken`) |
-| 8 | Tunnelled ping | none | one at the fallback, one per tick on the tunnel, one at a remembered-broken start; timestamp never 0 | yes, on the wire (`UDPTunnel` Ping) | `udp_pings_continue_while_on_tunnel` (4), `falls_back_at_the_20s_pong_…` (1 at the move), `known_broken_server_starts_…` (1 at the start, timestamp ≥ 1), T4's fake test; conformance `a_silent_listener_hears_through_the_tunnel_after_its_udp_breaks` |
-| 9 | Murmur's downstream to a silent bot during a fallback | stays on the dead UDP path | moves to TCP | yes | conformance `a_silent_listener_hears_…` (T5), with its mutant |
-| 10 | Resync | any decrypt error counts | only `Rejected`; `TooShort` ignored | barely (a datagram under the header size) | `a_datagram_shorter_than_a_header_asks_for_no_resync`; unchanged `resync_request_follows_upstream_5s_rule`, `a_good_datagram_postpones_the_resync_request`, `a_long_outage_is_repaired_by_the_resync_through_the_actor` |
-| 11 | Pongs the actor hands to the voice task | none | keep-alive pongs, with `good` (absent = 0) | internal | `a_keepalive_pong_hands_the_servers_count_to_the_voice_task`, `a_barrier_pong_is_not_handed_to_the_voice_task`, `a_burst_of_barrier_pongs_does_not_crowd_out_a_play` (T2) |
-| 12 | Stall or suspend > 15 s | fallback and mark | none | yes | the library's `a_stall_without_pings_is_not_a_loss`, `suspend_like_gap` (not repeated in the bot) |
-| 13 | Non-default `ping_interval` | 15 s at ticks, two pongs | `max(20 s, 4 p)`, four pings | yes, for such configurations | documented (§3.11); the library's constants tests |
-| 14 | `TunnelOnly`, no UDP path | no UDP, no ping | the same (B04-3 A) | no | `tunnel_only_has_no_udp_socket_and_no_udp_ping` (exactly 4 `UDPTunnel` frames, unchanged), `a_connection_without_udp_sends_no_tunnelled_ping` (T3) |
-| 15 | RTT statistics | from matched pongs | the same (`PingClock`) | no | `crypt_counters_and_rtt_are_published_for_the_pings`, `the_rtt_is_measured_from_the_matching_ping` |
-| 16 | Allocations of the UDP send path | 0 per ping and per frame | 0 | no | `the_udp_send_path_allocates_nothing` (unchanged; kills the prototype's owned `encode_ping`) |
-| 17 | Logs | "no UDP pong for too long", "UDP pongs are back" | the fallback with its cause and `remember`; "UDP works again" | logs only | none asserts log text |
-| 18 | Dependency graph | librumble `6132f2e` | `c156822`; no crates.io change | build only | `cargo deny check` |
+| 1 | Signal | UDP pongs matched to pings | the server's `good` from keep-alive pongs and the local crypt `good` | timing | `stays_on_udp_while_both_directions_count`; the tests of §5.1 |
+| 2 | Loss at the start | the 20 s tick | the 20 s keep-alive pong | same instant, give or take `r` | `falls_back_at_the_20s_pong_when_nothing_is_received`; T4 |
+| 3 | Loss mid-connection | `P + 10..20 s` | `P + 15..30 s` | up to 10 s more voice lost | `mid_connection_break_…` in both orders; conformance 35 s |
+| 4 | Return | 5-10 s | 15-25 s | longer on the tunnel | `mid_connection_break_…`, `known_broken_server_starts_…` in both orders, `a_lossy_path_returns_once_four_echoes_arrived` |
+| 5 | Round trip longer than a tick | never returns | returns | yes | `a_lossy_path_returns_once_four_echoes_arrived` |
+| 6 | Stray pong | resets the run | counts as a datagram; no RTT sample | timing | `a_stray_pong_is_not_a_round_trip` |
+| 7 | Mark | at every fallback | only when a direction never rose; cleared at a return | the next connection starts on UDP after a mid-connection break | `mid_connection_break_…`, `known_broken_is_not_persisted`, `falls_back_at_the_20s_pong_…`, `a_server_that_counts_nothing_…` |
+| 8 | Failed UDP send | — | still counts as an attempted ping | a route that vanished falls back | `a_ping_that_cannot_be_sent_still_counts_as_attempted` |
+| 9 | Upstream-only break while others talk | fallback (no pongs) | fallback `CannotSend`, although the local count rises | yes | `a_server_that_counts_nothing_falls_back_while_echoes_arrive` |
+| 10 | Resync | any decrypt error counts | only `Rejected` | barely | `a_datagram_shorter_than_a_header_asks_for_no_resync`; the 3 resync tests, unchanged |
+| 11 | Pongs handed to the voice task | none | keep-alive pongs, with `good` (absent = 0) | internal | the three T2 tests |
+| 12 | Ping order | TCP ping queued first | UDP ping asked for first | the server's count usually includes the tick's ping | the rig's two orders (§5.2) |
+| 13 | Stall or suspend | fallback and mark | none | yes | the library's `a_stall_without_pings_is_not_a_loss` |
+| 14 | Downstream after the return, for a bot that played through the tunnel and then stays silent | TCP until its next UDP audio | the same | no change | — (Murmur, §3.6) |
+| 15 | `TunnelOnly`, no UDP path | no UDP | the same | no | `tunnel_only_has_no_udp_socket_and_no_udp_ping` (4 frames, unchanged) |
+| — | RTT, allocations, logs, dependencies | — | RTT unchanged; 0 allocations, the pong path included; new log texts; librumble `c156822` | — | `crypt_counters_and_rtt_…`, `the_udp_send_path_allocates_nothing` (extended), `cargo deny check` |
+| 16 | *(T3t)* Tunnelled ping | none | per the librumble outcome and B04-4 | on the wire | §5.5 |
+| 17 | *(T3t)* Downstream of a silent bot during a fallback | stays on the dead UDP path | moves to TCP | yes | conformance `a_silent_listener_hears_…` |
+| 18 | *(T3t, D-10 whole)* Downstream of a silent bot after the return | as row 14 | TCP for the rest of the connection, or until it plays over UDP: a bot that never plays never gets UDP back | yes | — (Murmur) |
+| 19 | *(T3t, D-10 whole)* An idle bot without raw receive during a fallback, or after a remembered-broken start | no TCP downstream while idle | the channel's voice over TLS, dropped in the actor | cost only | — (§10.5) |
 
 ---
 
@@ -487,110 +578,188 @@ the transport, §2.6). Exposing it later is additive (a `BotStats` field or an `
 
 ### 5.1 Existing tests
 
-- **Removed with the bot's rules** (`bot:src/voice/udp.rs` tests): `starts_on_udp_unless_known_broken`,
-  `udp_has_fifteen_seconds_of_grace_and_falls_back_at_the_first_tick_after`, `a_good_pong_renews_the_grace`,
-  `recovery_needs_two_consecutive_good_pongs`, `an_unanswered_ping_resets_the_run_of_good_pongs`,
-  `a_pong_that_is_not_outstanding_resets_the_run`, `a_lossy_path_does_not_flap`, `resync_waits_for_five_quiet_seconds`,
-  `resync_requests_are_five_seconds_apart`, `a_good_datagram_postpones_the_resync` (10). Their subjects are tested in
-  librumble (`lib:src/transport.rs` tests 25, `lib:src/voice.rs` resync tests 3, `lib:tests/transport_timeline.rs` 8;
-  `L05:WP-L05.md` "Verification").
-- **Kept, on `PingClock`:** `timestamps_are_milliseconds_since_the_connection_and_strictly_increase` (with `last()`),
-  `the_rtt_is_measured_from_the_matching_ping` (with a stray timestamp), `only_the_last_four_pings_stay_outstanding`
-  (`proto:783-923`).
-- **Changed in `bot:src/voice/udp_tests.rs`** (`proto:925-1196`, rebased): the rig's `tick_at` follows each tick with
-  the TCP pong carrying the server's count (`self.server.crypt.good()`), as the actor does after T2, and its collector
-  records tunnelled pings instead of panicking on them (`bot:src/voice/udp_tests.rs:174-181`). Renamed or re-timed:
-  `no_fallback_within_15s_grace` → `no_fallback_within_20s`; `falls_back_after_15s_without_good_pong_at_start` →
-  `falls_back_at_the_20s_pong_when_nothing_is_received` (marked; one tunnelled ping at the move);
-  `mid_connection_break_falls_back_and_recovers` (no change through the 30 s pong, fallback at the 35 s pong, not
-  marked, return at the 55 s pong); `a_transient_receive_error_does_not_stop_udp_from_recovering` (return at the 20 s
-  pong); `a_single_receive_error_is_retried_at_once` (asserts the two pongs read, `crypt.good == 2`);
-  `udp_pings_continue_while_on_tunnel` (+ four tunnelled pings); `single_pong_on_lossy_path_does_not_switch_back` →
-  `a_lossy_path_returns_once_four_echoes_arrived`; `mismatched_pong_resets_consecutive_good` →
-  `a_stray_pong_is_not_a_round_trip`; `known_broken_server_starts_on_tunnel_after_reconnect_and_recovers` (one
-  tunnelled ping at the start, with a timestamp ≥ 1; return at the 15 s pong).
-- **Pass unchanged through the new rule** (checked by reading against §3.5): `udp_used_from_the_start`,
-  `repeated_receive_errors_are_limited_to_one_attempt_per_second`,
-  `a_play_whose_caller_is_gone_leaves_the_running_playback_alone`, `known_broken_is_not_persisted` (fallback
-  `CannotReceive` at the 20 s pong: the server counts the pings, no echo comes back, so the local count never rose and
-  the mark is set), `bitrate_recomputed_on_transport_switch` (the same fallback), `crypt_counters_and_rtt_are_published_for_the_pings`,
-  `a_decrypt_iv_resync_of_the_server_is_counted`, `resync_request_follows_upstream_5s_rule` (24-byte garbage is
-  `Rejected`), `a_good_datagram_postpones_the_resync_request`, `a_long_outage_is_repaired_by_the_resync_through_the_actor`;
-  every test of `bot:src/voice/task.rs` (its rig has no UDP path, `:764-821`), the allocation tests (`:1832-1930`), and
-  `tests/voice_udp.rs` (real time, under a second, far below 20 s).
-- `the_receive_pause_is_cleared_once_it_is_over` (`bot:src/voice/task.rs:1702-1725`) builds a `UdpState` literal: it gains
-  the `clock` field and the library's types.
+**Removed** (`bot:src/voice/udp.rs`, 10 tests):
+- `starts_on_udp_unless_known_broken`;
+- `udp_has_fifteen_seconds_of_grace_…`;
+- `a_good_pong_renews_the_grace`;
+- `recovery_needs_two_consecutive_good_pongs`;
+- `an_unanswered_ping_resets_…`;
+- `a_pong_that_is_not_outstanding_resets_the_run`;
+- `a_lossy_path_does_not_flap`;
+- the three resync tests.
+
+Their subjects are tested in librumble: 25 transport tests, 3 resync tests and 8 timelines.
+
+**Kept**: the 3 `PingClock` tests (`proto:783-923`).
+
+**Changed in `udp_tests.rs`.**
+
+*The rig:*
+- `tick_at` follows each tick with a `TcpPong` carrying the server's count (`proto:976-1004`), after the server has
+  collected the tick's ping. That is the library's order.
+- A second helper, `tick_at_late`, sends the `TcpPong` with the count read **before** the server collects (M-2).
+- Without T3t the collector still panics on a non-audio tunnel packet, so any tunnelled ping fails the test loudly.
+- **The route is observed through audio.** `probe_route()` plays one 20 ms frame and reports `Tunnel` if it reached the
+  tunnel collector and `Udp` otherwise. The prototype used the count of tunnelled pings for this, which T3 does not send.
+  - A probe sent over a cut link costs the bot one nonce. The server's crypt state tolerates the gap, as it does on a
+    real lossy network.
+  - The implementer checks this with `a_long_outage_is_repaired_by_the_resync_through_the_actor` still passing.
+
+*Renamed or re-timed (prototype, rebased):*
+- `no_fallback_within_15s_grace` → `no_fallback_within_20s`.
+- `falls_back_after_15s_…` → `falls_back_at_the_20s_pong_when_nothing_is_received`: marked, and a probe goes through
+  the tunnel.
+- `mid_connection_break_falls_back_and_recovers`, in the library's order:
+  - `Udp` through the 30 s pong;
+  - `Tunnel` after the 35 s pong, not marked;
+  - the return after the 55 s pong.
+- `a_transient_receive_error_…`: the return at the 20 s pong.
+- `a_single_receive_error_is_retried_at_once`: `crypt.good == 2`.
+- `udp_pings_continue_while_on_tunnel`.
+- `single_pong_on_lossy_path_…` → `a_lossy_path_returns_once_four_echoes_arrived`.
+- `mismatched_pong_…` → `a_stray_pong_is_not_a_round_trip`.
+- `known_broken_server_starts_on_tunnel_after_reconnect_and_recovers`: the return at the 15 s pong.
+
+*Unchanged, checked by reading:*
+- `udp_used_from_the_start`;
+- `repeated_receive_errors_…`;
+- `a_play_whose_caller_is_gone_…`;
+- `known_broken_is_not_persisted`: `CannotReceive` at the 20 s pong; marked, because the local count never rose;
+- `bitrate_recomputed_on_transport_switch`;
+- `crypt_counters_and_rtt_…`;
+- `a_decrypt_iv_resync_…`;
+- the three resync tests (24-byte garbage is `Rejected`);
+- `a_long_outage_is_repaired_…`;
+- every test of `task.rs`;
+- `tests/voice_udp.rs`.
+
+`the_receive_pause_is_cleared_once_it_is_over` gains the `clock` field.
 
 ### 5.2 Added tests, with the mutant each one kills
 
-Each mutant runs on a scratch copy with its own `CARGO_TARGET_DIR` (LESSONS L9, L10, L11, L18); the result goes into
-the commit body. When the disk has no room for a copy, the mutant is skipped and the commit body says so (L18).
+Each mutant runs on a scratch copy with its own `CARGO_TARGET_DIR`, only with at least 5 GB free, and the copy is
+deleted afterwards (LESSONS L9, L10, L16, L18). The result goes into the commit body. Without the disk, the mutant is
+skipped and the body says so.
 
-| Test | Task, place | Asserts | Kills |
+| Test | Task | Asserts | Kills |
 | --- | --- | --- | --- |
-| `a_keepalive_pong_hands_the_servers_count_to_the_voice_task` | T2, `bot:src/actor/live.rs` tests (`Live::detached`, `:150-181`, with a `VoiceLink::Running` whose command receiver the test holds) | `keepalive_tick(Tick::Ping)`, then `handle_inbound` with the pong `Ping { timestamp, good: Some(7) }`: the receiver holds `PingTick`, then `TcpPong { remote_good: 7 }`; a second round with `good: None` gives `remote_good: 0` | no forwarding; `good` read from another field; `unwrap_or` of another value |
-| `a_barrier_pong_is_not_handed_to_the_voice_task` | T2, same place (a command entry in the FIFO, as `bot:src/actor/commands.rs:953-1007` builds them) | the barrier pong closes the window and the receiver holds no `TcpPong` | forwarding every pong (the prototype) |
-| `a_burst_of_barrier_pongs_does_not_crowd_out_a_play` | T2, same place | 32 command windows closed by their pongs while the voice task does not run, then `VoiceLink::play`: the play request reaches the command channel (not answered `NotConnected`) | forwarding every pong: after 14 `TcpPong` only the reserve of 2 is left, and the play is refused (§3.3) |
-| `stays_on_udp_while_both_directions_count` | T3, `bot:src/voice/udp_tests.rs` | five minutes of ticks, every ping answered and counted, a playback running: never a tunnelled ping, the mark never set, audio only over UDP | `remote_good` passed as 0 or as the local count; `on_tcp_pong` fed the previous tick's counters |
-| `a_datagram_shorter_than_a_header_asks_for_no_resync` | T3, `udp_tests.rs` | at 6 s a 3-byte datagram: no request; then a 24-byte one that does not decrypt: one request | `Decrypt(_)` mapped to `on_decrypt_failure` (the `b291c3f` arm) |
-| `a_connection_without_udp_sends_no_tunnelled_ping` | T3, `bot:src/voice/task.rs` tests (rig without a UDP path) | ten `PingTick` and `TcpPong { remote_good: 0 }` over 60 s of paused time: the lane holds no ping, a playback's frames all arrive | a `ForceTcp` policy for a connection without UDP (B04-3 B) |
-| changed `falls_back_at_the_20s_pong_when_nothing_is_received` | T3 | marked; exactly one tunnelled ping right after the move | `known_broken` ignoring `memory_update`; no tunnelled ping at `FellBack` |
-| changed `mid_connection_break_falls_back_and_recovers` | T3 | no fallback through the 30 s pong, fallback at the 35 s pong, `!broken`; return at the 55 s pong | `known_broken.store(to == Tunnel)` (the `b291c3f` rule); `on_udp_ping_sent` not called (never falls back) |
-| changed `known_broken_server_starts_on_tunnel_after_reconnect_and_recovers` | T3 | a tunnelled ping at the start whose timestamp is ≥ 1 | `.max(1)` dropped (timestamp 0) |
-| `the_udp_send_path_allocates_nothing` (unchanged) | T3 | 0 allocations for 50 frames and 50 pings | `ping_tick` through the owned `encode_ping` (`proto:356`) |
-| `udp_blocked_from_the_start_falls_back_and_pings_through_the_tunnel` | T4, `bot:tests/voice_udp.rs`, `#[tokio::test(start_paused = true)]` | a bot of the fake backend whose UDP peer is a bound socket the test never reads (`set_udp_peer`, `tests/support/mod.rs:65`): no `UDPTunnel` frame before the fallback; at the **25 s** keep-alive pong a tunnelled `Ping` (timestamp ≥ 1) arrives at the fake, then one per tick; a playback started afterwards arrives as tunnelled audio | the actor not forwarding (no fallback ever); no tunnelled ping at the move; `plan.tunnel` ignored at ticks |
+| `a_keepalive_pong_hands_the_servers_count_to_the_voice_task` | T2, `actor/live.rs` tests (`Live::detached`, the voice command receiver held by the test) | after a keep-alive tick and its pong `good: Some(7)`, the receiver holds `PingTick` and `TcpPong { remote_good: 7 }`; with `good: None`, `remote_good: 0` | no forwarding; another field; another default |
+| `a_barrier_pong_is_not_handed_to_the_voice_task` | T2 | a command's barrier pong closes its window, and no `TcpPong` follows | forwarding every pong (`proto:209-219`) |
+| `a_burst_of_barrier_pongs_does_not_crowd_out_a_play` | T2 | 32 windows closed while the voice task does not run, then `VoiceLink::play` reaches the channel | the same mutant. Kept, although redundant, because it pins the consequence (§13, B04-2) |
+| `stays_on_udp_while_both_directions_count` | T3 | five minutes, every ping answered, a playback running: always `Udp`, never marked | `remote_good` passed as 0 |
+| `a_ping_that_cannot_be_sent_still_counts_as_attempted` | T3 | `MemoryPeer::fail_sends(u32::MAX)` (the peer of `fail_recvs`, `bot:src/voice/datagram.rs:128`): every send fails; the fallback comes at the 20 s pong; marked | `on_udp_ping_sent` called only on `Ok` (M-3 a) |
+| `a_server_that_counts_nothing_falls_back_while_echoes_arrive` | T3 | pings answered, so the local count rises, while every `TcpPong` carries `remote_good: 0`: `Tunnel` after the 20 s pong, marked | the local count passed as `remote_good` (M-3 b) |
+| `a_datagram_shorter_than_a_header_asks_for_no_resync` | T3 | a 3-byte datagram at 6 s, a 24-byte one that does not decrypt at **7 s**: exactly one request, at 7 s | `Decrypt(_)` → failure (the `b291c3f` arm): two requests. `TooShort` → `on_decrypted`: none (m-6) |
+| `mid_connection_break_…_when_the_pong_comes_first` | T3, `tick_at_late` | the same scenario: `Tunnel` after the 40 s pong, the return one tick later than in the library's order | proves the one-tick slack of §3.5 (M-2) |
+| `known_broken_server_…_when_the_pong_comes_first` | T3, `tick_at_late` | the return after the 20 s pong | the same |
+| changed `mid_connection_break_falls_back_and_recovers` | T3 | the exact pongs above; `!broken` | `known_broken.store(to == Tunnel)`; `on_udp_ping_sent` never called; **`on_tcp_pong` fed the previous tick's counts** (M-3 c: the exact pongs move) |
+| changed `falls_back_at_the_20s_pong_…` | T3 | marked | `known_broken` ignoring `memory_update` |
+| `the_udp_send_path_allocates_nothing`, **extended** | T3 | each iteration also handles one `TcpPong` with a rising count, all within 20 s of the start, so the route does not change: 0 allocations (m-9) | `ping_tick` through the owned `encode_ping` (`proto:356`); an allocation on the evaluation path |
+| `udp_blocked_from_the_start_falls_back_through_the_actor` | T4, `tests/voice_udp.rs`, paused clock | see below | the actor not forwarding (no fallback ever) |
 
-Why 25 s in the fake test and 20 s at the task level: the fake answers a TCP ping in zero virtual time and the policy
-starts in the same instant as the keep-alive, so the 20 s pong is exactly 20 s after the start, which is not "more
-than 20 s" (`Direction::stale`, `lib:src/transport.rs:285-287`); the 25 s pong is the first. With any round trip, as in
-the task rig (10 ms settles) and on a real network, it is the 20 s pong. WP-L05's review made the same point for its
-timelines (R5-05). The test asserts 25 s and says why in a comment.
+**`udp_blocked_from_the_start_falls_back_through_the_actor`.** The bot's UDP peer is a bound socket the test never
+reads (`set_udp_peer`). The test:
+- at 19.98 s installs `Script::new().sleep(50 ms)` on the connection (`fake:src/script.rs`; afterwards the model takes
+  over), so the 20 s TCP ping is answered at about 20.03 s;
+- plays one frame at 19 s: no `UDPTunnel` audio reaches the fake;
+- plays one at 20.2 s: tunnelled audio arrives.
 
-The fake test runs with a real UDP socket under the paused clock. tokio advances a paused clock whenever the runtime
-has nothing to do, whatever IO is registered; the socket never receives anything (the peer never answers, and loopback
-reports no error for a bound port), so nothing races the clock. The test fails, never passes silently, if a datagram
-arrives (§9).
+This asserts the fallback at the **20 s** pong, as §4 row 2 says, without relying on the exact boundary of a zero
+round trip. This is the remedy of librumble's review R5-05 (`L05:plans/WP-L05-udp-transport-policy.review.md:164-178`);
+the exact boundary keeps its unit test in librumble (m-1).
 
 ### 5.3 Gates (every task)
 
-One `&&`-chained command (LESSONS L12), `CARGO_BUILD_JOBS=2`:
+One `&&`-chained command (LESSONS L12), with `CARGO_BUILD_JOBS=2`:
 
 `cargo fmt --check && cargo clippy -p mumble-bot --all-targets -- -D warnings && cargo clippy -p mumble-bot-fake --all-targets -- -D warnings && RUSTDOCFLAGS='-D warnings' cargo doc --no-deps && cargo test -p mumble-bot && cargo test -p mumble-bot-fake`
 
-plus `cargo deny check` in T1 (the only lockfile change). The whole `mumble-bot` suite runs before every commit of T1-T5
-(LESSONS L6, L14); README doc tests included. T5 also compiles the conformance binary (`cargo test -p mumble-bot --test
-conformance --no-run`).
+Plus:
+- `cargo deny check` in T1 and T1′;
+- `cargo test -p mumble-bot --test conformance --no-run` in T5 and T5t.
 
-Expected counts (`mumble-bot`, 625 passed and 39 ignored at `b291c3f`): T1 625; T2 628 (+3); T3 621 (−10 removed, +3
-added); T4 622; T5 622 passed, 40 ignored (one conformance test added). `mumble-bot-fake` stays at 186.
+Expected counts for `mumble-bot` (625 passed, 39 ignored at `b291c3f`):
 
-### 5.4 Murmur conformance (reviewer, Docker, once; `CLAUDE.md` "Commands")
+| After | Passed | Ignored | Change |
+| --- | --- | --- | --- |
+| T1 | 625 | 39 | — |
+| T2 | 628 | 39 | +3 |
+| T3 | 624 | 39 | −10 + 6 |
+| T4 | 625 | 39 | +1 |
+| T5 | 625 | 39 | — |
+| T3t | 626 (627 under B04-4 A′) | 39 | §5.5 |
+| T5t | — | 40 | +1 |
 
-The package touches voice and the transport, so the reviewer runs the suite once against the pinned image, on a
-loopback port, never a live server: `conformance_setup`, the suite with `--skip
-reconnect_storm_without_a_budget_is_banned`, then the control alone on a restarted container.
+`mumble-bot-fake` stays at 186.
 
-T5 changes and adds:
+### 5.4 Murmur conformance (reviewer, Docker, once)
 
-- `udp_outage_beyond_the_grace_period_is_repaired`: the outage 22 s → **35 s** (§3.5), and its doc ("a bot falls back
-  ... 20 to 30 seconds after the last datagram that got through"). Runs about 13 s longer.
-- `udp_outage_is_repaired` (the helper, `bot:tests/conformance.rs:711-801`): the classifier becomes three-way, as the
-  rule guarantees: below 15 s, assert no tunnelled voice during the outage; from 30 s on, assert tunnelled voice
-  (`end > during`); in between, `panic!` at the start of the helper ("the rule does not decide an outage of 15 to 30
-  s"), so no caller can assert what the rule does not guarantee. The prototype's 20 s threshold (`proto:1216-1217`) is
-  replaced.
+**The procedure** (m-5):
+1. Start the pinned image on a loopback port, never a live server, with at least 5 GB free.
+2. Run `conformance_setup`, then the suite with `--skip reconnect_storm_without_a_budget_is_banned`.
+3. Run the control test alone, on a restarted container.
+4. Every further test process (the mutant run of §5.5) starts after a container restart and a fresh
+   `conformance_setup`, or 130 s later. Two processes within 130 s can together exceed Murmur's 10 connections per
+   120 s (`bot:tests/conformance.rs:8-12`).
+5. A mutant copy is built in the scratchpad with its own `CARGO_TARGET_DIR` and deleted afterwards (LESSONS L7, L10,
+   L16, L18).
+
+**What T5 changes:**
+- `udp_outage_beyond_the_grace_period_is_repaired`: the outage goes from 22 s to **35 s**; its doc says the fallback
+  comes "15 to 30 seconds after the path breaks".
+- The helper `udp_outage_is_repaired`:
+  - below 15 s, it asserts no tunnelled voice;
+  - from **35 s** on, it asserts tunnelled voice (`end > during`);
+  - from 15 s to 35 s, it panics at its start, so no caller asserts what the rule does not guarantee (m-3).
+  - The fallback may come as late as `P + 30 s + r`, and voice must then cross, which is why the upper bound is 35 s.
 - `udp_outage_below_the_grace_period_is_repaired` (8 s): unchanged.
-- **New: `a_silent_listener_hears_through_the_tunnel_after_its_udp_breaks`** (ADR-0052 D-10 on Murmur, which librumble
-  could not check: WP-L05 O-5, automated tests only). A listener bot with `VoiceReceive::Raw` and its UDP through a
-  `Relayed` connector (`:653-683`); a speaker plays continuously; once the listener receives audio over UDP, its relay
-  pauses both directions for 45 s; the listener never talks. Asserts that the listener's raw packets resume **while the
-  relay is still paused** (they can only come through the tunnel), within 35 s of the pause. Then the relay resumes and
-  the test ends. About 60 s.
-- **One mutant run of that test**, by the reviewer, on a scratch copy where the voice task ignores `plan.tunnel` and the
-  `FellBack` ping: the test must fail (the listener hears nothing until the relay resumes). This is the only proof that
-  Murmur 1.5.939 behaves as WP-L05 read on `ca092bfa`.
-- What else the run covers for this package: the keep-alive pongs carrying Murmur's real `good` counters
-  (`udp_voice_is_relayed`, both outage tests), the resync through the actor after a real outage (both outage tests).
+
+What the run covers: Murmur's real `good` counters in keep-alive pongs, the fallback and return under the rule, and the
+resync after a real outage.
+
+### 5.5 T3t and T5t (conditional on P-1 and B04-4)
+
+These run only if librumble keeps D-10 (in some form) and after the owner answers B04-4. Otherwise they are dropped,
+and the work log records why.
+
+**T3t, the code.**
+- `tunnel_ping(timestamp)`: `out.reserve(MAX_UDP_PACKET_SIZE)`, `encode_tunnel_ping_into(timestamp.max(1), &mut out)`,
+  `out.split().freeze()`, then `lane.try_send(VoiceJob::Tunnel(_))`. A full lane drops it with a debug line.
+- It is called at `FellBack`, with `udp.clock.last()`, and in `ping_tick` when `plan.tunnel`.
+- Under B04-4 A′, both calls also need `self.raw.is_some()`.
+- `.max(1)`: Murmur drops a tunnelled payload under 2 bytes **before** it clears the flag (§2.7), and timestamp 0 encodes
+  to one byte.
+- Whatever librumble settles is followed as written. If its rule differs from D-10 as cited here (for example, only at
+  the move), T3t is re-planned.
+
+**T3t, the tests.**
+- The rig's collector records tunnelled pings, as in the prototype.
+- The task tests gain the `tunnel_pings` assertions (`proto:1050-1196`): one at the move, one per tick on the tunnel,
+  one at a remembered-broken start with a timestamp ≥ 1.
+- Under A′, the rig with `raw: None` asserts none.
+- New: `a_connection_without_udp_sends_no_tunnelled_ping`, and under A′
+  `a_bot_without_raw_receive_sends_no_tunnelled_ping`.
+- T4's test gains one assertion: a tunnelled `Ping` (timestamp ≥ 1) arrives at the fake at the fallback, when the bot's
+  configuration sends one.
+- Mutants:
+  - no ping at `FellBack`;
+  - `plan.tunnel` ignored;
+  - `.max(1)` dropped;
+  - under A′, the raw-receive condition dropped.
+
+**T5t: `a_silent_listener_hears_through_the_tunnel_after_its_udp_breaks`** (m-4).
+- A listener bot with `VoiceReceive::Raw` connects through `Relayed`; a speaker bot without a relay plays continuously.
+- The `Relay` gains a `down_voice` counter: datagrams to the bot over 40 bytes, like `up_voice`.
+- The steps:
+  1. Wait until `down_voice` grows and raw packets arrive: the downstream is UDP.
+  2. Pause the relay at `P`. The listener never talks.
+  3. Take the baseline of raw packets at `P + 2 s`, after the queues drain.
+  4. Assert no growth until `P + 15 s`, the earliest fallback.
+  5. Assert growth before `P + 35 s`, while the relay is still paused: those packets can only come through the tunnel.
+  6. Resume the relay and end the test.
+- It takes about 60 s.
+- **One mutant run** (procedure of §5.4): with the tunnelled ping disabled, the test must fail. This is the only check
+  that the pinned Murmur 1.5 behaves as `master` reads.
 
 ---
 
@@ -598,84 +767,99 @@ T5 changes and adds:
 
 ### 6.1 Changes
 
-- Branch: near's own branch for this package (LESSONS L13), from near `main` once the WP-B03 adoption
-  (`claude/tender-turing-yan0p4`, pending its pull request) is merged; if it is still open, the branch starts from it
-  and the pull request says so.
-- `Cargo.toml:39-40`: both revs → the full hash of WP-B04's merge commit on librumble-bot `main` (placeholder
-  `<WP-B04 merge>`). `cargo update -p mumble-bot -p mumble-bot-fake`. Expected lockfile effect: `mumble-bot`,
-  `mumble-bot-fake` at the merge; `mumble-client`, `mumble-crypto`, `mumble-proto` at `c156822`; **no crates.io
-  package moves** (librumble and the bot change no manifest, §2.1, §3.10). The commit body lists the observed effect;
-  anything more stops the task.
-- `scripts/check.sh`: no change (no pin assertion concerns these packages, `near:scripts/check.sh:73-81`).
-- ADR-0023 (`near:docs/decisions/0023-mumble.md`): a dated amendment "librumble-bot WP-B04": the dependency row's rev
-  is WP-B04's; the bots near runs change their voice transport rule (ADR-0014 D11 amendment, librumble ADR-0052): about
-  20 s of voice lost on a path broken from the start (as before), 20-30 s after a break in mid-connection (15-20 s
-  before), 15-20 s on the tunnel before UDP returns (5-10 s before), and a tunnelled ping every 5 s while on the tunnel.
-  No near code or configuration changes.
-- `docs/FOLLOW-UPS.md`: a row with status *upstream* for F-B04-2 (non-Murmur servers and the tunnelled ping), since
-  near's operators connect to servers of their choice (§11).
-- `docs/plans/WP-B04-librumble-l05-alignment.md`: a pointer in the form of `5078118` ("near holds no copy").
-- `docs/PROGRESS.md`: plan, decisions, merge and pin milestones (orchestrator).
+- **Branch:** near's own branch for this package, from near `main` (`3e830b1` or later; LESSONS L13). WP-B03 is merged
+  there (near#53).
+- **`Cargo.toml:39-40`:** both revs move to the full hash of WP-B04's merge (placeholder `<WP-B04 merge>`).
+  - `cargo update -p mumble-bot -p mumble-bot-fake`.
+  - Expected lockfile effect: the bot packages at the merge; the three librumble packages at `c156822`, or at the
+    merge settling P-1; **no crates.io package moves**. Anything more stops the task.
+- **`scripts/check.sh`:** unchanged.
+- **ADR-0023:** a dated amendment "librumble-bot WP-B04". It states the rev, and that the bots near runs change their
+  voice transport rule (ADR-0014 D11 amendment; librumble ADR-0052):
+  - about 20 s of voice lost on a path broken from the start, as before;
+  - 15-30 s after a mid-connection break, where it was 10-20 s;
+  - 15-25 s on the tunnel before UDP returns, where it was 5-10 s;
+  - no near code or configuration change.
+  Whether near's bots send a tunnelled ping is stated as built (T3t; under B04-4 A′ they send none).
+- **`docs/FOLLOW-UPS.md`:** a row with status *upstream* for F-B04-2, **only if near's bots send tunnelled pings**:
+  under B04-4 A, or if T3t covers all bots.
+- **`docs/plans/WP-B04-librumble-l05-alignment.md`:** a pointer, in the form of `5078118`.
+- **`docs/PROGRESS.md`** (orchestrator).
 
 ### 6.2 What does not change in near
 
-- **near-mumble code and texts.** The bot's public API is unchanged (§3.10), and near reads no transport state
-  (§2.6).
-- **near-mumble tests.** They connect with `udp_peer: None`, so the bot has no UDP path, no policy and no tunnelled ping
-  (B04-3 A); `voice_frames` (`tests/stack.rs:257-269`, `tests/support/rig.rs:302-316`) counts every `UDPTunnel` frame and
-  would see tunnelled pings, which is why B04-3 matters to near. Under B04-3 B the rule would still exclude a connection
-  without a UDP path (§10).
-- **Configuration:** near sets no `UdpMode` and no `Timeouts` (§2.6).
+- near-mumble code and texts.
+- near-mumble tests: `udp_peer: None` means no policy and no tunnelled ping in any outcome (B04-3 A).
+- Configuration: near sets no `UdpMode`, no `VoiceReceive` and no `Timeouts`.
 
 ### 6.3 Tests and gates (near)
 
-- `scripts/check.sh --deny near-mumble near` (fmt, clippy, rustdoc, pins, `cargo deny` on the lockfile change).
-- `cargo test -p near-mumble` (all its binaries: unit, `fake`, `stack`; `conformance` stays ignored).
-- `scripts/full-test.sh --db` over every crate before the pull request (`near:docs/process/WORKFLOW.md`, "Pull requests
-  and merges"). No API answer changes, so LESSONS L17 adds nothing; only git packages move, so no other crate's
-  dependencies change.
-- `crates/near-mumble/tests/conformance.rs` (owner only): optional; step 4 holds on either transport
-  (`near:docs/process/CONFORMANCE.md:74-75`).
+- `scripts/check.sh --deny near-mumble near`.
+- `cargo test -p near-mumble`.
+- `scripts/full-test.sh --db` before the pull request.
+- `crates/near-mumble/tests/conformance.rs` (owner only): optional; step 4 holds on either transport.
 
 ---
 
 ## 7. Crypto-agility (near `WORKFLOW.md`, "Crypto-agility")
 
-| Primitive | Where it is chosen | Touched by WP-B04? | Replacement path |
+| Primitive | Where chosen | Touched by WP-B04? | Replacement path |
 | --- | --- | --- | --- |
-| Voice: OCB2-AES128 (`CryptSetup`) | `mumble-crypto`, imposed by the Mumble protocol | **read only**: the policy reads `VoiceCryptState::good()`; the resync rule decides when to ask for a nonce resync (an empty `CryptSetup`, the protocol's own mechanism). `git diff 6132f2e c156822 -- crates/mumble-crypto` is empty | protocol-bound; outside the bot's choice. A future protocol cipher would bring its own counters; the policy takes plain `u32` counts and stays valid |
-| TLS of the control channel (carries the tunnelled ping and tunnelled voice in plaintext inside TLS, ADR-0015) | `lib:src/tls.rs` `config_builder`; key exchange per F-B03-4 | no: the tunnelled ping is one more `UDPTunnel` message on the existing TLS connection | as WP-B03 §7 and F-B03-4 |
-| "UDP broken" memory | upstream keys it by the SHA-1 of the server's public key (via WP-L05 §2.1: `ServerHandler.cpp:833-834`) | no hash: the bot keeps one flag per `Bot` in memory (D11), and a bot talks to one server | none needed; if it were ever persisted, the key would be a new decision (hash named in one place, carried by the stored record) |
-| Client certificate, server certificate check | `Identity`, `AcceptAnyServerCert` | no | as WP-B03 §7 |
+| Voice OCB2-AES128 (`CryptSetup`) | `mumble-crypto`, imposed by the protocol | **read only**: `VoiceCryptState::good()`; the resync rule decides when to send the protocol's empty `CryptSetup`. `mumble-crypto` is unchanged between the two revs | protocol-bound. The policy takes plain `u32` counts and stays valid under another cipher |
+| TLS of the control channel | `lib:src/tls.rs`; F-B03-4 | no. T3t adds a plaintext `UDPTunnel` ping inside the existing TLS stream | as WP-B03 §7 |
+| "UDP broken" memory | upstream keys it by the SHA-1 digest of the server's certificate (`database->setUdp(qbaDigest, …)`) | no hash: one flag per `Bot`, in memory | none needed. If it were ever persisted, the key would be a new decision |
+| Certificates | `Identity`, `AcceptAnyServerCert` | no | as WP-B03 §7 |
 
-WP-B04 adds no cryptographic primitive, stores nothing, and hard-wires nothing that was configurable.
+WP-B04 adds no primitive, stores nothing, and hard-wires nothing that was configurable.
 
 ---
 
 ## 8. Tasks
 
-Every task: one logical change, one Conventional Commit, staged by explicit path, pushed at once (LESSONS L4, L8), the
-gate of §5.3 green before the commit. librumble-bot tasks run on `claude/b04-librumble-l05`; the near tasks on near's
-branch (§6.1). Within librumble-bot the tasks are sequential (T1 rewrites the lockfile; T2-T5 share `voice/` and
-`actor/`); T0 touches only documents and may run alongside T1.
+The rules for every task:
+- one logical change and one Conventional Commit;
+- files staged by explicit path, pushed at once (LESSONS L4, L8);
+- the gate of §5.3 green.
+
+The tasks run in order. T0 touches only documents and may run alongside T1. T3t and T5t wait for P-1 and B04-4.
 
 | Task | Commit | Files | Tests and checks |
 | --- | --- | --- | --- |
-| **T0** (implementer, after the owner's answers) | `docs(decisions): record the WP-B04 decisions in ADR-0014` | `docs/decisions/ADR-0014-librumble-bot.md` (a dated amendment "WP-B04": the owner's answers to B04-1..3 as quoted; D11 replaced by librumble's `TransportPolicy` and `ResyncRule` (ADR-0052) with the numbers of §3.5, the mark's new meaning, the tunnelled ping, `TunnelOnly` as decided; the owner confirmation of 2026-11-06 (two consecutive pongs) superseded; the mark stays in memory, never persisted; the conformance outage of 35 s), `docs/FOLLOW-UPS.md` (rows of §11) | none (docs); rows checked against §11 |
-| **T1** | `build(deps): move librumble to c156822 (WP-L05)`; the body lists the lockfile effect and WP-L05's additive surface (§2.1) | `Cargo.toml`, `Cargo.lock` | §5.3 gate with unchanged code; `cargo deny check`; 625 passed, 39 ignored; no deprecation warning |
-| **T2** | `refactor(actor): hand the keep-alive pongs to the voice task` | `src/voice/mod.rs` (`VoiceCommand::TcpPong`), `src/correlate.rs` (`Closed::is_keepalive`), `src/actor/live.rs` (`handle_inbound`, `on_pong`, tests), `src/voice/task.rs` (an arm that ignores it) | the three T2 tests of §5.2 with their mutants; whole suite (behaviour unchanged) |
-| **T3** | `feat(voice): choose the transport with librumble's policy and resync rule` (the body: the D11 amendment, §4 rows 1-10 and 14-17) | `src/voice/task.rs`, `src/voice/udp.rs`, `src/voice/udp_tests.rs`, `src/voice/mod.rs` (doc), `src/config.rs` (doc of `UdpMode::Auto`), `README.md` | the changed and added tests of §5.1-§5.2 with their mutants; whole suite; README doc tests |
-| **T4** | `test(voice): fall back through the actor when UDP is blocked` | `tests/voice_udp.rs` | `udp_blocked_from_the_start_falls_back_and_pings_through_the_tunnel` with its mutants (on T3's code); whole suite |
-| **T5** | `test(conformance): time the outages by the official client's rule and check the tunnelled ping on Murmur` | `tests/conformance.rs` | `--no-run` of the conformance binary; gate. The run itself is the reviewer's (§5.4) |
-| **T6** | `docs: add the WP-B04 work log` | `docs/WP-B04.md`, `CLAUDE.md` (names the log), `docs/FOLLOW-UPS.md` (rows opened or closed as built), this plan ("As built") | none; then the reviewer's conformance run (§5.4), recorded in the log |
+| **T0** (after the owner's answers) | `docs(decisions): record the WP-B04 decisions in ADR-0014` | `docs/decisions/ADR-0014-librumble-bot.md`, `docs/FOLLOW-UPS.md` (see below) | none; checked against §10, §11 |
+| **T1** | `build(deps): move librumble to c156822 (WP-L05)` (or the P-1 merge, §3.1) | `Cargo.toml`, `Cargo.lock` | the gate; `cargo deny check`; 625/39 |
+| **T2** | `refactor(actor): hand the keep-alive pongs to the voice task after its UDP ping` | `src/voice/mod.rs`, `src/correlate.rs`, `src/actor/live.rs`, `src/voice/task.rs` (the arm) | 3 tests with mutants; whole suite |
+| **T3** | `feat(voice): choose the transport with librumble's policy and resync rule` | `src/voice/{task,udp,udp_tests,datagram,mod}.rs`, `src/config.rs`, `README.md` | §5.1-§5.2 with mutants; whole suite |
+| **T4** | `test(voice): fall back through the actor when UDP is blocked` | `tests/voice_udp.rs` | its test with its mutant; whole suite |
+| **T5** | `test(conformance): time the outages by the official client's rule` | `tests/conformance.rs` | `--no-run`; the gate |
+| **T1′** (only if librumble answers P-1 after T1) | `build(deps): move librumble to <merge>` | `Cargo.toml`, `Cargo.lock` | as T1 |
+| **T3t** (conditional) | `feat(voice): send the tunnelled ping …` (wording per the outcome) | `src/voice/task.rs`, `udp_tests.rs`, `tests/voice_udp.rs`, `src/config.rs`, `README.md` | §5.5 with mutants; whole suite |
+| **T5t** (conditional) | `test(conformance): check on Murmur that the tunnelled ping moves the downstream` | `tests/conformance.rs` | `--no-run`; the reviewer runs it and its mutant |
+| **T6** | `docs: add the WP-B04 work log` | `docs/WP-B04.md`, `CLAUDE.md`, `docs/FOLLOW-UPS.md`, this plan ("As built") | none; then the reviewer's conformance run (§5.4) |
 | — | review, pull request, merge (orchestrator) | | |
-| **T7** | near: `build(deps): move mumble-bot to librumble-bot WP-B04` | `Cargo.toml`, `Cargo.lock` | §6.3, `scripts/full-test.sh --db` before the pull request |
-| **T8** | near: `docs: record the WP-B04 pin and the bots' transport rule` | `docs/decisions/0023-mumble.md`, `docs/FOLLOW-UPS.md`, `docs/plans/WP-B04-librumble-l05-alignment.md` (pointer) | none (docs) |
+| **T7** | near: `build(deps): move mumble-bot to librumble-bot WP-B04` | `Cargo.toml`, `Cargo.lock` | §6.3 |
+| **T8** | near: `docs: record the WP-B04 pin and the bots' transport rule` | `docs/decisions/0023-mumble.md`, `docs/FOLLOW-UPS.md` (if any), the pointer | none |
 | **T9** | near: `docs(progress): …` (orchestrator) | `docs/PROGRESS.md` | none |
 
-T3 is the one full implementer session (the prototype's shape, rebased per §2.4, plus the corrections of §3.2-§3.4);
-the others are short. Commit types follow LESSONS L5: T2 changes no behaviour (`refactor`), T3 changes documented
-behaviour without API change (`feat`), T4 and T5 change test files only (`test`).
+**T0 in detail.** The ADR-0014 amendment "WP-B04" records:
+- the answers to B04-1..3 (and B04-4 when asked);
+- D11's own rule replaced by librumble's `TransportPolicy` and `ResyncRule`, with the **bounds** of §3.5 and no exact
+  instants;
+- the mark's new meaning;
+- `TunnelOnly`;
+- the 2026-11-06 owner confirmation (two pongs) superseded;
+- the memory-only mark restated on its changed premise (m-8, B04-1);
+- the 35 s conformance outage;
+- the ping order;
+- the tunnelled ping pending on P-1.
+
+The `docs/FOLLOW-UPS.md` rows of §11.
+
+**Commit types** follow LESSONS L5:
+- T2 changes no behaviour at `b291c3f` (`refactor`);
+- T3 changes documented behaviour without changing the API (`feat`);
+- T4 and T5 change only tests (`test`).
+
+T3 is the one full implementer session.
 
 ---
 
@@ -683,144 +867,267 @@ behaviour without API change (`feat`), T4 and T5 change test files only (`test`)
 
 | Risk | Mitigation |
 | --- | --- |
-| The rebase reintroduces an allocation on the UDP send path (`proto:356`, owned `encode_ping`) | `the_udp_send_path_allocates_nothing` fails with 50 allocations; §2.4 names the hunk |
-| Murmur 1.5.939 (the pinned image) does not clear its UDP flag on a tunnelled ping as `ca092bfa` does | T5's new conformance test and its mutant show it; under B04-1 A the tunnelled ping then costs a dozen bytes per 5 s and changes nothing else |
-| Murmur drops a 1-byte tunnelled ping before clearing the flag | the bot never sends timestamp 0 through the tunnel (§3.2) |
-| A non-Murmur server rejects or relays a tunnelled ping (ADR-0052 R-1) | unverified; F-B04-2 (librumble follow-up, near row). A rejection is a message on the TCP stream, not a disconnect, per ADR-0052 §8 of the plan; if a server closed the connection, the reconnect is charged to the budget like any other |
-| A server that does not report `good` | falls back after 20 s, is marked, stays on the tunnel (ADR-0052 R-2; as the official client); voice keeps working |
-| The paused-clock fake test races a real UDP socket | the peer socket is never read and never answers; the assertions fail loudly on any datagram; the existing real-time tests stay real-time |
-| A barrier-pong flood (B04-2 B or C chosen) | §3.3; under B a coalescing slot, under C the defect T2's test pins |
-| More voice lost per mid-connection break (up to 10 s) and a longer tunnel phase | accepted with B04-1 A; the upstream rule's numbers (ADR-0052 D-7) |
-| A future `FallbackCause` variant | `#[non_exhaustive]` (D-8); the bot only logs it with `?cause` |
-| A future `TransportChange` or `TransportState` variant | exhaustive by design (D-8): a compile error at the next pin move, handled there |
-| The conformance outage takes longer | about 13 s more, plus about 60 s for the new test |
+| The rebase brings back an allocation (`proto:356`) | `the_udp_send_path_allocates_nothing` |
+| The rig shows exact instants the wire does not guarantee (M-2) | both orders are tested; the docs and ADRs carry only bounds |
+| librumble changes more than D-10 when it answers P-1 | T1 and T1′ stop and return to the planner (§3.1) |
+| P-1 stays open for a long time | T0-T6 do not depend on it; the bot behaves as upstream until then |
+| Murmur 1.5 (the pinned image) differs from `master` on the flag | T5t and its mutant (if T3t runs) |
+| A server that does not report `good` | fallback after about 20 s, marked, voice on the tunnel (ADR-0052 R-2, as upstream) |
+| The paused fake test races a real UDP socket | the peer never answers; the assertions fail loudly on any datagram |
+| More voice lost per mid-connection break, a longer tunnel phase | accepted with B04-1 A; the owner: "the timings are not really a problem" |
+| A future `FallbackCause` variant | it is `#[non_exhaustive]`; the bot only logs it |
+| A future `TransportChange` or `TransportState` variant | a compile error at the pin move that brings it |
+| Longer conformance runs | about 13 s more (35 s outage), plus about 60 s for T5t |
 
 ---
 
 ## 10. Decisions for the owner
 
-### B04-1 — Replace D11's own rule with librumble's upstream rule?
+### 10.1 B04-1 — Replace D11's own rule with librumble's rule?
 
-**Context.** ADR-0014 D11 (amended twice; owner confirmation of 2026-11-06) gives the bot its own rule after
-pymumble-typed: UDP pongs, 15 s to fall back, two consecutive pongs to return, the mark at every fallback (§2.2). The
-owner accepted for librumble the official client's rule with three additions (ADR-0052 D-1 B, D-10 A): the server's and
-the local good counters at TCP pongs, 20 s and four pings to fall back, four good datagrams each way to return, the mark
-only when a direction never worked, a tunnelled ping while on the tunnel. ADR-0052 rejected the bot's rule as the
-library's (D-1 C: "neither upstream's signal nor its numbers; a path with RTT > 5 s never returns"). The bot aligns only
-with the owner's go and a D11 amendment (D-9). The numbers it changes are in §3.5 and §4.
+**Context.** ADR-0014 D11 gives the bot its own rule, after pymumble-typed:
+- it listens for UDP pongs;
+- it falls back after 15 s without one;
+- it returns after two consecutive pongs (owner confirmation, 2026-11-06);
+- it marks the server at every fallback, in memory only, "because the probe is fast" (ADR-0014 "Open").
 
-**Options.**
+For librumble the owner accepted ADR-0052 instead: the official client's counters, read at TCP pongs; 20 s plus four
+pings to fall back; four datagrams each way to return; the mark only when a direction never worked. ADR-0052 also adds
+three things upstream does not do:
+- it detects a break mid-connection;
+- the ping gate, so that a stall is not a loss;
+- the tunnelled ping. That one is **not** part of this decision: it is P-1.
 
-- **A — Adopt ADR-0052 whole, tunnelled ping included (recommended).** D11 becomes "librumble's `TransportPolicy` and
-  `ResyncRule`". Consequences: one rule for rumble and the bot, the official client's signal and thresholds; a break in
-  mid-connection detected 20-30 s after it (15-20 s before); the return after 15-20 s (5-10 s before); long-RTT paths
-  return; a stall or suspend no longer falls back; a mid-connection break no longer marks the server, so the next
-  connection starts on UDP; a silent bot (raw receive) gets its voice back after a fallback (D-10); a dozen bytes per
-  5 s on TCP while on the tunnel. The conformance outage grows from 22 s to 35 s (§3.5) and one conformance test is
-  added for D-10. The owner confirmation of 2026-11-06 (two consecutive pongs) is superseded.
-- **B — Adopt the rule and the resync rule, without the tunnelled ping.** The bot ignores `ping_plan().tunnel` and the
-  ping at `FellBack`: upstream literally on that point. Consequences: as A, except that a silent bot keeps receiving on
-  a dead UDP path after its fallback until it talks or reconnects (Murmur's flag, §3.6); near's bots talk when they
-  play, so near would rarely notice; the D-10 conformance test is not added; the bot departs from ADR-0052's
-  instructions to consumers (`TransportChange::FellBack` doc).
-- **C — Keep D11.** Move the pin (it is additive) but keep the bot's rule and its 13 tests. Consequences: no
-  behaviour change and the 22 s outage stays; two implementations of the rule remain (the library's for rumble, the
-  bot's), contrary to the "lowest common layer" rule of both repositories; long-RTT paths never return; a transient
-  break marks the server; a silent bot keeps the dead downstream.
-
-**Recommendation: A.** The owner's standing rule is to follow the standard where one exists; here the standard is the
-official client's behaviour, which the owner already chose for the library, with the additions the owner accepted
-there for reasons that hold for the bot (a listen-only bot is the case D-10 was written for, ADR-0052 D-10). The cost
-is slower detection and return on a path that breaks mid-connection, which is upstream's cost; the 35 s conformance
-outage follows from it. B saves a dozen bytes per 5 s and keeps a defect the library was built to remove.
-
-### B04-2 — Which TCP pongs feed the transport rule?
-
-**Context.** The library evaluates the rule at each TCP `Ping` reply and accepts any reply (`on_tcp_pong`: "every reply
-counts, whichever ping it answers", `lib:src/transport.rs:371-373`); the official client only sends keep-alive pings, so
-it evaluates at keep-alive pongs. The bot also sends a barrier `Ping` after every command (D1), up to 32 in flight. The
-pongs reach the voice task through its command channel (16 slots, 2 reserved); the prototype hands over every pong
-(`proto:209-219`), which can fill that channel during a burst and then refuse a `play` with `NotConnected` and drop a
-`PingTick` or a bandwidth change (§3.3).
+D-9 asks the owner's go and a D11 amendment before the bot aligns. The changes are listed in §3.5 and §4, as bounds.
 
 **Options.**
 
-- **A — Keep-alive pongs only (recommended).** One `TcpPong` per keep-alive interval, like `PingTick`. Upstream's
-  evaluation points exactly, and the cadence of the library's timeline tests; deterministic timings (§3.5) whatever the
-  command traffic. Detection and return can come up to one interval later than with every pong.
-- **B — Every pong, through a coalescing slot.** The actor stores the latest `good` in a shared atomic (or a `watch`)
-  and the voice task gets one wake-up per change through a new arm of its `select!`. Evaluates at every pong without
-  crowding the channel; adds shared state and an arm to the voice task's biased loop; timings then depend on the
-  command traffic (the conformance bounds of §3.5 still hold, as earlier evaluations only shorten them).
-- **C — Every pong through the command channel** (the prototype). Rejected by this plan: the defect above.
+- **A — Adopt librumble's rule and resync rule (recommended).**
+  - Consequences:
+    - one rule for rumble and the bot;
+    - the official client's counters and thresholds;
+    - a mid-connection break detected at `P + 15..30 s` (`P + 10..20 s` before);
+    - the return after 15-25 s (5-10 s before);
+    - paths with a long round trip return to UDP;
+    - a stall or a suspend no longer falls back;
+    - a mid-connection break no longer marks the server;
+    - the conformance outage grows from 22 s to 35 s;
+    - the 2026-11-06 confirmation is superseded.
+  - **The mark stays in memory only.** The premise changes: from a remembered-broken start, the probe takes 15-25 s
+    (5-10 s before), and the mark now means "UDP never worked in a connection of this bot". The conclusion stands:
+    - only the first connection of a process pays the 20 s loss (ADR-0052 R-3);
+    - a server marked by mistake costs one probe of 15-25 s on the next connection;
+    - persisting the mark would need a key for the server and a store, which the bot does not have (§7).
+- **B — Keep D11.** The pin moves (it is additive) and the bot keeps its 13 tests.
+  - Consequences:
+    - no behaviour change; the 22 s outage stays;
+    - two implementations of the rule remain, against the "lowest common layer" rule of both repositories;
+    - paths with a long round trip never return;
+    - a transient break marks the server.
 
-**Recommendation: A.** It follows the official client, keeps the voice task as it is, and makes the timings the ones
-the library proves. Nothing in the rule needs the barrier pongs: the counters are cumulative, so a skipped pong loses
-no count.
+**Recommendation: A.** It follows the standard (the official client) and the rule the owner already chose for the
+library. Two of its points go beyond upstream, mid-connection detection and the ping gate. Both make the bot safer
+than upstream, and both were accepted by the owner in ADR-0052. The cost is slower detection and return, which the
+owner called "not really a problem".
 
-### B04-3 — `UdpMode::TunnelOnly` and connections without a UDP path
+### 10.2 B04-2 — Which TCP pongs feed the rule?
 
-**Context.** ADR-0052 D-10 lists Force TCP among the cases that send a tunnelled ping; WP-L05 §7.2 suggested a
-`ForceTcp` policy for `TunnelOnly` "so the state reads `Forced`", and the rumble session left the choice open
-(`L05:WP-L05.md` "Follow-ups"). The bot's `TunnelOnly` binds no UDP socket, never sends a datagram, and exposes no
-transport state; a transport without an address (near's tests) has no UDP path either.
+**Context.**
+- `on_tcp_pong` accepts any reply (`lib:src/transport.rs:371-373`). The official client sends only keep-alive pings.
+- The bot also sends a barrier `Ping` after every command, with up to 32 in flight.
+- Pongs reach the voice task through its 16-slot command channel, 2 of them reserved.
+- The prototype hands over every pong. A burst of 14 then makes `play` answer `NotConnected` and drops a `PingTick`
+  (§3.3).
 
 **Options.**
+- **A — Keep-alive pongs only (recommended).** One `TcpPong` per interval. Exactly upstream's evaluation points, and
+  timings independent of the command traffic. A rise can show up to one interval later than with every pong.
+- **B — Every pong, through a coalescing slot** (an atomic or a `watch`, and a new arm in the voice task). It
+  evaluates more often, without crowding the channel, but adds shared state and an arm to the biased loop, and the
+  timings then depend on the command traffic.
+- **C — Every pong through the command channel** (the prototype). It has the defect above.
 
-- **A — No policy and no tunnelled ping, as at `b291c3f` (recommended).** Murmur never learns a UDP address for such a
-  bot and sends its voice over TCP already, so a tunnelled ping changes nothing; the upstream client in TCP mode sends
-  none. `tunnel_only_has_no_udp_socket_and_no_udp_ping` and near's `voice_frames` counts stay as they are.
-- **B — A `ForceTcp` policy for `TunnelOnly`, with a tunnelled ping every tick.** D-10's letter; no effect on Murmur
-  for the reason above; the bot's test that counts exactly four `UDPTunnel` frames changes, and near's counters would
-  too if the same rule covered connections without a UDP path (it would not under this option: only `TunnelOnly`).
+**Recommendation: A.** The counters are cumulative, so skipping barrier pongs loses nothing.
 
-**Recommendation: A.** It is upstream's behaviour for a client that never uses UDP, and B sends bytes that have no
-effect.
+### 10.3 B04-3 — `UdpMode::TunnelOnly` and connections without a UDP path
+
+**Context.** WP-L05 §7.2 suggested a `ForceTcp` policy for `TunnelOnly`, "so the state reads `Forced`". The bot's
+`TunnelOnly` never sends a datagram and exposes no state. A transport without an address (near's tests) has no UDP
+path either.
+
+**Options.**
+- **A — No policy, as at `b291c3f` (recommended).**
+  - Murmur never learns a UDP address for such a bot (`sUdpSocket` starts invalid, §2.7), so it already sends the
+    bot's voice over TCP.
+  - The upstream client in TCP mode sends no ping over UDP.
+  - The test counting four `UDPTunnel` frames and near's `voice_frames` stay as they are.
+- **B — A `ForceTcp` policy for `TunnelOnly`.** The state would read `Forced`, but nothing reads it. If librumble
+  keeps D-10, it adds a tunnelled ping per tick with no effect on Murmur, and changes the bot's test.
+
+**Recommendation: A.** It is upstream's behaviour, and it holds whatever librumble decides on P-1.
+
+### 10.4 P-1 — The tunnelled ping: pending on librumble, not asked here
+
+**The owner, 2026-12-06:** "a UDP ping inside the TCP tunnel does not seem very sensible: with the tunnel there is one
+channel and it already has its own ping". The owner asked the rumble session to verify the official client and, if
+needed, to correct librumble (ADR-0052 D-10). The bot then aligns with the result.
+
+**Facts for that check**, read on 2026-12-06 (§2.3, §2.7). The rumble session decides; these are not arguments for one
+outcome.
+- The official client never sends a tunnelled ping. Its UDP ping is sent with `force = true`, and its TCP ping follows.
+- On Murmur, the TCP `Ping` does not touch the per-user flag that chooses UDP or TCP for the voice **sent to** that
+  user. Only a `UDPTunnel` message of 2 bytes or more clears it, and only UDP audio from the user sets it again.
+- D-10's purpose is therefore not liveness, which the TCP ping already provides. It is to move that downstream to TCP
+  for a client that does not talk. A client that talks moves it with its own tunnelled audio.
+
+**How this plan stays robust.**
+- T0-T6 send no tunnelled ping, which is upstream's behaviour, and never name the D-10 API (§3.1).
+- If librumble drops D-10, T3t and T5t are dropped, T1 or T1′ pins the result, and F-B04-2 is not opened.
+- If librumble keeps D-10 in some form, T3t and T5t follow it, and B04-4 is asked first.
+
+### 10.5 B04-4 — *(conditional: asked only if librumble keeps D-10)* Which bots send the tunnelled ping?
+
+**Context.**
+- The tunnelled ping helps only a bot that receives voice (`VoiceReceive::Raw`). For a silent one, it moves Murmur's
+  downstream to TCP after a fallback, and at a remembered-broken start (§3.6, §2.7).
+- For a bot without raw receive, all of near's bots included, received voice is dropped in the actor, so a TCP
+  downstream is pure cost.
+
+**Options.**
+- **A — Every bot sends it (ADR-0052 D-10 whole).** It follows librumble's instruction to consumers. For a bot
+  without raw receive:
+  - while idle during a fallback, it receives the whole channel's voice over TLS (about 250 frames per second with
+    five talkers) and drops it;
+  - after a remembered-broken start, it does so for the whole connection;
+  - after the return, a silent bot stays on a TCP downstream until it plays over UDP (§4 rows 18-19);
+  - this adds load to the same degraded path that carries the keep-alive pongs, a risk the review raises but nobody
+    has measured;
+  - F-B04-2 (non-Murmur servers, ADR-0052 R-1) reaches near.
+- **A′ — Only bots with raw receive (recommended if this is asked).** A listening bot gets D-10's benefit; any other
+  bot behaves as upstream and as at `b291c3f`.
+  - near sends none, so F-B04-2 gets no near row.
+  - It deviates from librumble's `TransportChange::FellBack` doc, which the ADR-0014 amendment records with this
+    reason.
+  - Raw receive is fixed per connection, so the condition is a field test (`self.raw.is_some()`).
+- **B — No bot sends it** (upstream). A silent listener keeps receiving nothing on a downstream-broken path until it
+  talks or reconnects.
+
+**Recommendation: A′.** It keeps D-10 exactly where its reason applies and upstream's behaviour everywhere else.
 
 ---
 
 ## 11. Choices made without asking
 
-- **The pin target is `c156822`**, the merge commit of WP-L05 on librumble `main`, the only merge after `6132f2e`
-  (fetched 2026-12-06); merge commits by convention (WP-B03 §2.1).
-- **The mark stays in memory** (D11, owner 2026-11-06), although ADR-0052 O-3 lets a consumer persist it.
-- **`on_tcp_pong` instead of `observe`**: the `Message` stays in the actor; the voice task reads the local count at the
-  pong, which is what `observe` does.
-- **The first UDP ping at the voice task's start stays** (`bot:src/voice/task.rs:256-258`): it lets Murmur learn the
-  address at once, and the policy counts it as an attempt.
-- **The tunnelled ping's timestamp is never 0** (§3.2), a precaution the library does not need to make for rumble.
-- **`PingClock` keeps the RTT statistics** (`BotStats::udp_rtt` is public): the library leaves timestamps to the caller
-  (ADR-0052, WP-L05 §1 non-goals).
-- **The conformance helper refuses outages the rule does not decide** (§5.4) instead of the prototype's 20 s threshold.
-- **A conformance test and one mutant run for D-10** (§5.4): the only check of D-10 on a real Murmur.
-- **Follow-ups** (rows T0 opens in `docs/FOLLOW-UPS.md`):
-  - F-B04-1 (*watch*): the transport state (`TransportState`, `FallbackCause`) is not exposed; an additive `BotStats`
-    field or `Event` variant when a consumer needs it. near has none.
-  - F-B04-2 (*upstream*; also a near row, *upstream*): how uMurmur and Grumble treat a tunnelled ping (ADR-0052 R-1,
-    librumble's WP-L05 follow-up); a bot of near on such a server sends one every 5 s while on the tunnel.
-  - Not opened: the barrier-pong coalescing (unless B04-2 B), the `ForceTcp` policy for `TunnelOnly` (unless B04-3 B).
-  - Unchanged: F-B03-2, F-B03-4, F-B03-7.
+- **The pin target is `c156822`**, unless P-1 lands first (§3.1).
+- **The ping order follows upstream:** UDP ping first (§3.3). The owner's remark of 2026-12-06 placed this outside the
+  decisions.
+- **The timings are bounds, with one tick of slack.** The docs and ADRs carry no exact instants.
+- **`on_tcp_pong` rather than `observe`:** the `Message` stays in the actor.
+- **The first UDP ping at the voice task's start stays:** Murmur learns the address at once.
+- **`PingClock` keeps the RTT statistics.**
+- **The conformance helper refuses outages of 15-35 s.**
+- **The task tests observe the route through probe frames,** not through tunnelled pings.
+- **`MemoryPeer::fail_sends`** is added as test support.
+- **T4 delays the fake's pong with a script** rather than asserting a zero-round-trip boundary.
+- **The tunnelled-ping parts are in separate tasks** (T3t, T5t).
+- **Follow-ups** (rows T0 opens):
+  - F-B04-1 (*watch*): the transport state is not exposed. An additive `BotStats` field or `Event` variant when a
+    consumer needs it.
+  - F-B04-3 (*upstream*, open until librumble answers): P-1, the tunnelled ping (rumble session, ADR-0052 D-10). It
+    closes with T3t, T5t or their removal.
+  - F-B04-2 (*upstream*): how uMurmur and Grumble treat a tunnelled ping (ADR-0052 R-1). Opened **only with T3t**; a
+    near row only if near's bots send it.
+  - F-B03-2, F-B03-4 and F-B03-7 are unchanged.
 
 ---
 
 ## 12. Verification done while planning
 
-Reading only; nothing compiled. Free disk was 6.4 GB on `/` with another agent compiling near, and every claim below
-could be settled by reading, so no scratch build was made (the brief's rule: compile only when reading cannot settle a
-claim).
+Reading only; nothing was compiled (6.4 GB free on `/` during both revisions, while another agent was compiling).
+Every claim could be settled by reading.
 
 | Step | Result |
 | --- | --- |
-| `git -C librumble fetch origin main`; `git log --oneline 6132f2e..origin/main` | `origin/main` = `c156822`, 14 commits, all WP-L05 (§2.1) |
-| `git diff --stat 6132f2e c156822` over the manifests, the lockfile, `mumble-crypto`, `mumble-proto` | empty |
-| `lib:src/transport.rs`, `lib:src/voice.rs:259-306, 883-901` read | the rule of §2.3; `encode_tunnel_ping_into` refuses only a legacy session |
-| ADR-0052, the WP-L05 plan rev. 2 (§2.1, §3.2-§3.5, §7.2), its review, `L05:WP-L05.md`, the prototype diff | §2.3, §2.4; the consumer checks (605 and 595 passed, both on `a299bd6`) |
-| `git log dbd1b79..b291c3f` on the prototype's files | `udp.rs`, `udp_tests.rs`, `voice/mod.rs`, `conformance.rs` unchanged; `task.rs`, `actor/live.rs` changed (§2.4) |
-| The bot at `b291c3f`: `voice/task.rs`, `voice/udp.rs`, `voice/udp_tests.rs`, `voice/mod.rs`, `actor/live.rs`, `correlate.rs`, `config.rs`, `tests/voice_udp.rs`, `tests/conformance.rs` | §2.2, §3; `CHANNEL_CAPACITY` 16 and `CONTROL_RESERVE` 2 (`voice/mod.rs:60-64`) against 32 commands in flight (§3.3); policy created before `KeepAlive` (`actor/live.rs:98-136`) |
-| The fake at `b291c3f` | TCP pongs carry `good: Some(0)` (`fake:src/conn.rs:361-381`); a tunnelled payload under 2 bytes or not audio is dropped (`fake:src/voice.rs:115-131`); `UDPTunnel` not rate-limited (`fake:src/ratelimit.rs:1-8`) |
-| Every `udp_tests` test not touched by the prototype, against §3.5 | pass by reading (§5.1) |
-| The outage arithmetic of §3.5 | 8 s never, 22 s sometimes, 35 s always (§3.5) |
-| near at `5078118`: `crates/near-mumble`, `Cargo.toml`, `Cargo.lock`, `scripts/check.sh`, ADR-0023, `CONFORMANCE.md`, `FOLLOW-UPS.md` | §2.6, §6 |
+| librumble `git fetch`, `git log 6132f2e..origin/main`, `git diff --stat` | §2.1 |
+| `lib:src/transport.rs` (the `:36-38` order note and the `:100-121` example), `voice.rs`, `voice_crypto.rs` | §2.3 |
+| ADR-0052, the WP-L05 plan, its review (R5-05), `L05:WP-L05.md`, the prototype diff | §2.3, §2.4, §5.2 |
+| `murmur:` `Server.cpp` (`message`, `run`, `sendMessage`), `ServerUser.cpp` (constructor), `src/mumble/ServerHandler.cpp` (`sendPingInternal`, `message`), read through the web | §2.3, §2.7. They confirm the review's m-2 and its B04-3 premise |
+| The bot at `b291c3f`: `actor/live.rs:195-221` (the order), `voice/datagram.rs:110-205` (`fail_recvs`, a cut link answers `Ok`), `config.rs:98-129`, `udp_tests.rs` (`bitrate_recomputed_…`), `tests/conformance.rs:599-801` (the relayed bot is the speaker) | §3.3, §3.5, §5 |
+| The fake: `conn.rs:361-381`, `script.rs:1-7, 100-125` (a script's `sleep`, then the model takes over), `world.rs:944-956, 980-987`, `voice.rs:115-131` | §5.2 (T4) |
+| near `main` `3e830b1`: `Cargo.toml`, `Cargo.lock`, `near-mumble/src/config.rs:55-65`, `CONFORMANCE.md:75`, ADR-0023, `FOLLOW-UPS.md` | §2.6, §6 |
 
-Not run: any build or test, the rebased prototype, the mutants, `cargo deny`, the Murmur conformance suite. T1 checks
-the pin move and T3 the rebased prototype on the real tree.
+Not run: any build or test, the rebased prototype, the mutants, `cargo deny`, the Murmur conformance suite.
+
+---
+
+## 13. Response to review (`3d8776b`)
+
+### 13.0 The owner's remarks on the review (2026-12-06, relayed by the coordinator)
+
+- On M-2: "the timings are not really a problem". The order follows upstream, is not a decision, and the timings
+  carry one tick of slack.
+- On M-1 and B04-1: the tunnelled ping "does not seem very sensible", and the rumble session verifies it in librumble.
+  It is pending (P-1), its parts are separable (T3t, T5t), and B04-1 covers only the rule.
+
+### 13.1 Major
+
+- **M-1 — accepted, and reshaped by the owner's remark.**
+  - Checked:
+    - Murmur's flag (§2.7, read on `master`);
+    - near's raw receive off (`near:crates/near-mumble/src/config.rs:55-65`);
+    - the drop in the actor (`bot:src/actor/live.rs:517`).
+  - The review's option A′ is B04-4 A′, the recommendation if librumble keeps D-10.
+  - The three effects on bots without raw receive are B04-4 A's consequences and §4 rows 18-19. The row "a silent bot's
+    downstream stays on TCP after the return" is row 18, and row 14 is its `b291c3f` analogue.
+  - The keep-alive pressure argument is plausible but unmeasured. The plan states it as an unmeasured risk and does not
+    rest the recommendation on it.
+  - The near consequences (§6.1) are conditional on the outcome.
+- **M-2 — accepted.**
+  - Checked: `bot:src/actor/live.rs:211-218` queues the TCP ping first; the library's note and example are at
+    `lib:src/transport.rs:36-38, 100-121`; upstream's `sendPingInternal` sends the UDP ping first.
+  - Changes in the plan:
+    - T2 swaps the order (§3.3). It is the standard order and changes nothing else, so it is not a decision, as the
+      owner wished.
+    - §3.5, §4, §3.11 and the T0 and T8 texts give bounds with one tick of slack.
+    - T3 tests the fallback and the return in both orders (§5.2).
+  - One point cannot be done: a test that pins the order of two synchronous sends on two channels. The line carries a
+    citing comment instead.
+- **M-3 — accepted.**
+  - Checked: a cut memory link answers `Ok` (`bot:src/voice/datagram.rs:203-205`), and the fake's pong carries
+    `good: Some(0)`.
+  - Added: `a_ping_that_cannot_be_sent_still_counts_as_attempted` (with `fail_sends`) and
+    `a_server_that_counts_nothing_falls_back_while_echoes_arrive`.
+  - The "Kills" column is corrected: the lag mutant is killed by the exact pongs of `mid_connection_break_…`, not by
+    `stays_on_udp_…`.
+
+### 13.2 Minor
+
+- **m-1 — accepted.** R5-05 resolved the boundary the other way. T4 delays the 20 s pong by 50 ms with a fake script
+  and asserts the 20 s pong. The claim "R5-05 made the same point" is withdrawn.
+- **m-2 — accepted.** The length check comes before the flag is cleared (`murmur:` `Server::message`), so `.max(1)` is
+  required (§2.7, §5.5); the other two facts are in §2.7.
+- **m-3 — accepted.** The tunnelled-voice assertion starts at 35 s, and 15-35 s panics.
+- **m-4 — accepted.** The baseline is taken at `P + 2 s`, then no growth until `P + 15 s`, growth before `P + 35 s`,
+  and `down_voice` (§5.5). The test moved to T5t with the tunnelled ping.
+- **m-5 — accepted** (§5.4, procedure steps 4-5).
+- **m-6 — accepted.** The instants are 6 s and 7 s, and both mutants are named.
+- **m-7 — accepted.** near is cited at `main` `3e830b1`, the branch starts from `main`, and the "still open" clause is
+  gone.
+- **m-8 — accepted.** B04-1 A restates the memory-only premise with the new numbers and its conclusion; T0 records it.
+- **m-9 — accepted.** The existing allocation test also handles a `TcpPong` per iteration. No new dependency is
+  needed: the counting allocator is already there.
+
+### 13.3 Rebutted or kept against the review
+
+- **The redundant burst test (B04-2 remark).** Kept. It kills no extra mutant, but it pins the user-visible
+  consequence (`play` refused). Without it, a later change to the channel's capacity could make the barrier test pass
+  while the defect it guards against comes back in another form.
+- **M-1's failure scenario as the basis of the recommendation.** Not rebutted in substance. B04-4's recommendation
+  rests on "no benefit without receive", not on the unmeasured keep-alive pressure.
+- Nothing else is rebutted.
+
+---
+
+## 14. As built
+
+Filled in by T6.
