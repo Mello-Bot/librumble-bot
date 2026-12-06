@@ -23,6 +23,7 @@ use crate::backoff::Backoff;
 use crate::blob::BlobCache;
 use crate::blob_store::BlobStore;
 use crate::bot::ConnectionStatus;
+use crate::clock;
 use crate::command::{CommandError, Reply, Requested};
 use crate::config::{BotConfig, RejectPolicy};
 use crate::connect::{ConnectError, Connector, Established, establish};
@@ -456,7 +457,7 @@ impl Actor {
 
     /// Moves to the wait before the next attempt.
     fn wait(&mut self, delay: Duration) {
-        let until = Instant::now() + delay;
+        let until = clock::deadline(Instant::now(), delay);
         let attempt = self.attempt.saturating_add(1);
         self.set_status(ConnectionStatus::Waiting {
             attempt,

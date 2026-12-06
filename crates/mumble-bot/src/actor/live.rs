@@ -8,14 +8,16 @@ use std::sync::Arc;
 
 use mumble_client::connection::Connection;
 use mumble_client::message::Message;
+use mumble_client::ping::{KeepAlive, Tick};
 use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinSet};
-use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, sleep_until, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout_at};
 use tracing::{Instrument as _, debug, info, info_span, warn};
 
 use super::commands::Lanes;
 use super::{Actor, Phase, Request};
 use crate::blob_store::BlobRead;
+use crate::clock;
 use crate::connect::BoxStream;
 use crate::correlate::{InFlight, PongResult};
 use crate::event::{DisconnectReason, Event};
@@ -51,9 +53,8 @@ pub(super) struct Live {
     pub(super) control: mpsc::Sender<WriterJob>,
     pub(super) fifo: crate::correlate::PingFifo,
     next_ping: u64,
-    /// Keep-alive pings sent since a pong of any ping last arrived.
-    unanswered: u32,
-    keepalive: Interval,
+    /// The keep-alive clock and the count of keep-alive pings unanswered since a pong of any ping arrived.
+    keepalive: KeepAlive,
     /// Set once a shutdown has begun: the time at which commands that are still in flight are given up on.
     pub(super) closing: Option<Instant>,
     /// The bot's own session on this connection.
@@ -119,9 +120,6 @@ impl Live {
             .instrument(span),
         );
         let (blob_reads, blob_results) = mpsc::channel(BLOB_READ_CAPACITY);
-        let period = config.timeouts.ping_interval;
-        let mut keepalive = interval_at(Instant::now() + period, period);
-        keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
         Self {
             connection,
             started: Instant::now(),
@@ -130,8 +128,7 @@ impl Live {
             control,
             fifo: crate::correlate::PingFifo::new(),
             next_ping: 1,
-            unanswered: 0,
-            keepalive,
+            keepalive: KeepAlive::new(&config.timeouts.to_link()),
             closing: None,
             own,
             lanes: Lanes::default(),
@@ -158,7 +155,6 @@ impl Live {
     ) -> Self {
         let (_inbound_tx, inbound) = mpsc::channel(1);
         let (blob_reads, blob_results) = mpsc::channel(BLOB_READ_CAPACITY);
-        let period = config.timeouts.ping_interval;
         Self {
             connection: ConnectionSeq::new(1),
             started: Instant::now(),
@@ -167,8 +163,7 @@ impl Live {
             control,
             fifo: crate::correlate::PingFifo::new(),
             next_ping: 1,
-            unanswered: 0,
-            keepalive: interval_at(Instant::now() + period, period),
+            keepalive: KeepAlive::new(&config.timeouts.to_link()),
             closing: None,
             own,
             lanes: Lanes::default(),
@@ -203,6 +198,28 @@ impl Live {
         self.next_ping += 1;
         id
     }
+
+    /// One tick of the keep-alive clock: ends the connection when the server stopped answering, else pings.
+    fn keepalive_tick(&mut self, tick: Tick) -> Flow {
+        match tick {
+            Tick::Dead { unanswered } => {
+                warn!(unanswered, "the server stopped answering pings");
+                Flow::Teardown(DisconnectReason::LivenessTimeout)
+            }
+            // Counted already: a ping the full lane cannot take still counts, a writer that does not drain is as
+            // dead as a server that does not answer.
+            Tick::Ping => {
+                let timestamp = self.next_ping_id();
+                match self.control.try_send(WriterJob::Ping { timestamp }) {
+                    Ok(()) => self.fifo.push(InFlight::keepalive(timestamp, Instant::now())),
+                    Err(error) => debug!(%error, "keep-alive ping not queued"),
+                }
+                // The voice task pings over UDP with the same clock and applies its loss rule.
+                self.voice.notify(VoiceCommand::PingTick);
+                Flow::Continue
+            }
+        }
+    }
 }
 
 /// What the actor does after handling an event of a live connection.
@@ -215,7 +232,7 @@ pub(super) enum Flow {
 enum LiveEvent {
     Request(Option<Request>),
     Inbound(Option<Inbound>),
-    Keepalive,
+    Keepalive(Tick),
     Task(Result<(), JoinError>),
     DrainElapsed,
     LimiterDue,
@@ -235,7 +252,7 @@ impl Actor {
             item = live.inbound.recv() => LiveEvent::Inbound(item),
             read = live.blob_results.recv() => LiveEvent::BlobRead(read),
             request = live.voice.recv() => LiveEvent::Voice(request),
-            _ = live.keepalive.tick() => LiveEvent::Keepalive,
+            tick = live.keepalive.tick() => LiveEvent::Keepalive(tick),
             Some(joined) = live.tasks.join_next() => LiveEvent::Task(joined),
             () = sleep_until(drain_deadline.unwrap_or_else(Instant::now)), if drain_deadline.is_some() => {
                 LiveEvent::DrainElapsed
@@ -250,7 +267,7 @@ impl Actor {
             LiveEvent::Inbound(None) => Flow::Teardown(DisconnectReason::Protocol(
                 "the connection tasks ended without a report".to_owned(),
             )),
-            LiveEvent::Keepalive => self.keepalive(&mut live),
+            LiveEvent::Keepalive(tick) => live.keepalive_tick(tick),
             LiveEvent::Task(Err(error)) if error.is_panic() => {
                 warn!(%error, "a connection task panicked");
                 Flow::Teardown(DisconnectReason::Protocol("a connection task panicked".to_owned()))
@@ -330,28 +347,8 @@ impl Actor {
     fn begin_shutdown(&mut self, live: &mut Live) -> Flow {
         self.stopping = true;
         if live.closing.is_none() {
-            live.closing = Some(Instant::now() + self.config.timeouts.shutdown_drain);
+            live.closing = Some(clock::deadline(Instant::now(), self.config.timeouts.shutdown_drain));
         }
-        Flow::Continue
-    }
-
-    /// One tick of the keep-alive clock: drops the connection when too many pings went unanswered, else pings.
-    fn keepalive(&mut self, live: &mut Live) -> Flow {
-        let limit = self.config.timeouts.max_in_flight_pings;
-        if limit > 0 && live.unanswered >= limit {
-            warn!(unanswered = live.unanswered, "the server stopped answering pings");
-            return Flow::Teardown(DisconnectReason::LivenessTimeout);
-        }
-        // A ping the full lane cannot take still counts: a writer that does not drain is as dead as a server
-        // that does not answer.
-        live.unanswered = live.unanswered.saturating_add(1);
-        let timestamp = live.next_ping_id();
-        match live.control.try_send(WriterJob::Ping { timestamp }) {
-            Ok(()) => live.fifo.push(InFlight::keepalive(timestamp, Instant::now())),
-            Err(error) => debug!(%error, "keep-alive ping not queued"),
-        }
-        // The voice task pings over UDP with the same clock and applies its loss rule.
-        live.voice.notify(VoiceCommand::PingTick);
         Flow::Continue
     }
 
@@ -439,7 +436,7 @@ impl Actor {
     /// Closes the window a pong ends. Returns the reason to tear down when the server answers out of order.
     fn on_pong(&mut self, live: &mut Live, timestamp: Option<u64>) -> Option<DisconnectReason> {
         // Any pong proves that the server is alive, whether or not a window is waiting for it.
-        live.unanswered = 0;
+        live.keepalive.on_pong();
         let Some(timestamp) = timestamp else {
             warn!("pong without a timestamp ignored");
             return None;
@@ -471,7 +468,7 @@ impl Actor {
         if matches!(reason, DisconnectReason::Shutdown) {
             // The terminator of a playback in progress is queued before the writer closes.
             // One deadline for both steps: the shutdown after the drain takes `shutdown_drain` at most.
-            let deadline = Instant::now() + self.config.timeouts.shutdown_drain;
+            let deadline = clock::deadline(Instant::now(), self.config.timeouts.shutdown_drain);
             live.voice.close(deadline).await;
             self.close_gracefully(&mut live, deadline).await;
         }

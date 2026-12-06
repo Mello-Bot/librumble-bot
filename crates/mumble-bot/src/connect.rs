@@ -11,20 +11,22 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mumble_client::connection::{ClientType, Connection, ConnectionOptions, Event};
+use mumble_client::connect::{self as link, connect_address};
+use mumble_client::connection::{ClientType, Connection, ConnectionOptions, EstablishError, Event};
 use mumble_client::handshake::{ClientInfo, Credentials, HandshakeError, HandshakeOutcome};
 use mumble_client::message::Message;
 use mumble_client::mumble_proto::tcp::reject::RejectType;
 use rustls::pki_types::ServerName;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpStream, lookup_host};
+use tokio::net::lookup_host;
 use tokio::time::{Instant, timeout, timeout_at};
 use tracing::{debug, warn};
 use zeroize::Zeroize;
 
 use crate::budget::{ConnectMark, ConnectionBudget};
-use crate::config::{BotConfig, ConfigError, ServerAddress, Timeouts};
+use crate::clock;
+use crate::config::{BotConfig, ConfigError, ServerAddress};
 use crate::identity::Identity;
 use crate::io::{adaptive_frame_limit, weight};
 
@@ -33,9 +35,6 @@ use mumble_client::tcp::FrameLimit;
 
 /// Messages kept while waiting for the `ServerConfig`; a server that sends more before it is not waited for.
 const MAX_EARLY_MESSAGES: usize = 1024;
-
-/// Unanswered pings assumed for the handshake bound when the liveness check is disabled.
-const DEFAULT_MAX_IN_FLIGHT_PINGS: u32 = 4;
 
 /// A bidirectional byte stream a connection runs over: a TLS stream, or an in-memory pipe in tests.
 pub trait AsyncStream: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
@@ -214,8 +213,9 @@ impl TcpTlsConnector {
             .map_err(|error| ConnectError::Resolve(Arc::new(error)))?
             .collect();
         let tls = &self.tls;
+        let window = self.timeout;
         try_addresses(&addresses, budget, self.timeout, |address, mark| {
-            dial(address, name.clone(), Arc::clone(tls), mark)
+            dial(address, name.clone(), Arc::clone(tls), mark, window)
         })
         .await
     }
@@ -239,27 +239,62 @@ impl Connector for TcpTlsConnector {
     }
 }
 
-/// One TCP connection and TLS handshake.
+/// One TCP connection and TLS handshake, under one window of `window` (librumble's connect rule).
 async fn dial(
     address: SocketAddr,
     name: ServerName<'static>,
     tls: Arc<rustls::ClientConfig>,
     mark: ConnectMark,
+    window: Duration,
 ) -> Result<Transport, ConnectError> {
-    let connected = TcpStream::connect(address).await;
-    // The server counts the attempt when it accepts, which is never later than this.
-    mark.connected();
-    let tcp = connected.map_err(|error| ConnectError::Tcp(Arc::new(error)))?;
-    // Barrier pings and tunnelled voice are small; Nagle would delay them.
-    tcp.set_nodelay(true)
-        .map_err(|error| ConnectError::Tcp(Arc::new(error)))?;
-    let stream = mumble_client::tls::connect_with_config(tcp, name, tls)
+    let timeouts = link::Timeouts::default().with_connect(window);
+    // Dates the budget slot at the end of the TCP step (see `budget` for how that relates to Murmur's count).
+    let stream = connect_address(address, name, tls, &timeouts, move || mark.connected())
         .await
-        .map_err(|error| ConnectError::Tls(Arc::new(error)))?;
+        .map_err(|error| {
+            // The library names the stage that failed, the bot's error does not.
+            debug!(%address, %error, "TCP and TLS step failed");
+            ConnectError::from_link(error)
+        })?;
     Ok(Transport {
         stream: Box::new(stream),
         udp_peer: Some(address),
     })
+}
+
+impl ConnectError {
+    /// The bot's error for an error of `Connection::establish`.
+    fn from_establish(error: EstablishError) -> Self {
+        match error {
+            EstablishError::TimedOut { .. } => Self::Timeout,
+            EstablishError::Handshake(HandshakeError::Rejected(reject)) => Self::Rejected {
+                kind: RejectKind::from_raw(reject.r#type),
+                reason: reject.reason,
+            },
+            // The inner error's own text; `EstablishError`'s `Display` would add a second "Mumble handshake".
+            EstablishError::Handshake(HandshakeError::Message(error)) => Self::Handshake(error.to_string()),
+            // `#[non_exhaustive]`: only a variant librumble adds later lands here, with the library's whole text.
+            other => Self::Handshake(other.to_string()),
+        }
+    }
+
+    /// The bot's error for an error of `connect_address`, which documents only a timeout, a TCP error and a TLS
+    /// error.
+    fn from_link(error: link::ConnectError) -> Self {
+        match error {
+            link::ConnectError::TimedOut { .. } => Self::Timeout,
+            link::ConnectError::Tcp(error) => Self::Tcp(Arc::new(error)),
+            link::ConnectError::Tls(error) => Self::Tls(Arc::new(error)),
+            // `connect_address` takes a parsed name and does not return it; mapped as the bot's own name check in
+            // `connect_host` maps it, so both paths agree.
+            error @ link::ConnectError::InvalidServerName(_) => {
+                Self::Tls(Arc::new(io::Error::new(io::ErrorKind::InvalidInput, error)))
+            }
+            // `#[non_exhaustive]`; `Resolve`, `NoAddress` and `Handshake` belong to `connect_host` and `establish`.
+            // The library's text is kept.
+            other => Self::Tcp(Arc::new(io::Error::other(other))),
+        }
+    }
 }
 
 /// Tries `addresses` in order. Every attempt first reserves a slot of `budget` for the address (Murmur counts per
@@ -357,23 +392,12 @@ pub(crate) struct Established {
     pub(crate) udp_peer: Option<SocketAddr>,
 }
 
-/// The bound of the Mumble handshake up to the first `ServerConfig`: the time in which the official client would
-/// drop the connection for unanswered pings, `ping_interval × (max_in_flight_pings + 1)`. A disabled check
-/// (`max_in_flight_pings` of 0) uses the default count of 4.
-pub(crate) fn handshake_bound(timeouts: &Timeouts) -> Duration {
-    let pings = if timeouts.max_in_flight_pings == 0 {
-        DEFAULT_MAX_IN_FLIGHT_PINGS
-    } else {
-        timeouts.max_in_flight_pings
-    };
-    timeouts.ping_interval.saturating_mul(pings.saturating_add(1))
-}
-
 /// Connects through `connector`, runs the Mumble handshake as a bot and waits for the first `ServerConfig`.
 ///
 /// The password and tokens are held in a guard that wipes them when this future finishes or is dropped. The
-/// handshake and the wait share the bound of [`handshake_bound`]; a server that completed the handshake but sends
-/// no `ServerConfig` in time is accepted with a warning.
+/// handshake and the wait share the bound of `Timeouts::handshake_bound` of librumble (`ping_interval ×
+/// (max_in_flight_pings + 1)`, the time in which the official client would drop the connection for unanswered
+/// pings); a server that completed the handshake but sends no `ServerConfig` in time is accepted with a warning.
 ///
 /// # Errors
 ///
@@ -390,7 +414,10 @@ async fn establish_with(
     guard: CredentialsGuard,
 ) -> Result<Established, ConnectError> {
     let Transport { stream, udp_peer } = connector.connect(&config.server, &config.connection_budget).await?;
-    let deadline = Instant::now() + handshake_bound(&config.timeouts);
+    let timeouts = config.timeouts.to_link();
+    // The handshake and the wait for the `ServerConfig` end together: librumble takes the same bound from its own
+    // reading of the clock a few microseconds later, so its handshake never ends before this deadline.
+    let deadline = clock::deadline(Instant::now(), timeouts.handshake_bound());
     let client_info = ClientInfo {
         release: config.release.clone(),
         hide_os: true,
@@ -399,18 +426,13 @@ async fn establish_with(
     let options = ConnectionOptions::default()
         .with_frame_limit(config.limits.frame_limit)
         .with_client_type(ClientType::Bot);
-    let handshake = Connection::from_stream_with_options(stream, &client_info, &guard.credentials, options);
-    let (mut connection, outcome) = match timeout_at(deadline, handshake).await {
-        Err(_) => return Err(ConnectError::Timeout),
-        Ok(Err(HandshakeError::Rejected(reject))) => {
-            return Err(ConnectError::Rejected {
-                kind: RejectKind::from_raw(reject.r#type),
-                reason: reject.reason,
-            });
-        }
-        Ok(Err(HandshakeError::Message(error))) => return Err(ConnectError::Handshake(error.to_string())),
-        Ok(Ok(done)) => done,
-    };
+    let (mut connection, outcome) = Connection::establish(stream, &client_info, &guard.credentials, options, &timeouts)
+        .await
+        .map_err(|error| {
+            // The library names the stage and whether its own bound ended it, the bot's error does not.
+            debug!(%error, "Mumble handshake failed");
+            ConnectError::from_establish(error)
+        })?;
     drop(guard);
 
     // The messages between `ServerSync` and `ServerConfig` are bounded in count and in bytes (the same budget as
@@ -458,6 +480,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use mumble_bot_fake::{ConnId, FakeServer};
+    use mumble_client::message::MessageError;
     use mumble_client::mumble_proto::tcp::ServerSync;
 
     use super::*;
@@ -653,20 +676,144 @@ mod tests {
         assert_eq!(transport.udp_peer, Some(address(1)));
     }
 
+    // ---- dial over librumble's connect_address ---------------------------------------------------------------
+
     #[test]
-    fn handshake_bound_is_ping_interval_times_in_flight_plus_one() {
-        assert_eq!(handshake_bound(&Timeouts::default()), Duration::from_secs(25));
-        let disabled = Timeouts {
-            max_in_flight_pings: 0,
-            ..Timeouts::default()
+    fn link_errors_map_to_the_bot_errors() {
+        let timed_out = link::ConnectError::TimedOut {
+            stage: link::ConnectStage::TcpConnect,
+            after: Duration::from_secs(30),
+            overall: false,
         };
-        assert_eq!(handshake_bound(&disabled), Duration::from_secs(25));
-        let custom = Timeouts {
-            max_in_flight_pings: 1,
-            ping_interval: Duration::from_secs(2),
-            ..Timeouts::default()
+        assert!(matches!(ConnectError::from_link(timed_out), ConnectError::Timeout));
+
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        let text = refused.to_string();
+        match ConnectError::from_link(link::ConnectError::Tcp(refused)) {
+            ConnectError::Tcp(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+                assert_eq!(error.to_string(), text);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let invalid = io::Error::from(io::ErrorKind::InvalidData);
+        match ConnectError::from_link(link::ConnectError::Tls(invalid)) {
+            ConnectError::Tls(error) => assert_eq!(error.kind(), io::ErrorKind::InvalidData),
+            other => panic!("{other:?}"),
+        }
+
+        match ConnectError::from_link(link::ConnectError::InvalidServerName("a b".to_owned())) {
+            ConnectError::Tls(error) => assert_eq!(error.kind(), io::ErrorKind::InvalidInput),
+            other => panic!("{other:?}"),
+        }
+
+        // A variant `connect_address` never returns keeps the library's text.
+        match ConnectError::from_link(link::ConnectError::NoAddress) {
+            ConnectError::Tcp(error) => assert_eq!(error.to_string(), "the host name resolved to no address"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn client_tls() -> Arc<rustls::ClientConfig> {
+        Arc::new(mumble_client::tls::client_config())
+    }
+
+    fn localhost() -> ServerName<'static> {
+        ServerName::try_from("localhost".to_owned()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn dial_marks_the_slot_when_tcp_completes() {
+        // The peer accepts the connection and never speaks TLS: the connect completes, the handshake times out.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let _peer = tokio::spawn(async move {
+            let held = listener.accept().await;
+            std::future::pending::<()>().await;
+            drop(held);
+        });
+        let budget = ConnectionBudget::unlimited();
+        let slot = budget.reserve_address(address).await;
+        let mark = slot.mark();
+        assert!(mark.connected_at().is_none());
+        let result = dial(
+            address,
+            localhost(),
+            client_tls(),
+            mark.clone(),
+            Duration::from_millis(200),
+        )
+        .await;
+        let returned = Instant::now();
+        assert!(matches!(result, Err(ConnectError::Timeout)), "{result:?}");
+        let marked = mark
+            .connected_at()
+            .expect("the hook ran when the TCP connect completed");
+        assert!(marked <= returned);
+        // The mark is the end of the TCP step, long before the window ended.
+        assert!(returned.duration_since(marked) >= Duration::from_millis(100));
+        drop(slot);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dial_does_not_mark_when_the_tcp_connect_never_completes() {
+        // A listener with a queue of 0 whose one queued connection is held and never accepted: Linux drops further
+        // SYNs (while `tcp_abort_on_overflow` is 0, its default), so the next connect never completes.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let listener = socket.listen(0).unwrap();
+        let address = listener.local_addr().unwrap();
+        let _queued = std::net::TcpStream::connect(address).unwrap();
+        let budget = ConnectionBudget::unlimited();
+        let slot = budget.reserve_address(address).await;
+        let mark = slot.mark();
+        let result = dial(
+            address,
+            localhost(),
+            client_tls(),
+            mark.clone(),
+            Duration::from_millis(300),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ConnectError::Timeout)) && mark.connected_at().is_none(),
+            "the second connect to a full listen queue must stay pending (is `tcp_abort_on_overflow` set?): {result:?}"
+        );
+        drop(slot);
+        drop(listener);
+    }
+
+    #[test]
+    fn establish_errors_map_to_the_bot_errors() {
+        let timed_out = EstablishError::TimedOut {
+            after: Duration::from_secs(25),
+            overall: false,
         };
-        assert_eq!(handshake_bound(&custom), Duration::from_secs(4));
+        assert!(matches!(ConnectError::from_establish(timed_out), ConnectError::Timeout));
+
+        let reject = mumble_client::mumble_proto::tcp::Reject {
+            r#type: Some(RejectType::ServerFull as i32),
+            reason: Some("Server is full".to_owned()),
+        };
+        match ConnectError::from_establish(EstablishError::Handshake(HandshakeError::Rejected(reject))) {
+            ConnectError::Rejected { kind, reason } => {
+                assert_eq!(kind, RejectKind::ServerFull);
+                assert_eq!(reason.as_deref(), Some("Server is full"));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let inner = MessageError::from(mumble_client::tcp::FramingError::PayloadTooLarge(70_000));
+        let text = inner.to_string();
+        match ConnectError::from_establish(EstablishError::Handshake(HandshakeError::Message(inner))) {
+            ConnectError::Handshake(message) => {
+                assert_eq!(message, text);
+                assert!(!message.contains("Mumble handshake"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -816,11 +963,13 @@ mod tests {
         let server = FakeServer::new();
         server.hang_next();
         let connector = Arc::new(FakeConnector::new(server));
+        let start = Instant::now();
         let task = {
             let connector = Arc::clone(&connector);
             tokio::spawn(async move { establish(connector.as_ref(), &config()).await })
         };
-        settle().await;
+        // The handshake completes 10 s in; the wait for the `ServerConfig` then runs to the shared bound.
+        tokio::time::sleep(Duration::from_secs(10)).await;
         let sync = ServerSync {
             session: Some(5),
             ..ServerSync::default()
@@ -829,16 +978,24 @@ mod tests {
             .server
             .push(connector.conn(), Message::ServerSync(sync))
             .unwrap();
-        let start = Instant::now();
         let established = task.await.unwrap().unwrap();
         assert!(!established.server_config_seen);
         assert!(established.early.is_empty());
         assert_eq!(established.outcome.session, 5);
-        assert!(start.elapsed() <= Duration::from_secs(25));
+        assert_eq!(start.elapsed(), Duration::from_secs(25));
         assert_eq!(
             established.connection.frame_limit(),
             crate::config::ResourceLimits::default().frame_limit
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_handshake_bound_beyond_the_clock_does_not_panic() {
+        let connector = FakeConnector::new(FakeServer::new());
+        let mut timeouts = config().timeouts.clone();
+        timeouts.ping_interval = Duration::MAX;
+        let established = establish(&connector, &config().with_timeouts(timeouts)).await;
+        assert!(established.is_ok(), "{:?}", established.err());
     }
 
     #[tokio::test(start_paused = true)]

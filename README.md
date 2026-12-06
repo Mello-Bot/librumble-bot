@@ -206,10 +206,11 @@ minutes. Every bot therefore reserves an attempt in a `ConnectionBudget` before 
 instead of connecting. The default budget (`ConnectionBudget::process_default`) is shared by the whole process: 8
 attempts per 130 s and server IP address, so a reconnect storm of many bots or a misconfigured bot cannot trigger the
 ban, and restoring N bots takes up to `ceil(N / 8)` windows. A slot is dated when the TCP connect completes, because
-that is when Murmur counts. `BotConfig::with_connection_budget` shares a custom budget (`ConnectionBudget::new`) or
-disables the limit for a server with autoban off (`ConnectionBudget::unlimited`). The budget lives inside one process
-while Murmur counts per source address: two processes against one server, or a process restarted within the window,
-can exceed 10 together.
+Murmur counts a connection as soon as it accepts it, before TLS; its count follows that moment closely, and the
+window's 10 s margin covers the difference. `BotConfig::with_connection_budget` shares a custom budget
+(`ConnectionBudget::new`) or disables the limit for a server with autoban off (`ConnectionBudget::unlimited`). The
+budget lives inside one process while Murmur counts per source address: two processes against one server, or a
+process restarted within the window, can exceed 10 together.
 
 ### The blob cache
 

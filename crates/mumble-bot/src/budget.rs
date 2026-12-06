@@ -8,9 +8,11 @@
 //!
 //! Murmur counts an attempt when it accepts the TCP connection, which can be long after the bot decided to connect:
 //! a lost SYN is retransmitted after about 1, 3, 7 and 15 seconds. A slot is therefore dated when the TCP connect
-//! completes ([`ConnectMark::connected`]), not when it was reserved. The server's accept is never later than that
-//! moment, and a connect that failed or was abandoned was never accepted later than the moment it ended, so the date
-//! errs on the safe side. Until then the slot is pending: it counts against the limit and has no date.
+//! completes ([`ConnectMark::connected`]), not when it was reserved. That is the earliest moment the client knows the
+//! server has seen the connection; Murmur's own count follows a moment later (the final ACK reaches it, then its
+//! queued `newClient` runs), so the budget's date can be slightly earlier than Murmur's, and the 10 s margin of the
+//! window covers that lag. A connect that failed or was abandoned is never counted by the server after it ended, so
+//! dating it at its end is safe. Until then the slot is pending: it counts against the limit and has no date.
 //!
 //! # What an attempt is keyed by
 //!
@@ -27,6 +29,8 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until};
+
+use crate::clock;
 
 /// Attempts per window of [`ConnectionBudget::process_default`], below Murmur's ban threshold of 10.
 const DEFAULT_MAX_ATTEMPTS: u32 = 8;
@@ -75,11 +79,13 @@ pub struct ConnectionBudget {
 
 impl ConnectionBudget {
     /// A budget of `max_attempts` attempts per `window` and address. A `max_attempts` of 0 is treated as 1, so that
-    /// a reservation can always be granted eventually.
+    /// a reservation can always be granted eventually. A window of 30 years or more, `Duration::MAX` included, means
+    /// "no limit on the wait": it is limited to about 30 years, after which a slot frees.
     pub fn new(max_attempts: u32, window: Duration) -> Arc<Self> {
         Arc::new(Self {
             max_attempts: Some(usize::try_from(max_attempts.max(1)).unwrap_or(usize::MAX)),
-            window,
+            // The pruning and the wake-up instant use the same window, so a slot frees when the waiter wakes.
+            window: window.min(clock::MAX_WAIT),
             attempts: Mutex::new(HashMap::new()),
             changed: Notify::new(),
         })
@@ -166,7 +172,10 @@ impl ConnectionBudget {
             attempts.pending += 1;
             return Ok(());
         }
-        Err(attempts.dated.front().map(|&oldest| oldest + self.window))
+        Err(attempts
+            .dated
+            .front()
+            .map(|&oldest| clock::deadline(oldest, self.window)))
     }
 
     /// Turns a pending slot into an attempt dated `at`.
@@ -217,9 +226,16 @@ impl Drop for Slot<'_> {
 pub struct ConnectMark(Arc<OnceLock<Instant>>);
 
 impl ConnectMark {
-    /// Records now as the moment the server accepted the connection, at the latest. Only the first call counts.
+    /// Records the present instant as the moment the TCP connect completed; Murmur counts the attempt a moment later
+    /// (see the module docs). Only the first call counts.
     pub fn connected(&self) {
         let _ = self.0.set(Instant::now());
+    }
+
+    /// The recorded moment, if the connect completed.
+    #[cfg(test)]
+    pub(crate) fn connected_at(&self) -> Option<Instant> {
+        self.0.get().copied()
     }
 }
 
@@ -269,6 +285,43 @@ mod tests {
         }
         assert_eq!(at[7], Duration::ZERO);
         assert_eq!(at[8], WINDOW);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_budget_window_beyond_the_clock_does_not_panic() {
+        let budget = ConnectionBudget::new(1, Duration::MAX);
+        drop(budget.reserve("h").await);
+        // The window never ends: the second attempt waits, and computing when it could go does not panic.
+        let waited = tokio::time::timeout(Duration::from_hours(1), budget.reserve("h")).await;
+        assert!(waited.is_err(), "the full budget keeps the second attempt waiting");
+    }
+
+    #[test]
+    fn a_window_of_thirty_years_or_more_ends_after_thirty_years() {
+        // Run on a thread of its own with a real-time watchdog: a budget that spins instead of waiting never returns.
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            let granted = runtime.block_on(async {
+                let budget = ConnectionBudget::new(1, Duration::MAX);
+                drop(budget.reserve("h").await);
+                tokio::time::timeout(Duration::from_hours(24 * 365 * 31), budget.reserve("h"))
+                    .await
+                    .is_ok()
+            });
+            let _ = done.send(granted);
+        });
+        let granted = result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the budget spun instead of waiting");
+        assert!(
+            granted,
+            "a window of 'never' is limited to 30 years, after which the slot frees"
+        );
     }
 
     #[tokio::test(start_paused = true)]

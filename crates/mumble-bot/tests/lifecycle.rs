@@ -11,7 +11,7 @@ use std::time::Duration;
 use mumble_bot::bot::{Bot, ConnectionStatus};
 use mumble_bot::budget::ConnectionBudget;
 use mumble_bot::command::CommandError;
-use mumble_bot::config::{BotConfig, ConfigError, FrameLimit, ReconnectPolicy, RejectPolicy, ResourceLimits};
+use mumble_bot::config::{BotConfig, ConfigError, FrameLimit, ReconnectPolicy, RejectPolicy, ResourceLimits, Timeouts};
 use mumble_bot::connect::{ConnectError, RejectKind};
 use mumble_bot::event::{DisconnectReason, Event, Events, EventsError};
 use mumble_bot::ids::{ChannelId, SessionId};
@@ -516,6 +516,146 @@ async fn keepalive_every_five_seconds() {
         sleep(Duration::from_secs(5)).await;
         assert_eq!(pings(&server, conn), start + count);
     }
+}
+
+/// Connects a bot over the fake server with the timeouts `adjust` sets.
+async fn connect_fake_timeouts(
+    adjust: impl FnOnce(&mut Timeouts),
+) -> (Bot, Events, FakeServer, Arc<FakeConnector>, ConnId) {
+    let server = FakeServer::builder().channel(1, 0, "Lobby").user(7, "bob", 1).build();
+    let connector = FakeConnector::new(server.clone());
+    let mut timeouts = config().timeouts.clone();
+    adjust(&mut timeouts);
+    let (bot, events) = Bot::connect_with(config().with_timeouts(timeouts), connector.clone())
+        .await
+        .unwrap();
+    let conn = connector.last().unwrap();
+    (bot, events, server, connector, conn)
+}
+
+/// Lets the actor and the fake server process what the clock just released.
+async fn yield_a_lot() {
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn missed_keepalive_ticks_are_delayed() {
+    let (_bot, _events, server, _connector, conn) = connect_fake().await;
+    let start = pings(&server, conn);
+    // The clock jumps over four ticks at once: one ping, and the next tick is a full interval after it.
+    tokio::time::advance(Duration::from_secs(22)).await;
+    yield_a_lot().await;
+    assert_eq!(
+        pings(&server, conn),
+        start + 1,
+        "missed ticks are not caught up in a burst"
+    );
+    tokio::time::advance(Duration::from_millis(4900)).await;
+    yield_a_lot().await;
+    assert_eq!(
+        pings(&server, conn),
+        start + 1,
+        "the next tick is not aligned to the original grid"
+    );
+    tokio::time::advance(Duration::from_millis(100)).await;
+    yield_a_lot().await;
+    assert_eq!(pings(&server, conn), start + 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disabled_liveness_check_never_disconnects() {
+    let (_bot, mut events, server, _connector, conn) =
+        connect_fake_timeouts(|timeouts| timeouts.max_in_flight_pings = 0).await;
+    connected(&mut events).await;
+    let start = pings(&server, conn);
+    server.stall_pings(conn);
+    sleep(Duration::from_secs(61)).await;
+    assert!(quiet(&mut events).await, "no Disconnected without a liveness check");
+    assert!(!server.is_closed(conn));
+    assert_eq!(pings(&server, conn) - start, 12, "one ping every 5 s all the same");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_custom_in_flight_limit_ends_the_connection_at_its_tick() {
+    let (_bot, mut events, server, _connector, conn) = connect_fake_timeouts(|timeouts| {
+        timeouts.max_in_flight_pings = 2;
+        timeouts.ping_interval = Duration::from_secs(2);
+    })
+    .await;
+    connected(&mut events).await;
+    let start = Instant::now();
+    let before = pings(&server, conn);
+    server.stall_pings(conn);
+    let gone = disconnected(&mut events).await;
+    assert!(
+        matches!(
+            gone.event,
+            Event::Disconnected {
+                reason: DisconnectReason::LivenessTimeout,
+                ..
+            }
+        ),
+        "{gone:?}"
+    );
+    // Ticks at 2 s and 4 s ping, the tick at 6 s finds two unanswered.
+    assert_eq!(start.elapsed(), Duration::from_secs(6));
+    assert_eq!(pings(&server, conn) - before, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ping_interval_beyond_the_clock_means_no_keepalive() {
+    let (bot, mut events, server, _connector, conn) =
+        connect_fake_timeouts(|timeouts| timeouts.ping_interval = Duration::MAX).await;
+    connected(&mut events).await;
+    let start = pings(&server, conn);
+    sleep(Duration::from_hours(1)).await;
+    assert_eq!(pings(&server, conn), start, "no keep-alive ping");
+    assert!(
+        matches!(bot.status(), ConnectionStatus::Connected { .. }),
+        "{:?}",
+        bot.status()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_drain_beyond_the_clock_does_not_panic() {
+    let (bot, mut events, _server, _connector, _conn) =
+        connect_fake_timeouts(|timeouts| timeouts.shutdown_drain = Duration::MAX).await;
+    connected(&mut events).await;
+    stop(&bot).await;
+    let gone = disconnected(&mut events).await;
+    assert!(
+        matches!(
+            gone.event,
+            Event::Disconnected {
+                reason: DisconnectReason::Shutdown,
+                ..
+            }
+        ),
+        "{gone:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_delay_beyond_the_clock_does_not_panic() {
+    let connector = FakeConnector::new(FakeServer::new());
+    connector.fail_next(ConnectError::Timeout);
+    let mut reconnect = ReconnectPolicy::default();
+    reconnect.initial_delay = Duration::MAX;
+    reconnect.max_delay = Duration::MAX;
+    let (bot, mut events) = Bot::spawn_with(config().with_reconnect(reconnect), connector.clone()).unwrap();
+    event_where(&mut events, |event| matches!(event, Event::ConnectFailed { .. })).await;
+    sleep(Duration::from_hours(1)).await;
+    assert!(
+        matches!(bot.status(), ConnectionStatus::Waiting { .. }),
+        "{:?}",
+        bot.status()
+    );
+    assert_eq!(connector.attempts(), 1, "the next attempt never comes");
+    stop(&bot).await;
+    assert_eq!(bot.status(), ConnectionStatus::Stopped);
 }
 
 #[tokio::test(start_paused = true)]

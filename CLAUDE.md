@@ -21,7 +21,8 @@ and tags.
 Design and task list: `docs/plans/WP-B01-librumble-bot.md` (with its reviews) and `docs/decisions/ADR-0014-librumble-bot.md`,
 moved here from the `near` repository on 2026-12-05. Plans and decisions about this library live in this repository;
 `near` may ask for library work, but the library's decisions are recorded here. WP-B02 was planned in section 9 of
-`near/docs/plans/WP-N11-mumble.md` before that rule. The work logs are `docs/WP-B01.md` and `docs/WP-B02.md`.
+`near/docs/plans/WP-N11-mumble.md` before that rule. The work logs are `docs/WP-B01.md`, `docs/WP-B02.md` and
+`docs/WP-B03.md`; the register of open items is `docs/FOLLOW-UPS.md`.
 
 ## Commands
 
@@ -35,7 +36,9 @@ RUSTDOCFLAGS='-D warnings' cargo doc --no-deps                # rustdoc without 
 
 # Manual, owner only: never from an implementer or a test run.
 MUMBLE_TEST_HOST=... MUMBLE_TEST_PASSWORD=... cargo run -p mumble-bot --example live_check   # read-only live check
-# Murmur conformance (needs docker and a disposable container, see README.md "Conformance tests against Murmur"):
+# Murmur conformance (needs docker and a disposable local container, see README.md "Conformance tests against Murmur").
+# Run by the reviewer, not for every change (owner, 2026-12-06): only when a package touches the connection, the
+# keep-alive, voice or the connection budget, or before a release. Never against a live server.
 cargo run -p mumble-bot --example conformance_setup           # once per fresh container
 CARGO_BUILD_JOBS=2 cargo test -p mumble-bot --test conformance -- --ignored --test-threads=1 --skip reconnect_storm_without_a_budget_is_banned
 # The ban control test runs last and alone; restart the container between test processes.

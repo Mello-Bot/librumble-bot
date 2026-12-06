@@ -10,14 +10,17 @@
 //! The consumer reads [`VoicePackets`], which [`Bot::voice_packets`](crate::bot::Bot::voice_packets) hands out once.
 //! The queue belongs to the bot, not to a connection: it keeps working across reconnects.
 //!
-//! Nothing is allocated per packet by this crate: the Opus bytes librumble parsed out of the packet are moved into
-//! the [`Bytes`] of the [`VoicePacket`], and the queue's slots exist from the start.
+//! The only allocation per packet is the [`Bytes`] of a delivered [`VoicePacket`], which the consumer owns: the Opus
+//! bytes are borrowed from the datagram or tunnel packet, copied once the sender is known, and the queue's slots
+//! exist from the start. A packet that is not delivered costs no allocation.
 
 use std::fmt;
 use std::sync::Arc;
 
 use bytes::Bytes;
+#[cfg(test)]
 use mumble_client::voice::RawVoiceEvent;
+use mumble_client::voice::RawVoiceEventRef;
 use tokio::sync::{mpsc, watch};
 
 use crate::ids::SessionId;
@@ -120,7 +123,7 @@ impl RawSink {
         self.packets.max_capacity()
     }
 
-    /// Whether [`RawSink::deliver`] would take the plaintext tunnel `packet` into account: it is audio whose sender
+    /// Whether [`RawSink::deliver_ref`] would take the plaintext tunnel `packet` into account: it is audio whose sender
     /// is in the published snapshot. Reads the sender from the wire format without decoding or allocating.
     pub(crate) fn would_count(&self, packet: &[u8]) -> bool {
         peek_sender_session(packet).is_some_and(|sender| self.snapshots.borrow().user(SessionId(sender)).is_some())
@@ -130,6 +133,22 @@ impl RawSink {
     ///
     /// The sender is checked against the latest published snapshot, so a user whose arrival the actor has not
     /// published yet is not known; the first packet of a talk spurt that races its `UserJoined` is lost.
+    pub(crate) fn deliver_ref(&self, event: RawVoiceEventRef<'_>) -> Delivery {
+        let RawVoiceEventRef::Audio {
+            sender_session,
+            frame_number,
+            context,
+            opus_data,
+            is_terminator,
+        } = event
+        else {
+            return Delivery::NotAudio;
+        };
+        self.deliver_audio(sender_session, frame_number, context, opus_data, is_terminator)
+    }
+
+    /// [`RawSink::deliver_ref`] for an owned event, which the unit tests build.
+    #[cfg(test)]
     pub(crate) fn deliver(&self, event: RawVoiceEvent) -> Delivery {
         let RawVoiceEvent::Audio {
             sender_session,
@@ -141,30 +160,42 @@ impl RawSink {
         else {
             return Delivery::NotAudio;
         };
+        self.deliver_audio(sender_session, frame_number, context, &opus_data, is_terminator)
+    }
+
+    /// The sender check and the queueing of an audio packet. The payload is copied into the packet's [`Bytes`] only
+    /// once the sender is known, so a packet nobody asked for costs nothing.
+    fn deliver_audio(
+        &self,
+        sender_session: u32,
+        frame_number: u64,
+        context: u32,
+        opus_data: &[u8],
+        is_terminator: bool,
+    ) -> Delivery {
         let sender = SessionId(sender_session);
         // The borrow is a read lock held for the lookup only.
         if self.snapshots.borrow().user(sender).is_none() {
             return Delivery::UnknownSender;
         }
-        let packet = VoicePacket {
+        // The room is taken before the payload is copied, so a packet that finds no room costs no allocation.
+        let permit = match self.packets.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.counters.add_voice_packet_dropped();
+                return Delivery::Dropped;
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => return Delivery::NoConsumer,
+        };
+        permit.send(VoicePacket {
             sender,
             frame_number,
-            // Moves the allocation of the parsed packet; no copy.
-            opus: Bytes::from(opus_data),
+            opus: Bytes::copy_from_slice(opus_data),
             is_terminator,
             context,
-        };
-        match self.packets.try_send(packet) {
-            Ok(()) => {
-                self.counters.add_voice_packet_received();
-                Delivery::Queued
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.counters.add_voice_packet_dropped();
-                Delivery::Dropped
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => Delivery::NoConsumer,
-        }
+        });
+        self.counters.add_voice_packet_received();
+        Delivery::Queued
     }
 }
 

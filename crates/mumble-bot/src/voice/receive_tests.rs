@@ -27,13 +27,13 @@ use crate::state::{ServerState, StateLimits, StateMut};
 use crate::stats::{CryptCounters, StatsAtomics};
 
 /// A speaker the state cache knows.
-const KNOWN: u32 = 5;
+pub(super) const KNOWN: u32 = 5;
 
 /// A session the state cache has never heard of.
-const STRANGER: u32 = 99;
+pub(super) const STRANGER: u32 = 99;
 
 /// A state that holds the given sessions.
-fn state_with(sessions: &[u32]) -> Arc<ServerState> {
+pub(super) fn state_with(sessions: &[u32]) -> Arc<ServerState> {
     let mut state = StateMut::disconnected(StateLimits {
         max_users: 100,
         max_channels: 100,
@@ -51,7 +51,7 @@ fn state_with(sessions: &[u32]) -> Arc<ServerState> {
 }
 
 /// The packet a server relays to a client: the `Audio` message with the sender filled in.
-fn relayed(sender: u32, frame_number: u64, opus: &[u8]) -> Audio {
+pub(super) fn relayed(sender: u32, frame_number: u64, opus: &[u8]) -> Audio {
     Audio {
         header: Some(Header::Context(0)),
         sender_session: sender,

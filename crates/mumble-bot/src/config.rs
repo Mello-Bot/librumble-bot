@@ -168,6 +168,10 @@ pub enum RejectPolicy {
 }
 
 /// Reconnection of a bot.
+///
+/// A retry delay is drawn between half and all of `min(initial_delay × 2ⁿ, max_delay)`. A delay of 30 years or more is
+/// waited as about 30 years, so a `max_delay` of `Duration::MAX` means in practice no further attempt until the bot is
+/// shut down; a `reset_after` of `Duration::MAX` never resets the delays.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReconnectPolicy {
@@ -220,13 +224,16 @@ impl Default for RateLimitConfig {
 }
 
 /// Timeouts and intervals of a connection, aligned with the official client.
+///
+/// A duration of 30 years or more, `Duration::MAX` included, means "no limit" for every setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Timeouts {
     /// TCP connect plus TLS handshake, per resolved address (default 30 s).
     pub connect: Duration,
     /// Interval of keep-alive pings (default 5 s). The Mumble handshake is bounded by
-    /// `ping_interval × (max_in_flight_pings + 1)`.
+    /// `ping_interval × (max_in_flight_pings + 1)`, with 4 in place of `max_in_flight_pings` when the check is
+    /// disabled.
     pub ping_interval: Duration,
     /// Unanswered keep-alive pings that end the connection (default 4); 0 disables the check.
     pub max_in_flight_pings: u32,
@@ -234,6 +241,16 @@ pub struct Timeouts {
     /// terminator of a playback in progress, the clean close of the connection) share one more wait of this length,
     /// so a shutdown takes twice this at most.
     pub shutdown_drain: Duration,
+}
+
+impl Timeouts {
+    /// librumble's time rules for these settings; its overall deadline is left unset.
+    pub(crate) fn to_link(&self) -> mumble_client::connect::Timeouts {
+        mumble_client::connect::Timeouts::default()
+            .with_connect(self.connect)
+            .with_ping_interval(self.ping_interval)
+            .with_max_in_flight_pings(self.max_in_flight_pings)
+    }
 }
 
 impl Default for Timeouts {
@@ -867,6 +884,35 @@ mod tests {
         let identity = Identity::from_pem(include_bytes!("../tests/fixtures/identity_pkcs1.pem")).unwrap();
         let text = format!("{:?}", valid().with_identity(identity));
         assert!(text.contains("Identity(<redacted>)"), "{text}");
+    }
+
+    #[test]
+    fn link_timeouts_follow_the_bot_settings() {
+        let link = Timeouts {
+            connect: Duration::from_secs(7),
+            ping_interval: Duration::from_secs(3),
+            max_in_flight_pings: 6,
+            shutdown_drain: Duration::from_secs(9),
+        }
+        .to_link();
+        assert_eq!(link.connect, Duration::from_secs(7));
+        assert_eq!(link.ping_interval, Duration::from_secs(3));
+        assert_eq!(link.max_in_flight_pings, 6);
+        assert!(link.deadline.is_none());
+
+        // The handshake bound is `ping_interval × (max_in_flight_pings + 1)`, with 4 pings when the check is off.
+        assert_eq!(Timeouts::default().to_link().handshake_bound(), Duration::from_secs(25));
+        let disabled = Timeouts {
+            max_in_flight_pings: 0,
+            ..Timeouts::default()
+        };
+        assert_eq!(disabled.to_link().handshake_bound(), Duration::from_secs(25));
+        let custom = Timeouts {
+            max_in_flight_pings: 1,
+            ping_interval: Duration::from_secs(2),
+            ..Timeouts::default()
+        };
+        assert_eq!(custom.to_link().handshake_bound(), Duration::from_secs(4));
     }
 
     #[test]
