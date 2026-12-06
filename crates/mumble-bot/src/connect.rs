@@ -11,6 +11,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use mumble_client::connect::{self as link, connect_address};
 use mumble_client::connection::{ClientType, Connection, ConnectionOptions, Event};
 use mumble_client::handshake::{ClientInfo, Credentials, HandshakeError, HandshakeOutcome};
 use mumble_client::message::Message;
@@ -18,7 +19,7 @@ use mumble_client::mumble_proto::tcp::reject::RejectType;
 use rustls::pki_types::ServerName;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpStream, lookup_host};
+use tokio::net::lookup_host;
 use tokio::time::{Instant, timeout, timeout_at};
 use tracing::{debug, warn};
 use zeroize::Zeroize;
@@ -214,8 +215,9 @@ impl TcpTlsConnector {
             .map_err(|error| ConnectError::Resolve(Arc::new(error)))?
             .collect();
         let tls = &self.tls;
+        let window = self.timeout;
         try_addresses(&addresses, budget, self.timeout, |address, mark| {
-            dial(address, name.clone(), Arc::clone(tls), mark)
+            dial(address, name.clone(), Arc::clone(tls), mark, window)
         })
         .await
     }
@@ -239,27 +241,47 @@ impl Connector for TcpTlsConnector {
     }
 }
 
-/// One TCP connection and TLS handshake.
+/// One TCP connection and TLS handshake, under one window of `window` (librumble's connect rule).
 async fn dial(
     address: SocketAddr,
     name: ServerName<'static>,
     tls: Arc<rustls::ClientConfig>,
     mark: ConnectMark,
+    window: Duration,
 ) -> Result<Transport, ConnectError> {
-    let connected = TcpStream::connect(address).await;
-    // The server counts the attempt when it accepts, which is never later than this.
-    mark.connected();
-    let tcp = connected.map_err(|error| ConnectError::Tcp(Arc::new(error)))?;
-    // Barrier pings and tunnelled voice are small; Nagle would delay them.
-    tcp.set_nodelay(true)
-        .map_err(|error| ConnectError::Tcp(Arc::new(error)))?;
-    let stream = mumble_client::tls::connect_with_config(tcp, name, tls)
+    let timeouts = link::Timeouts::default().with_connect(window);
+    // Dates the budget slot at the end of the TCP step (see `budget` for how that relates to Murmur's count).
+    let stream = connect_address(address, name, tls, &timeouts, move || mark.connected())
         .await
-        .map_err(|error| ConnectError::Tls(Arc::new(error)))?;
+        .map_err(|error| {
+            // The library names the stage that failed, the bot's error does not.
+            debug!(%address, %error, "TCP and TLS step failed");
+            ConnectError::from_link(error)
+        })?;
     Ok(Transport {
         stream: Box::new(stream),
         udp_peer: Some(address),
     })
+}
+
+impl ConnectError {
+    /// The bot's error for an error of `connect_address`, which documents only a timeout, a TCP error and a TLS
+    /// error.
+    fn from_link(error: link::ConnectError) -> Self {
+        match error {
+            link::ConnectError::TimedOut { .. } => Self::Timeout,
+            link::ConnectError::Tcp(error) => Self::Tcp(Arc::new(error)),
+            link::ConnectError::Tls(error) => Self::Tls(Arc::new(error)),
+            // `connect_address` takes a parsed name and does not return it; mapped as the bot's own name check in
+            // `connect_host` maps it, so both paths agree.
+            error @ link::ConnectError::InvalidServerName(_) => {
+                Self::Tls(Arc::new(io::Error::new(io::ErrorKind::InvalidInput, error)))
+            }
+            // `#[non_exhaustive]`; `Resolve`, `NoAddress` and `Handshake` belong to `connect_host` and `establish`.
+            // The library's text is kept.
+            other => Self::Tcp(Arc::new(io::Error::other(other))),
+        }
+    }
 }
 
 /// Tries `addresses` in order. Every attempt first reserves a slot of `budget` for the address (Murmur counts per
@@ -667,6 +689,115 @@ mod tests {
             ..Timeouts::default()
         };
         assert_eq!(handshake_bound(&custom), Duration::from_secs(4));
+    }
+
+    // ---- dial over librumble's connect_address ---------------------------------------------------------------
+
+    #[test]
+    fn link_errors_map_to_the_bot_errors() {
+        let timed_out = link::ConnectError::TimedOut {
+            stage: link::ConnectStage::TcpConnect,
+            after: Duration::from_secs(30),
+            overall: false,
+        };
+        assert!(matches!(ConnectError::from_link(timed_out), ConnectError::Timeout));
+
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        let text = refused.to_string();
+        match ConnectError::from_link(link::ConnectError::Tcp(refused)) {
+            ConnectError::Tcp(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+                assert_eq!(error.to_string(), text);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let invalid = io::Error::from(io::ErrorKind::InvalidData);
+        match ConnectError::from_link(link::ConnectError::Tls(invalid)) {
+            ConnectError::Tls(error) => assert_eq!(error.kind(), io::ErrorKind::InvalidData),
+            other => panic!("{other:?}"),
+        }
+
+        match ConnectError::from_link(link::ConnectError::InvalidServerName("a b".to_owned())) {
+            ConnectError::Tls(error) => assert_eq!(error.kind(), io::ErrorKind::InvalidInput),
+            other => panic!("{other:?}"),
+        }
+
+        // A variant `connect_address` never returns keeps the library's text.
+        match ConnectError::from_link(link::ConnectError::NoAddress) {
+            ConnectError::Tcp(error) => assert_eq!(error.to_string(), "the host name resolved to no address"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn client_tls() -> Arc<rustls::ClientConfig> {
+        Arc::new(mumble_client::tls::client_config())
+    }
+
+    fn localhost() -> ServerName<'static> {
+        ServerName::try_from("localhost".to_owned()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn dial_marks_the_slot_when_tcp_completes() {
+        // The peer accepts the connection and never speaks TLS: the connect completes, the handshake times out.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let _peer = tokio::spawn(async move {
+            let held = listener.accept().await;
+            std::future::pending::<()>().await;
+            drop(held);
+        });
+        let budget = ConnectionBudget::unlimited();
+        let slot = budget.reserve_address(address).await;
+        let mark = slot.mark();
+        assert!(mark.connected_at().is_none());
+        let result = dial(
+            address,
+            localhost(),
+            client_tls(),
+            mark.clone(),
+            Duration::from_millis(200),
+        )
+        .await;
+        let returned = Instant::now();
+        assert!(matches!(result, Err(ConnectError::Timeout)), "{result:?}");
+        let marked = mark
+            .connected_at()
+            .expect("the hook ran when the TCP connect completed");
+        assert!(marked <= returned);
+        // The mark is the end of the TCP step, long before the window ended.
+        assert!(returned.duration_since(marked) >= Duration::from_millis(100));
+        drop(slot);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dial_does_not_mark_when_the_tcp_connect_never_completes() {
+        // A listener with a queue of 0 whose one queued connection is held and never accepted: Linux drops further
+        // SYNs (while `tcp_abort_on_overflow` is 0, its default), so the next connect never completes.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let listener = socket.listen(0).unwrap();
+        let address = listener.local_addr().unwrap();
+        let _queued = std::net::TcpStream::connect(address).unwrap();
+        let budget = ConnectionBudget::unlimited();
+        let slot = budget.reserve_address(address).await;
+        let mark = slot.mark();
+        let result = dial(
+            address,
+            localhost(),
+            client_tls(),
+            mark.clone(),
+            Duration::from_millis(300),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ConnectError::Timeout)) && mark.connected_at().is_none(),
+            "the second connect to a full listen queue must stay pending (is `tcp_abort_on_overflow` set?): {result:?}"
+        );
+        drop(slot);
+        drop(listener);
     }
 
     #[test]
