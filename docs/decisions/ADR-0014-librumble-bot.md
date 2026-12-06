@@ -229,15 +229,16 @@ corrected in the same change.
 chose on 2026-12-06 to align the bot to librumble WP-L05 as a package of its own (ADR-0052 D-9 of librumble: the bot
 aligns only when the owner says so) and answered the decisions of the plan with "Come raccomandato" (as recommended).
 
-- **B04-1 A, D11's own rule is replaced by librumble's.** The voice task runs `mumble_client::transport::TransportPolicy`
-  and `mumble_client::voice::ResyncRule` (ADR-0052). The bot's `UdpPolicy`, its resync rule and the thresholds of 15 s and
-  two consecutive pongs go; the owner's confirmation of 2026-11-06 (two consecutive pongs) is superseded. The rule is the
-  official client's counters, read at the keep-alive pongs, with the two additions of ADR-0052 (detection of a break
-  mid-connection, and the ping gate):
+- **B04-1 A, D11's own rule is replaced by librumble's.** The voice task runs
+  `mumble_client::transport::TransportPolicy` and `mumble_client::voice::ResyncRule` (ADR-0052). The bot's `UdpPolicy`,
+  its resync rule and the thresholds of 15 s and two consecutive pongs go; the owner's confirmation of 2026-11-06 (two
+  consecutive pongs) is superseded. The rule is the official client's counters, read at the keep-alive pongs, with the
+  two additions of ADR-0052 (detection of a break mid-connection, and the ping gate):
   - the connection starts on UDP, or on the tunnel when the in-memory mark is set;
-  - loss: a direction whose count has not risen for more than 20 s with at least four UDP pings attempted, which is about
-    20 s into a path broken from the start and 15-30 s after a break (one tick of slack: whether the server has counted
-    a tick's UDP ping when it answers that tick's TCP ping is a race);
+  - loss: a direction whose count has not risen for more than 20 s with at least four UDP pings attempted, which is
+    about 20 s into a path broken from the start and 15-30 s after a break (one tick of slack: whether the server has counted
+    a tick's UDP ping when it answers that tick's TCP ping is a race, and the voice task reads a pong before a
+    datagram that is ready in the same poll, a second source of the same lag);
   - return: at least four datagrams each way since the fallback, 15-25 s after the path heals;
   - a stall or a suspend is no loss (the ping gate); a UDP round trip longer than a tick still returns;
   - the thresholds do not scale with `ping_interval`.
@@ -245,9 +246,10 @@ aligns only when the owner says so) and answered the decisions of the plan with 
 - **The mark.** The mark stays in memory only, with a changed premise: it is set only when a direction never rose in a
   connection, is cleared at a return, and a break mid-connection does not set it. The probe from a remembered-broken
   start takes 15-25 s (5-10 s before). Only the first connection of a process pays the 20 s loss (ADR-0052 R-3); a
-  mistaken mark costs one probe. Persisting it needs a key and a store the bot does not have, and would be a new decision.
-- **B04-2 A, keep-alive pongs only.** The actor hands the server's `good` count of the keep-alive pongs to the voice task
-  (barrier, unknown and lost pongs are not handed over, so a burst of barrier pongs cannot crowd out the control
+  mistaken mark costs one probe. Persisting it needs a key and a store the bot does not have, and would be a new
+  decision.
+- **B04-2 A, keep-alive pongs only.** The actor hands the server's `good` count of the keep-alive pongs to the voice
+  task (barrier, unknown and lost pongs are not handed over, so a burst of barrier pongs cannot crowd out the control
   reserve of the voice channel). The UDP ping is asked for before the TCP ping of the same tick, as the official client
   and the library's integration note do.
 - **B04-3 A, `TunnelOnly` and connections without a UDP path have no policy.** There is no UDP ping, voice goes through

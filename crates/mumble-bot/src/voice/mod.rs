@@ -8,8 +8,8 @@
 //!
 //! Voice goes over UDP, encrypted, while UDP works, and through the plaintext TCP tunnel otherwise; librumble encodes
 //! a tunnel packet without encryption because TCP is already inside TLS. librumble's `TransportPolicy` chooses the
-//! transport from the counters of the server's keep-alive pongs (see `task`), `udp::PingClock` numbers the UDP pings and
-//! `datagram::DatagramPath` is the socket behind them.
+//! transport from the counters of the server's keep-alive pongs (see `task`), `udp::PingClock` numbers the UDP pings
+//! and `datagram::DatagramPath` is the socket behind them.
 //!
 //! With raw receive on, the audio of other users, from UDP datagrams (decrypted) and from the tunnel (plaintext),
 //! goes to the consumer as [`VoicePacket`]s; see `receive`.

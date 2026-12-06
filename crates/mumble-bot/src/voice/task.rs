@@ -302,6 +302,10 @@ impl VoiceTask {
             raw,
             ..
         } = self;
+        // Commands come before datagrams. When a `TcpPong` and the echo of the same tick's ping are both ready in one
+        // poll, the policy reads the local count before the echo is decrypted, so a rise shows one tick later. This is
+        // a second source, inside the process, of the one tick of lag that the documented bounds of the fallback and
+        // the return already include (besides the race between the server's count and its TCP pong).
         tokio::select! {
             biased;
             command = commands.recv() => Wake::Command(command),

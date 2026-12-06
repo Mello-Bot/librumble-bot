@@ -38,7 +38,8 @@ Commit `b891d12`. `UdpState` holds `TransportPolicy`, `PingClock` and librumble'
 Rig of `udp_tests.rs`: `tick_at` follows each tick with a `TcpPong` whose count is read after the server collected the
 tick's ping (the library's order); `tick_at_late` sends it before the server read the ping; the route is observed with
 `probe_route` (one frame, tunnel or not); every rig counts the packets of the tunnel lane that are not plaintext audio
-and `shutdown` asserts there are none, so a tunnelled ping fails every test that ends. Changed: `no_fallback_within_20s`,
+and `shutdown` asserts there are none, so a tunnelled ping fails every test that
+ends. Changed: `no_fallback_within_20s`,
 `falls_back_at_the_20s_pong_when_nothing_is_received` (link cut), `mid_connection_break_falls_back_and_recovers`
 (not marked; `Udp` through the 30 s pong, `Tunnel` after the 35 s pong, back after the 55 s pong),
 `a_transient_receive_error_...` (the 20 s pong), `a_single_receive_error_is_retried_at_once`,
@@ -61,7 +62,8 @@ not called; an allocation in `tcp_pong`; `TcpPong` ignored; the RTT dropped.
 
 Commit `2d7b91a`. `udp_blocked_from_the_start_falls_back_through_the_actor` in `tests/voice_udp.rs`, under paused time.
 The plan has the script installed at 19.98 s for 50 ms; the test installs it at 19.9 s for 200 ms, so that the 20 s ping
-is held whatever the offset between the test's start and the policy's, and plays at 19 s and 20.5 s. Mutants killed: no
+is held when the policy and the keep-alive start within 100 ms of the test's start, which paused time guarantees, and
+plays at 19 s and 20.5 s. Mutants killed: no
 forwarding by the actor; `TcpPong` ignored; a tunnelled ping at the fallback and from `plan.tunnel`; no scripted pause
 (the fallback then comes at the 25 s pong, since a pong exactly 20 s after the start is not more than 20 s).
 
@@ -114,3 +116,29 @@ and `cargo test -p mumble-bot-fake`; `cargo deny check` after T1.
 `mumble-bot-fake`: 186 passed.
 
 Not run: the Murmur conformance suite (plan section 5.4), the live check.
+
+## Review fixes
+
+Review: `docs/plans/WP-B04-librumble-l05-alignment.code-review.md` (`d0220c0`): 0 blockers, 0 must-fix, 1 should-fix,
+5 nits. The owner chose S-1 option A (fix the test) and every nit.
+
+- **S-1**: after the heal, `udp_outage_is_repaired` plays short bursts in the 35 s case until the relay's `up_voice`
+  rises above its value at the heal, and asserts it (`bot_returns_to_udp`). The bound is six keep-alive ticks (30 s)
+  counted from the moment the server answers UDP pings again, which the test already waits for (60 s at most): four
+  ticks for the four echoes of librumble's return rule, one for the echo the voice task reads a tick late, one for the
+  phase of the first ping. The test compiles; it was not run against Murmur here.
+- **n-1**: the doc of `probe_route` says a probe costs two nonces (the frame and its terminator).
+- **n-2**: the pong-first break test asserts `failures == 0`, like its sibling.
+- **n-3**: both. `a_lossy_path_returns_once_four_echoes_arrived` claims loss only; the new
+  `an_echo_later_than_a_tick_still_counts_towards_the_return` answers each ping after the next tick's TCP pong (a round
+  trip over a tick, no new infrastructure) and expects the return at the 25 s pong, where in-time echoes return at 15 s.
+  Fail-before: on a scratch copy that leaves echoes with a round trip over 1 s out of the local count, that test alone
+  fails.
+- **n-4**: the lines of more than 120 columns named by the review are wrapped (`README.md`, `voice/mod.rs`, this log,
+  ADR-0014).
+- **n-5**: the voice task's `select!` documents that commands before datagrams are a second source of the one-tick lag;
+  the ADR-0014 amendment and plan section 3.5 say the bounds' slack covers it.
+- **Work log**: the T4 window holds only when the policy and the keep-alive start within 100 ms of the test's start;
+  paused time guarantees it. The earlier wording ("whatever the offset") overstated it.
+
+Counts after the fixes: `mumble-bot` 627 passed, 39 ignored; `mumble-bot-fake` 186.
