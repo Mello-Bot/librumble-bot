@@ -2,15 +2,19 @@
 //!
 //! The task owns the [`VoiceSession`] (single owner, no lock). Its select loop waits for a command of the actor, a
 //! stop request, the first frame of a new playback, the next 20 ms deadline and, last, a datagram from the server;
-//! every arm is cancel-safe. The two arms for incoming voice come last, the datagram first (its pongs decide the
-//! transport), so that a flood of incoming voice never delays the pacing.
+//! every arm is cancel-safe. The two arms for incoming voice come last, the datagram first, so that a flood of
+//! incoming voice never delays the pacing.
 //!
-//! Which transport carries voice is decided by [`UdpPolicy`] from the UDP pings the task sends with every ping tick
-//! of the actor and the pongs it receives. Every datagram is decrypted, so that the crypt state stays in step with
-//! the server and the counters of the TCP pings are accurate; a datagram that does not decrypt may ask the server,
-//! through the actor, to resynchronise ([`ResyncRule`]). Tunnelled packets are never decrypted: the tunnel is
-//! inside TLS and carries the plain packet (ADR-0015), so decrypting one would fail and skew the crypt counters.
-//! With raw receive on, the audio of both paths goes to the [`RawSink`].
+//! Which transport carries voice is decided by librumble's [`TransportPolicy`] (ADR-0052), the official client's
+//! rule. The task sends one UDP ping with every ping tick of the actor and tells the policy so; the actor hands it
+//! the server's `good` count at each keep-alive pong ([`VoiceCommand::TcpPong`]), and the policy compares it, and the
+//! count of datagrams that decrypted here, with the clock. The task sends no tunnelled ping, as the official client
+//! does not: [`PingPlan::tunnel`](mumble_client::transport::PingPlan::tunnel) is not read. Every datagram is
+//! decrypted, so that the crypt state stays in step with the server and the counters are accurate; a datagram that
+//! the decryption rejects may ask the server, through the actor, to resynchronise (librumble's [`ResyncRule`]).
+//! Tunnelled packets are never decrypted: the tunnel is inside TLS and carries the plain packet (ADR-0015), so
+//! decrypting one would fail and skew the crypt counters. With raw receive on, the audio of both paths goes to the
+//! [`RawSink`].
 //!
 //! A playback starts when the source has delivered its first frame, so a slow reader does not count as underruns.
 //! From then on one frame is due every 20 ms ([`Pacer`]): a ready frame is amplified, encoded and sent; a tick
@@ -28,10 +32,12 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use mumble_client::codec::Bitrate;
 use mumble_client::ping::PingStats;
+use mumble_client::transport::{TransportChange, TransportMode, TransportPolicy, VoiceRoute};
 use mumble_client::voice::{
-    CryptSetupUpdate, MAX_UDP_PACKET_SIZE, RawVoiceEventRef, VoiceSession, VoiceSessionError, build_decrypt_iv_reply,
-    build_resync_request,
+    CryptSetupUpdate, MAX_UDP_PACKET_SIZE, RawVoiceEventRef, ResyncRule, VoiceSession, VoiceSessionError,
+    build_decrypt_iv_reply, build_resync_request,
 };
+use mumble_client::voice_crypto::DecryptError;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
@@ -42,7 +48,7 @@ use super::pacer::{FrameCounter, Pacer};
 use super::playback::{EndGuard, Playback, PlaybackEnd, PlaybackShared};
 use super::receive::RawSink;
 use super::source::{self, FRAME_SAMPLES, Source, SourceItem};
-use super::udp::{ResyncRule, UdpPolicy};
+use super::udp::PingClock;
 use super::{PlayError, PlayRequest, VoiceCommand, VoiceToActor, VoiceUnavailable};
 use crate::io::VoiceJob;
 use crate::stats::{CryptCounters, StatsAtomics, Welford};
@@ -99,7 +105,11 @@ pub(super) struct TaskParts {
 /// The datagram path of a connection with the policy and bookkeeping that go with it.
 struct UdpState {
     path: DatagramPath,
-    policy: UdpPolicy,
+    /// The transport rule: librumble's, driven by the pings sent and the TCP pongs.
+    policy: TransportPolicy,
+    /// The timestamps of the UDP pings and the matching of their pongs, which the library leaves to the caller.
+    clock: PingClock,
+    /// When a datagram that does not decrypt asks for a resync: librumble's rule.
     resync: ResyncRule,
     known_broken: Arc<AtomicBool>,
     /// The receive buffer, reused for every datagram.
@@ -212,7 +222,8 @@ impl VoiceTask {
         let udp = udp.map(|parts| {
             let known_broken = parts.known_broken.load(Ordering::Relaxed);
             UdpState {
-                policy: UdpPolicy::new(now, known_broken),
+                policy: TransportPolicy::new(TransportMode::Auto, known_broken, now),
+                clock: PingClock::new(now),
                 resync: ResyncRule::new(now),
                 path: parts.path,
                 known_broken: parts.known_broken,
@@ -224,7 +235,7 @@ impl VoiceTask {
         });
         let transport = udp
             .as_ref()
-            .map_or(VoiceTransport::Tunnel, |udp| udp.policy.transport());
+            .map_or(VoiceTransport::Tunnel, |udp| transport_of(udp.policy.route()));
         // The previous connection's round trips do not describe this one.
         stats.set_udp_rtt(&Welford::default());
         let mut task = Self {
@@ -254,7 +265,7 @@ impl VoiceTask {
 
     /// Runs until the actor closes the voice or drops its end.
     pub(crate) async fn run(mut self) {
-        // The first UDP ping lets the server learn the bot's address and the policy start its measurements.
+        // The first UDP ping lets the server learn the bot's address.
         self.ping_tick();
         loop {
             let wake = self.wait().await;
@@ -341,8 +352,7 @@ impl VoiceTask {
             }
             VoiceCommand::CryptSetup(message) => self.crypt_setup(&message),
             VoiceCommand::PingTick => self.ping_tick(),
-            // The transport rule reads the count from WP-B04's T3 on.
-            VoiceCommand::TcpPong { remote_good: _ } => {}
+            VoiceCommand::TcpPong { remote_good } => self.tcp_pong(remote_good),
             VoiceCommand::Close { done } => {
                 self.close();
                 // The actor may have stopped waiting.
@@ -416,38 +426,68 @@ impl VoiceTask {
 
     // ---- transport ------------------------------------------------------------------------------------------
 
-    /// One tick of the actor's keep-alive clock: applies the loss rule and sends one UDP ping, whichever transport
-    /// voice is on.
+    /// One tick of the actor's keep-alive clock: sends one UDP ping, whichever route voice is on, and tells the policy
+    /// that it was attempted.
+    ///
+    /// The policy's plan also has a `tunnel` flag, a ping through the TCP tunnel for clients that play incoming
+    /// voice. It is not read: the bot sends no tunnelled ping, as the official client does not (ADR-0014 D11, ADR-0052
+    /// D-10 as amended). A tunnelled message makes Murmur send this client's voice over TCP, which a bot that plays
+    /// does with its first tunnelled frame.
     fn ping_tick(&mut self) {
         let Some(udp) = self.udp.as_mut() else {
             return;
         };
-        let plan = udp.policy.tick(Instant::now());
-        if let Some(to) = plan.switch {
-            self.switched(to);
+        let now = Instant::now();
+        if !udp.policy.ping_plan().udp {
+            return;
         }
+        let timestamp = udp.clock.next(now);
         self.datagram_out.clear();
-        match self.session.encode_ping_into(plan.timestamp, &mut self.datagram_out) {
+        match self.session.encode_ping_into(timestamp, &mut self.datagram_out) {
             Ok(()) => {
-                if let Some(udp) = &self.udp
-                    && let Err(error) = udp.path.try_send(&self.datagram_out)
-                {
+                if let Err(error) = udp.path.try_send(&self.datagram_out) {
                     debug!(%error, "a UDP ping was not sent");
                 }
+                // An attempt counts, whatever the send result: a route that vanished is a loss to detect.
+                udp.policy.on_udp_ping_sent(now);
             }
+            // The session is never legacy here, so this does not happen; a ping that was not sent is not counted.
             Err(error) => warn!(?error, "a UDP ping could not be encoded"),
         }
     }
 
-    /// Voice moves to `to`: remembers whether UDP is broken and recomputes the bitrate for the new overhead.
-    fn switched(&mut self, to: VoiceTransport) {
-        self.transport = to;
-        if let Some(udp) = &self.udp {
-            udp.known_broken.store(to == VoiceTransport::Tunnel, Ordering::Relaxed);
+    /// The pong of a keep-alive ping arrived with the server's count of the bot's datagrams that decrypted: applies the
+    /// loss and return rule.
+    fn tcp_pong(&mut self, remote_good: u32) {
+        let Some(udp) = self.udp.as_mut() else {
+            return;
+        };
+        let local_good = self.session.crypt_state().good();
+        if let Some(change) = udp.policy.on_tcp_pong(remote_good, local_good, Instant::now()) {
+            self.switched(change);
         }
-        match to {
-            VoiceTransport::Tunnel => info!("no UDP pong for too long: voice goes through the TCP tunnel"),
-            VoiceTransport::Udp => info!("UDP pongs are back: voice goes over UDP"),
+    }
+
+    /// Voice moved as `change` says: follows the route, keeps the in-memory mark of a broken UDP as the policy asks,
+    /// and recomputes the bitrate for the new overhead.
+    fn switched(&mut self, change: TransportChange) {
+        self.transport = match change {
+            TransportChange::FellBack { .. } => VoiceTransport::Tunnel,
+            TransportChange::Recovered => VoiceTransport::Udp,
+        };
+        if let Some(udp) = &self.udp
+            && let Some(broken) = change.memory_update()
+        {
+            udp.known_broken.store(broken, Ordering::Relaxed);
+        }
+        match change {
+            TransportChange::FellBack { cause, remember } => {
+                info!(
+                    ?cause,
+                    remember, "UDP stopped working: voice goes through the TCP tunnel"
+                );
+            }
+            TransportChange::Recovered => info!("UDP works again: voice goes over UDP"),
         }
         self.replan();
     }
@@ -480,19 +520,19 @@ impl VoiceTask {
         let Some(udp) = self.udp.as_mut() else {
             return;
         };
-        let mut pong = None;
+        let mut rtt = None;
         // The event borrows the session's plaintext buffer; it ends with this match, before the counters are read.
         match self.session.decode_packet_raw_ref(&udp.rx[..len]) {
             Ok(event) => {
-                udp.resync.on_good(now);
+                udp.resync.on_decrypted(now);
                 if let RawVoiceEventRef::Ping { timestamp } = event {
-                    pong = Some(udp.policy.on_pong(timestamp, now));
+                    rtt = udp.clock.pong(timestamp, now);
                 } else if let Some(raw) = &self.raw {
                     raw.sink.deliver_ref(event);
                 }
             }
-            Err(VoiceSessionError::Decrypt(_)) => {
-                if udp.resync.on_failure(now) {
+            Err(VoiceSessionError::Decrypt(DecryptError::Rejected)) => {
+                if udp.resync.on_decrypt_failure(now) {
                     debug!("datagrams do not decrypt: asking the server to resynchronise");
                     let request = Box::new(build_resync_request());
                     if self.to_actor.try_send(VoiceToActor::SendCryptSetup(request)).is_err() {
@@ -500,21 +540,18 @@ impl VoiceTask {
                     }
                 }
             }
+            // Shorter than the wire header: dropped before decryption, as the official client does. It is neither a
+            // failure nor a good datagram.
+            Err(VoiceSessionError::Decrypt(DecryptError::TooShort)) => {}
             // The datagram decrypted but is not a message the bot uses.
-            Err(_) => udp.resync.on_good(now),
+            Err(_) => udp.resync.on_decrypted(now),
         }
         self.publish_crypt();
-        let Some(pong) = pong else {
-            return;
-        };
-        if let Some(rtt) = pong.rtt
+        if let Some(rtt) = rtt
             && let Some(udp) = self.udp.as_mut()
         {
             udp.rtt.push(rtt.as_secs_f64() * 1000.0);
             self.stats.set_udp_rtt(&udp.rtt);
-        }
-        if let Some(to) = pong.switch {
-            self.switched(to);
         }
     }
 
@@ -713,6 +750,14 @@ impl VoiceTask {
             Err(mpsc::error::TrySendError::Full(_)) => Sent::Dropped,
             Err(mpsc::error::TrySendError::Closed(_)) => Sent::Gone,
         }
+    }
+}
+
+/// The bitrate planner's name for a route.
+fn transport_of(route: VoiceRoute) -> VoiceTransport {
+    match route {
+        VoiceRoute::Udp => VoiceTransport::Udp,
+        VoiceRoute::Tunnel => VoiceTransport::Tunnel,
     }
 }
 
@@ -1706,7 +1751,8 @@ mod tests {
         let now = Instant::now();
         let mut state = UdpState {
             path,
-            policy: UdpPolicy::new(now, false),
+            policy: TransportPolicy::new(TransportMode::Auto, false, now),
+            clock: PingClock::new(now),
             resync: ResyncRule::new(now),
             known_broken: Arc::default(),
             rx: vec![0; DATAGRAM_BUFFER],
@@ -1835,20 +1881,27 @@ mod tests {
         let mut rig = alloc_rig(false);
         let pcm = vec![0_i16; FRAME_SAMPLES];
         // Warm-up: the reused buffers reach their size.
-        for _ in 0..5 {
+        for count in 1..=5 {
             assert!(matches!(rig.task.send(&pcm, false), Sent::Queued));
             rig.task.ping_tick();
+            rig.task.tcp_pong(count);
         }
         assert_eq!(rig.received_by_server(), 10);
         let (allocations, ()) = allocations_in(|| {
             for _ in 0..50 {
                 assert!(matches!(rig.task.send(&pcm, false), Sent::Queued));
             }
-            for _ in 0..50 {
+            // Each ping is followed by the TCP pong of its tick, with a rising count; the clock has not moved by 20 s,
+            // so the route stays.
+            for count in 6..56 {
                 rig.task.ping_tick();
+                rig.task.tcp_pong(count);
             }
         });
-        assert_eq!(allocations, 0, "50 audio frames and 50 pings");
+        assert_eq!(
+            allocations, 0,
+            "50 audio frames, 50 pings and 50 evaluations of the transport rule"
+        );
         assert_eq!(rig.received_by_server(), 100, "every datagram reached the server");
     }
 
