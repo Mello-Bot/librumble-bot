@@ -915,4 +915,17 @@ Revision 2 answered every finding; revision 3 changes only what P-1's resolution
 
 ## 14. As built
 
-Filled in by T6.
+The work log is `docs/WP-B04.md`. Commits of the package on `claude/b04-librumble-l05`:
+
+| Task | Commit |
+| --- | --- |
+| T0 | `2bce1f9` `docs(decisions): record the WP-B04 decisions in ADR-0014` |
+| T1 | `a558c3d` `build(deps): move librumble to ac75709 (WP-L05)` |
+| T2 | `57e5182` `refactor(actor): hand the keep-alive pongs to the voice task after its UDP ping` |
+| T3 | `b891d12` `feat(voice): choose the transport with librumble's policy and resync rule` |
+| T4 | `2d7b91a` `test(voice): fall back through the actor when UDP is blocked` |
+| T5 | `c412bd2` `test(conformance): time the outages by the official client's rule` |
+
+Counts as planned (§5.3): 625, 628, 625, 626 and 626 passed with 39 ignored; `mumble-bot-fake` 186. The public API is
+unchanged. The deviations are listed in the work log; none changes behaviour or a decision. The Murmur conformance run
+(§5.4) is the reviewer's and has not been done.
