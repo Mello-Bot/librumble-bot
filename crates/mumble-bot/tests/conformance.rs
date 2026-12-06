@@ -781,6 +781,7 @@ async fn udp_outage_is_repaired(backend: &MurmurBackend, outage: std::time::Dura
     let healed = start.elapsed();
     playback.stop();
     let _ = playback.finished().await;
+    let up_voice_at_heal = relay.up_voice.load(Ordering::Relaxed);
     let samples = bot.stats().udp_rtt.samples;
     let waited = std::time::Instant::now();
     for _ in 0..600 {
@@ -803,9 +804,48 @@ async fn udp_outage_is_repaired(backend: &MurmurBackend, outage: std::time::Dura
         "the server answers UDP pings again within 60 s"
     );
 
+    if outage >= std::time::Duration::from_secs(35) {
+        bot_returns_to_udp(&bot, &relay, up_voice_at_heal).await;
+    }
+
     plays_to_the_listener(&bot, &listener).await;
     assert_eq!(bot.stats().reconnects, 0, "the bot kept its connection");
     bot.shutdown().await;
+}
+
+/// Plays short bursts until the relay has forwarded UDP voice datagrams beyond `up_voice_at_heal`, which shows the bot
+/// back on UDP after a fallback, as the server's counters move again.
+///
+/// The bound follows librumble's return rule (`TransportPolicy`: at least four UDP pings and four echoes since the
+/// fallback, one keep-alive tick apart), counted from the moment the server answers UDP pings again, which the caller
+/// has waited for: four ticks for the four echoes, one tick for the echo that the voice task reads one tick late (the
+/// documented slack), and one tick for the phase of the first ping, so six ticks of the default 5 s keep-alive,
+/// 30 s. From the heal the whole return then takes the server's resync (about 20 s observed, 60 s at most, bounded by
+/// the wait of the caller) plus these 30 s.
+async fn bot_returns_to_udp(bot: &Bot, relay: &Relay, up_voice_at_heal: u32) {
+    const TICK: std::time::Duration = std::time::Duration::from_secs(5);
+    let bound = TICK * 6;
+    let started = std::time::Instant::now();
+    while relay.up_voice.load(Ordering::Relaxed) <= up_voice_at_heal && started.elapsed() < bound {
+        let mut burst = bot
+            .play(
+                std::io::Cursor::new(voice::tone_pcm(10, 2, 8000.0)),
+                mumble_bot::voice::Gain::UNITY,
+            )
+            .await
+            .expect("burst starts");
+        let _ = burst.finished().await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let after = relay.up_voice.load(Ordering::Relaxed);
+    eprintln!(
+        "return to UDP: voice datagrams to the server {up_voice_at_heal} -> {after} within {:?} of the pongs",
+        started.elapsed()
+    );
+    assert!(
+        after > up_voice_at_heal,
+        "the bot is back on UDP within {bound:?} of the server answering UDP pings again"
+    );
 }
 
 #[tokio::test]
