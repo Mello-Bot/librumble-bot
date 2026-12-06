@@ -107,7 +107,7 @@ the same for `mumble-bot-fake`, `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`
 
 | Binary | Tests at the end |
 | --- | --- |
-| unit | 424 |
+| unit | 426 |
 | `channel_commands` | 18 |
 | `connect_loopback` | 4 |
 | `identity_tls` | 2 |
@@ -120,6 +120,25 @@ the same for `mumble-bot-fake`, `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`
 | doc tests (README) | 4 |
 | `conformance` | 0 run, 39 ignored (Murmur, owner or reviewer only) |
 
-`mumble-bot`: 623 passed, 39 ignored, 0 failed (605 on `main`). `mumble-bot-fake`: 186 passed.
+`mumble-bot`: 625 passed, 39 ignored, 0 failed (605 on `main`; 623 before the code review fixes). `mumble-bot-fake`: 186 passed.
 
 Not run: the Murmur conformance suite (plan section 5.4), the live check, and librumble's `l03_check` example.
+
+## Code review fixes
+
+Review: `docs/plans/WP-B03-librumble-l03-alignment.code-review.md` (`7819cfe`): 0 blockers, 0 majors, 3 minors, 4 nits.
+
+- **m-1** (commit `41f64e7`): `ConnectionBudget::new` stores `window.min(clock::MAX_WAIT)`, so the pruning and the wake-up
+  instant use one window; before, a window of 30 years or more spun once the limited deadline had passed. Test
+  `a_window_of_thirty_years_or_more_ends_after_thirty_years` (a real-time watchdog around a paused-clock runtime).
+  Fail-before on the tree without the fix: "the budget spun instead of waiting" after the 10 s watchdog.
+- **m-2** (commit `16a0c4d`): `RawSink::deliver_audio` takes a permit with `try_reserve` before it copies the payload, so
+  a packet that meets a full or closed queue costs no allocation, as the module doc says; counters and `Delivery` values
+  are unchanged. Test `raw_packets_dropped_on_a_full_queue_allocate_nothing`. Fail-before: 50 allocations where 0 are
+  expected.
+- **m-3, n-1, n-2, n-3** (commit `396ac89`): the 30-year rule is a sentence on `Timeouts`, `ReconnectPolicy`,
+  `ConnectionBudget::new` (that sentence landed with the m-1 commit, whose code it describes) and the `retry_at` of
+  `ConnectionStatus::Waiting`; long lines wrapped in `connect.rs`, `README.md` and `CLAUDE.md`; "Any place" in `clock.rs`;
+  `wrapping_add` in `test_alloc.rs`. n-4 needed nothing.
+
+The commit bodies of the two fixes state 626 and 627 passed; the counts are 625 after both (and 624 after the first).
