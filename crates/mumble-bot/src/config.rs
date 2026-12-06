@@ -168,6 +168,8 @@ pub enum RejectPolicy {
 }
 
 /// Reconnection of a bot.
+///
+/// A delay of 30 years or more, `Duration::MAX` included, means "no limit": the bot waits until it is shut down.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReconnectPolicy {
@@ -220,6 +222,8 @@ impl Default for RateLimitConfig {
 }
 
 /// Timeouts and intervals of a connection, aligned with the official client.
+///
+/// A duration of 30 years or more, `Duration::MAX` included, means "no limit" for every setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Timeouts {

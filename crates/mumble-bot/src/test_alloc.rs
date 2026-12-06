@@ -29,7 +29,7 @@ fn note_allocation() {
     // `try_with`: during thread teardown the slots may be gone; nothing is measured then.
     let armed = ARMED.try_with(Cell::get).unwrap_or(false);
     if armed {
-        let _ = COUNT.try_with(|count| count.set(count.get() + 1));
+        let _ = COUNT.try_with(|count| count.set(count.get().wrapping_add(1)));
     }
 }
 

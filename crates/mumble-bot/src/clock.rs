@@ -2,7 +2,7 @@
 //!
 //! Every deadline computed from a configured duration goes through [`deadline`]: adding a duration to a
 //! [`tokio::time::Instant`] with `+` panics when the sum cannot be represented, and the bot's durations are set by
-//! its users. A new place that adds a configured duration to an instant uses this module, never `+`.
+//! its users. Any place that adds a configured duration to an instant uses this module, never `+`.
 
 use std::time::Duration;
 

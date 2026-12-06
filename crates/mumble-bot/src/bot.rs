@@ -45,7 +45,8 @@ pub enum ConnectionStatus {
     Waiting {
         /// The number of the attempt that follows the wait.
         attempt: u32,
-        /// When the attempt starts.
+        /// When the attempt starts; a delay of 30 years or more, `Duration::MAX` included, means "no limit" and reads
+        /// about 30 years ahead.
         retry_at: tokio::time::Instant,
     },
     /// The bot has stopped for good: shut down, or ended by its policy.

@@ -396,8 +396,8 @@ pub(crate) struct Established {
 ///
 /// The password and tokens are held in a guard that wipes them when this future finishes or is dropped. The
 /// handshake and the wait share the bound of `Timeouts::handshake_bound` of librumble (`ping_interval ×
-/// (max_in_flight_pings + 1)`, the time in which the official client would drop the connection for unanswered pings); a server that completed the handshake but sends
-/// no `ServerConfig` in time is accepted with a warning.
+/// (max_in_flight_pings + 1)`, the time in which the official client would drop the connection for unanswered
+/// pings); a server that completed the handshake but sends no `ServerConfig` in time is accepted with a warning.
 ///
 /// # Errors
 ///
