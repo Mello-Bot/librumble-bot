@@ -929,6 +929,6 @@ The work log is `docs/WP-B04.md`. Commits of the package on `claude/b04-librumbl
 
 Counts as planned (§5.3): 625, 628, 625, 626 and 626 passed with 39 ignored; `mumble-bot-fake` 186. The public API is
 unchanged. The deviations are listed in the work log; none changes behaviour or a decision. The Murmur conformance run
-(§5.4) was done by the reviewer against Murmur 1.5.939: the main suite passed (38) and the ban control passed alone; after
-the review fixes the UDP-outage test passed again (2/2), with the return to UDP observed. The timings are in the code
-review (sections "Conformance run against Murmur" and "Re-check of the fixes") and in the work log.
+(§5.4) was done by the reviewer against Murmur 1.5.939: the main suite passed (38) and the ban control passed alone;
+after the review fixes the UDP-outage test passed again (2/2), with the return to UDP observed. The timings are in the
+code review (sections "Conformance run against Murmur" and "Re-check of the fixes") and in the work log.
