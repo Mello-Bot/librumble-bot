@@ -226,3 +226,91 @@ plus a test, or a corrected doc), m-3 (rustdoc of four public items). The nits a
 
 None needed for the findings. Before merging, the plan's own gate remains: the Murmur conformance run of §5.4 (owner
 or reviewer, Docker, loopback), which also stands in for WP-L04's missing real-Murmur check on the bot's voice paths.
+
+## Re-check of the fixes (2026-12-06)
+
+**Range:** `7819cfe..e969cf6`: `41f64e7` (m-1), `16a0c4d` (m-2), `396ac89` (m-3, n-1, n-2, n-3), `e969cf6` (work log).
+
+### Verdict
+
+m-1, m-2, n-1 (for the lines named), n-2 and n-3 are closed; n-4 needed nothing. m-3 is closed for `Timeouts`,
+`ConnectionBudget::new` and `retry_at`, but the `ReconnectPolicy` sentence is not accurate (r-1). The fixes add no
+behaviour change beyond the two the findings asked for, and no public signature changes. One minor (r-1) and one nit
+(r-2) remain; both are wording. **Mergeable** once r-1 is corrected, and still after the Murmur conformance run of
+plan §5.4, which waits for the owner.
+
+### Commands run
+
+At `e969cf6`, `CARGO_TARGET_DIR=/home/user/librumble-bot-target`, `CARGO_BUILD_JOBS=2`.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --check` | clean |
+| `cargo clippy -p mumble-bot -p mumble-bot-fake --all-targets -- -D warnings` | clean |
+| `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps` | clean |
+| `cargo deny check` | `advisories ok, bans ok, licenses ok, sources ok` (no lockfile change in the range) |
+| `cargo test -p mumble-bot` | **625 passed, 39 ignored**, 0 failed (unit 426, the other binaries as before) |
+| `cargo test -p mumble-bot-fake` | **186 passed** |
+| Fail-before, scratch copy of `e969cf6` (own target dir, deleted afterwards) with `ConnectionBudget::new` storing `window` unlimited and `16a0c4d`'s `receive.rs` change reversed | `a_window_of_thirty_years_or_more_ends_after_thirty_years` fails ("the budget spun instead of waiting: Timeout" after the 10 s watchdog); `raw_packets_dropped_on_a_full_queue_allocate_nothing` fails (left 50, right 0); `a_budget_window_beyond_the_clock_does_not_panic` still passes, as expected. The evidence of both commit bodies holds. |
+
+### Each fix
+
+- **m-1 (`41f64e7`), closed.** `ConnectionBudget::new` stores `window.min(clock::MAX_WAIT)` (`budget.rs:88`), so the
+  pruning (`:167`) and the wake-up instant (`:178`) use one window; `unlimited()` keeps its zero window and never
+  reaches either. The test runs a paused-clock runtime on its own thread under a 10 s real-time watchdog, waits 31
+  years and asserts the slot is granted: it fails on the unfixed tree (above) and cannot hang the suite. The doc of
+  `new` says what the code does ("limited to about 30 years, after which a slot frees"). Nothing new introduced: the
+  window is read nowhere else.
+- **m-2 (`16a0c4d`), closed.** `deliver_audio` takes a permit with `try_reserve` before `Bytes::copy_from_slice`
+  (`receive.rs:181-198`); `Full` counts a drop and returns `Dropped`, `Closed` returns `NoConsumer`, success counts a
+  receipt and returns `Queued`, as before. No `.await` between the permit and `send`, so the permit is never held
+  across a yield. The counters stay proved by the existing tests
+  (`a_consumer_that_does_not_read_gets_drops_and_the_task_keeps_going`: received 2, dropped 3; the `Delivery` tests of
+  `receive.rs`). The added test asserts 0 allocations for 50 dropped audio packets, 128 delivered and 360 decrypted;
+  it fails on the unfixed tree. The module doc ("A packet that is not delivered costs no allocation") is true again.
+- **m-3 (`396ac89`, with the `ConnectionBudget::new` sentence in `41f64e7`), partly closed.**
+  - `Timeouts` (`config.rs:225-226`): "a duration of 30 years or more … means 'no limit' for every setting". Accurate:
+    `connect` (tokio's far-future timeout, librumble's 30-year window), `ping_interval` (no keep-alive ping and a
+    handshake bound of 30 years), `shutdown_drain` (30 years per step). Acceptable.
+  - `ConnectionStatus::Waiting::retry_at` (`bot.rs:48-49`): accurate.
+  - `ConnectionBudget::new`: accurate (see m-1).
+  - `ReconnectPolicy` (`config.rs:171-172`): see r-1.
+- **n-1, n-2, n-3, closed.** `connect.rs:399-400`, `README.md:210-213` and `CLAUDE.md:24-25` are wrapped; "Any place"
+  in `clock.rs:5`; `wrapping_add` in `test_alloc.rs:32`, which makes the SAFETY comment's no-unwind premise hold.
+- **Work log (`e969cf6`).** The "Code review fixes" section matches the commits, and it corrects the counts the two fix
+  bodies got wrong (626 and 627 stated; 624 and 625 real, which this re-check confirms for the end state).
+
+### Remaining findings
+
+#### r-1 (minor) — The `ReconnectPolicy` sentence promises a wait the bot does not do
+
+**Where:** `crates/mumble-bot/src/config.rs:172`, commit `396ac89`: "A delay of 30 years or more, `Duration::MAX`
+included, means "no limit": the bot waits until it is shut down."
+
+**Defect.** Two inaccuracies:
+
+1. **The wait ends after about 30 years.** `Actor::wait` sleeps until `clock::deadline(now, delay)`
+   (`actor/mod.rs:460`), and `step_waiting` starts the next attempt when that instant passes (`Idle::Due`,
+   `actor/mod.rs:243-249`). So the bot waits about 30 years and then retries; it does not wait "until it is shut
+   down". The same commit says it right for `retry_at` ("reads about 30 years ahead") and for the budget ("after which
+   a slot frees"), so the three public docs of one rule disagree.
+2. **"A delay" is the drawn delay, not a field.** `initial_delay` and `max_delay` are the struct's fields, but the
+   wait is drawn from `[d/2, d]` with `d = min(initial × 2ⁿ, max_delay)` (`backoff.rs:1-5, 70-90`; `RejectPolicy::SlowRetry`
+   draws from `[max_delay/2, max_delay]`). A reader who sets `max_delay` to 40 years gets waits of 20 to 40 years, some
+   of them finite and below the ceiling. Only `max_delay` of 60 years or more (in practice `Duration::MAX`) makes every
+   wait reach the ceiling. `reset_after`, also a field of the struct, is not a delay at all (`Duration::MAX` means
+   "never reset the backoff").
+
+**Fix.** For example: "A retry delay is drawn between half and all of `min(initial_delay × 2ⁿ, max_delay)`. A delay of
+30 years or more is waited as about 30 years, so a `max_delay` of `Duration::MAX` means in practice no further attempt
+until the bot is shut down; a `reset_after` of `Duration::MAX` never resets the delays." A `docs:` commit; rustdoc only.
+
+#### r-2 (nit) — Long lines reintroduced in the records
+
+`docs/WP-B03.md:123` (`mumble-bot`: 625 passed …, 143 columns) and `docs/plans/WP-B03-librumble-l03-alignment.md:1267`
+(§14, 169 columns), both from `e969cf6`, plus three bullets of the work log's "Code review fixes" at 121-122 columns.
+Rewrap at 120 when r-1 is fixed.
+
+### Owner decisions
+
+None. The Murmur conformance run of plan §5.4 stays the owner's gate before the merge.
