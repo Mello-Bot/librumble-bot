@@ -1263,7 +1263,7 @@ functions, decided A with the split of §3.10), §2.1, §3.1, §7 (voice row), T
 ## 14. As built (2026-12-06)
 
 T0 to T8 are done on `claude/b03-librumble-l03`; the work log `docs/WP-B03.md` has each task with its commit, its tests,
-the mutants killed and the deviations (none of them changes behaviour, the public API or a decision). The bot's suite
-is 625 passed, 39 ignored (605 on `main`; the code review's two fixes are in the work log), `mumble-bot-fake` 186. The register `docs/FOLLOW-UPS.md` holds F-B03-2,
-F-B03-4 and F-B03-7 as planned; no row is opened or closed beyond them. T9 to T11 (near) and the Murmur conformance run
-(section 5.4) remain.
+the mutants killed and the deviations (none of them changes behaviour, the public API or a decision). The bot's suite is
+625 passed, 39 ignored (605 on `main`; the code review's two fixes are in the work log), `mumble-bot-fake` 186. The
+register `docs/FOLLOW-UPS.md` holds F-B03-2, F-B03-4 and F-B03-7 as planned; no row is opened or closed beyond them. T9
+to T11 (near) and the Murmur conformance run (section 5.4) remain.

@@ -7,8 +7,9 @@ own `CARGO_TARGET_DIR` (LESSONS L9, L10, L18) and was killed by the test named.
 
 ## T0: the decisions recorded
 
-Commit `e9dd90a`. ADR-0014 gained a dated amendment (the owner's go of 2026-12-05 and the answers to B03-1 to B03-6, D23,
-D13, the 30-year rule); `docs/FOLLOW-UPS.md` was created with F-B03-2 (open), F-B03-4 (upstream) and F-B03-7 (owner).
+Commit `e9dd90a`. ADR-0014 gained a dated amendment (the owner's go of 2026-12-05 and the answers to B03-1 to B03-6,
+D23, D13, the 30-year rule); `docs/FOLLOW-UPS.md` was created with F-B03-2 (open), F-B03-4 (upstream) and F-B03-7
+(owner).
 
 ## T1: `pin-project-lite` off its yanked release
 
@@ -18,8 +19,8 @@ binary of `mumble-bot`, and `mumble-bot-fake` has 186 tests.
 
 ## T2: the pin moves to librumble `6132f2e`
 
-Commit `5cde38e`. `Cargo.toml` rev `d0e8e59` to `6132f2e`, `cargo update -p mumble-client`. Lockfile effect exactly as the
-plan lists: `bytes` 1.12.1 to 1.12.2, `protox` and `protox-parse` to 0.10.0; removed `beef`, `lazy_static`, `logos`
+Commit `5cde38e`. `Cargo.toml` rev `d0e8e59` to `6132f2e`, `cargo update -p mumble-client`. Lockfile effect exactly as
+the plan lists: `bytes` 1.12.1 to 1.12.2, `protox` and `protox-parse` to 0.10.0; removed `beef`, `lazy_static`, `logos`
 (three crates), `rustc_version`, `semver`; no crate added. `cargo deny check` passes. Code unchanged: 605 passed, 39
 ignored.
 
@@ -101,9 +102,9 @@ None changes behaviour, the public API or a decision. Each is a detail of how a 
 
 ## Gates
 
-Each commit passed the `&&`-chained gate: `cargo fmt --check`, `cargo clippy -p mumble-bot --all-targets -- -D warnings`,
-the same for `mumble-bot-fake`, `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`, `cargo test -p mumble-bot` and
-`cargo test -p mumble-bot-fake`; `cargo deny check` after T1 and T2.
+Each commit passed the `&&`-chained gate: `cargo fmt --check`, `cargo clippy -p mumble-bot --all-targets -- -D
+warnings`, the same for `mumble-bot-fake`, `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`, `cargo test -p mumble-bot`
+and `cargo test -p mumble-bot-fake`; `cargo deny check` after T1 and T2.
 
 | Binary | Tests at the end |
 | --- | --- |
@@ -120,7 +121,8 @@ the same for `mumble-bot-fake`, `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`
 | doc tests (README) | 4 |
 | `conformance` | 0 run, 39 ignored (Murmur, owner or reviewer only) |
 
-`mumble-bot`: 625 passed, 39 ignored, 0 failed (605 on `main`; 623 before the code review fixes). `mumble-bot-fake`: 186 passed.
+`mumble-bot`: 625 passed, 39 ignored, 0 failed (605 on `main`; 623 before the code review fixes). `mumble-bot-fake`: 186
+passed.
 
 Not run: the Murmur conformance suite (plan section 5.4), the live check, and librumble's `l03_check` example.
 
@@ -128,17 +130,17 @@ Not run: the Murmur conformance suite (plan section 5.4), the live check, and li
 
 Review: `docs/plans/WP-B03-librumble-l03-alignment.code-review.md` (`7819cfe`): 0 blockers, 0 majors, 3 minors, 4 nits.
 
-- **m-1** (commit `41f64e7`): `ConnectionBudget::new` stores `window.min(clock::MAX_WAIT)`, so the pruning and the wake-up
-  instant use one window; before, a window of 30 years or more spun once the limited deadline had passed. Test
+- **m-1** (commit `41f64e7`): `ConnectionBudget::new` stores `window.min(clock::MAX_WAIT)`, so the pruning and the
+  wake-up instant use one window; before, a window of 30 years or more spun once the limited deadline had passed. Test
   `a_window_of_thirty_years_or_more_ends_after_thirty_years` (a real-time watchdog around a paused-clock runtime).
   Fail-before on the tree without the fix: "the budget spun instead of waiting" after the 10 s watchdog.
-- **m-2** (commit `16a0c4d`): `RawSink::deliver_audio` takes a permit with `try_reserve` before it copies the payload, so
-  a packet that meets a full or closed queue costs no allocation, as the module doc says; counters and `Delivery` values
-  are unchanged. Test `raw_packets_dropped_on_a_full_queue_allocate_nothing`. Fail-before: 50 allocations where 0 are
-  expected.
+- **m-2** (commit `16a0c4d`): `RawSink::deliver_audio` takes a permit with `try_reserve` before it copies the payload,
+  so a packet that meets a full or closed queue costs no allocation, as the module doc says; counters and `Delivery`
+  values are unchanged. Test `raw_packets_dropped_on_a_full_queue_allocate_nothing`. Fail-before: 50 allocations where 0
+  are expected.
 - **m-3, n-1, n-2, n-3** (commit `396ac89`): the 30-year rule is a sentence on `Timeouts`, `ReconnectPolicy`,
   `ConnectionBudget::new` (that sentence landed with the m-1 commit, whose code it describes) and the `retry_at` of
-  `ConnectionStatus::Waiting`; long lines wrapped in `connect.rs`, `README.md` and `CLAUDE.md`; "Any place" in `clock.rs`;
-  `wrapping_add` in `test_alloc.rs`. n-4 needed nothing.
+  `ConnectionStatus::Waiting`; long lines wrapped in `connect.rs`, `README.md` and `CLAUDE.md`; "Any place" in
+  `clock.rs`; `wrapping_add` in `test_alloc.rs`. n-4 needed nothing.
 
 The commit bodies of the two fixes state 626 and 627 passed; the counts are 625 after both (and 624 after the first).
