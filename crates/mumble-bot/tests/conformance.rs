@@ -710,9 +710,17 @@ async fn plays_to_the_listener(bot: &Bot, listener: &voice::Listener) {
 }
 
 /// The speaker's UDP path fails for `outage` while it plays, then heals. Afterwards the server answers the bot's UDP
-/// pings again, whichever transport the bot used meanwhile (a bot falls back to the tunnel after 15 seconds), and voice
-/// played afterwards reaches a listener: the encryption state of the datagrams that were lost has been repaired.
+/// pings again, whichever transport the bot used meanwhile (a bot falls back to the tunnel 15 to 30 seconds after the
+/// path breaks, by the official client's rule that librumble implements), and voice played afterwards reaches a
+/// listener: the encryption state of the datagrams that were lost has been repaired.
+///
+/// The outage is below 15 seconds (the bot stays on UDP) or from 35 seconds on (it has fallen back at least a few
+/// seconds before the outage ends); anything in between depends on the phase of the keep-alive and is refused.
 async fn udp_outage_is_repaired(backend: &MurmurBackend, outage: std::time::Duration) {
+    assert!(
+        outage < std::time::Duration::from_secs(15) || outage >= std::time::Duration::from_secs(35),
+        "an outage of {outage:?} may or may not end on the tunnel: use less than 15 s or at least 35 s"
+    );
     let relay = Arc::new(Relay::default());
     let connector = Arc::new(Relayed {
         inner: TcpTlsConnector::new(None, std::time::Duration::from_secs(10)),
@@ -766,7 +774,7 @@ async fn udp_outage_is_repaired(backend: &MurmurBackend, outage: std::time::Dura
     } else {
         assert!(
             end > during,
-            "after the grace period the bot tunnels its voice, and the server relays it"
+            "after the fallback the bot tunnels its voice, and the server relays it"
         );
     }
     relay.resume();
@@ -811,5 +819,6 @@ async fn udp_outage_below_the_grace_period_is_repaired() {
 #[ignore = "needs a Murmur server, see the module documentation; takes about a minute"]
 async fn udp_outage_beyond_the_grace_period_is_repaired() {
     let backend = MurmurBackend::from_env().await;
-    udp_outage_is_repaired(&backend, std::time::Duration::from_secs(22)).await;
+    // The fallback comes 15 to 30 s after the path breaks: 35 s leaves a few seconds on the tunnel.
+    udp_outage_is_repaired(&backend, std::time::Duration::from_secs(35)).await;
 }
