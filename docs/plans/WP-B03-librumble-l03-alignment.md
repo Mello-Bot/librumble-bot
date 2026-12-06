@@ -1,8 +1,8 @@
 # WP-B03 — librumble-bot: align to librumble WP-L03 (connection timeouts and keep-alive), then near
 
-**Status:** Draft, revision 2 (planner), after the adversarial review `WP-B03-librumble-l03-alignment.review.md`
-(`2988421`) and the merge of librumble WP-L04. Every finding is answered in §13. No owner decision taken yet: B03-1
-to B03-6 (§10).
+**Status:** **Accepted** by the owner on 2026-12-06, revision 3 (planner). Revision 2 answered the adversarial review
+`WP-B03-librumble-l03-alignment.review.md` (`2988421`, §13) and the merge of librumble WP-L04; revision 3 records the
+owner's answers to B03-1 to B03-6 ("Decisions" below) and the tasks, tests and gates that follow from them.
 **Owner's go.** ADR-0050 D-10 lets the bot align to WP-L03 "only when the owner says so". The owner said, on
 2026-12-05: "ci sono potenziali conflitti coi lavori in corso? altrimenti per me puoi procedere anche ora" ("are there
 potential conflicts with the work in progress? Otherwise, as far as I am concerned, you can go ahead even now"). No
@@ -11,7 +11,7 @@ conflict was found, and the rumble session confirmed that nothing is in flight i
 branch, after this package's pull request is merged). librumble itself is not changed by this package (§1 non-goals).
 **Upstream:** librumble `origin/main` `6132f2e` (merge of WP-L04, allocation-free voice, Mello-Bot/librumble#4), on
 top of `7416705` (merge of WP-L03, Mello-Bot/librumble#3); the bot pins `d0e8e59` (root `Cargo.toml:14`). The pin
-target is decision B03-6 (recommended: `6132f2e`, one move for both packages).
+moves to `6132f2e`, one move for both packages (B03-6 B).
 **Inputs:** librumble `porting/plans/WP-L03-connection-timeouts.md` (rev. 2, especially §2.3, §3.2-§3.7, §7.2) and its
 review; `porting/WP-L03.md` ("Consumer checks", "Follow-ups"); `porting/decisions/ADR-0050-connection-timeouts.md`;
 `docs/decisions/ADR-0014-librumble-bot.md` (D6, D23, D25 and their amendments); `docs/WP-B01.md`, `docs/WP-B02.md`;
@@ -23,6 +23,12 @@ Citation conventions: `bot:` is `crates/mumble-bot/` of this repository at `a299
 `src/voice.rs`, `src/voice_crypto.rs` and `src/udp*`, which are cited with the commit); `near:` is the near repository at `6bb79e4`; `tokio:` is
 `src/` of tokio 1.54.1 and `rustls:` is rustls 0.23.46, both from the cargo registry. Line numbers are of those
 versions.
+
+**Changes in revision 3:** the owner's decisions recorded ("Decisions"); the plan written for the chosen options only
+(the options as presented stay in §10 as the record); B03-5 A split as stated in §3.10: the bot's internal voice hot path
+is folded in (T5b, with its allocation-count tests, prototyped on a scratch copy, §12), and residual R-3 becomes the
+recorded follow-up F-B03-7 because it cannot reach zero without a change of the public API; T0 is an implementer task;
+the register rows follow the decisions (§11).
 
 **Changes in revision 2** (details and evidence in §13):
 
@@ -46,6 +52,27 @@ versions.
 
 ---
 
+## Decisions (owner, 2026-12-06)
+
+The owner answered B03-1 to B03-6 on 2026-12-06, through the coordinator. The answers are quoted as given, in Italian
+where the owner wrote words, with a translation; the options are those of §10.
+
+| Decision | Owner's answer | Chosen | What it means for the plan |
+| --- | --- | --- | --- |
+| B03-1 Durations too long for the clock | "correggi la libreria se è un difetto della libreria" ("fix the library if it is a defect of the library") | **C** | The five panic sites are code of librumble-bot, the library this plan changes; none is a librumble defect (§2.4, "Whose defect"). All five are fixed in the bot with `clock::deadline`, capped at 30 years, `Duration::MAX` meaning "never" everywhere (§3.7, T6). |
+| B03-2 Timeouts or overall deadline set by near | A | **A** | No change in near or in the bot's API. |
+| B03-3 Stage of a timeout | B | **B** | `dial` and `establish_with` log the library's error, with its stage, at debug level before mapping it (§3.2, §3.3, T3, T4). |
+| B03-4 TLS key exchange | A | **A** | A librumble work package, done by the rumble session with the owner's go; recorded as F-B03-4 in the bot's register and in near's (T0, T10). WP-B03 does not change librumble. |
+| B03-5 Allocation-free voice in the bot | "A, fallo ora se non è troppo lavoro, altrimenti dividi" ("A, do it now if it is not too much work, otherwise split it") | **A, split** | The internal hot path is folded in as T5b, with allocation-count tests: about 60 lines of production code in two files plus a test allocator, prototyped (§12). Residual R-3, the `Bytes` a delivered raw packet owns, stays: it reaches zero only through a public API change, so it is follow-up F-B03-7, not folded in (§3.10). |
+| B03-6 Pin target | B | **B** | `6132f2e` (WP-L03 and WP-L04), one move in the bot and one in near (T2, T9). |
+| Register of the bot | no objection | as proposed | `docs/FOLLOW-UPS.md` in this repository, created by T0 (§11). |
+
+No question remains open for the owner: the split of B03-5 follows the owner's own rule ("altrimenti dividi"), and
+F-B03-7 is a recorded follow-up with no consumer waiting for it (§3.10). The test-only `unsafe` of the counting
+allocator is justified in writing as near's rule asks (§3.10) and is open to the reviewers like any other choice.
+
+---
+
 ## 1. Goal, scope and non-goals
 
 ### Goal
@@ -56,19 +83,20 @@ keep-alive ping every 5 s that ends the connection at the tick that finds four p
 those rules into `mumble-client` (ADR-0050 D-1 A). WP-B03 moves the bot's pin to WP-L03 and replaces the bot's own
 copies of those rules by the library's, **with the bot's public API and its observable behaviour for every duration
 the clock can hold unchanged**, then moves near's pin to the result. On the way it removes the panics on durations the
-clock cannot hold (§2.4, B03-1).
+clock cannot hold (§2.4, B03-1 C) and, with the same pin, moves the bot's voice hot path onto WP-L04's
+allocation-free functions (§3.10, B03-5 A).
 
 ### In scope
 
 1. librumble-bot:
    - the decisions of this package recorded as an ADR-0014 amendment, and a register of the bot's open items (T0);
-   - the librumble pin `d0e8e59` → `6132f2e` (B03-6 B, recommended) or `7416705` (B03-6 A), with the lockfile refresh
-     it forces (the same for both), after moving `pin-project-lite` off a yanked version that already fails
-     `cargo deny check` on `main` (§3.1);
+   - the librumble pin `d0e8e59` → `6132f2e` (B03-6 B), with the lockfile refresh it forces, after moving
+     `pin-project-lite` off a yanked version that already fails `cargo deny check` on `main` (§3.1);
    - `dial` over `mumble_client::connect::connect_address` (§3.2);
    - `establish_with` over `Connection::establish` (§3.3);
    - the keep-alive of `Live` over `ping::KeepAlive` (§3.4);
-   - the five places that add a configured duration to an instant (§2.4, §3.7, B03-1);
+   - the five places that add a configured duration to an instant (§2.4, §3.7, B03-1 C);
+   - the voice hot path over WP-L04's `_into`/`_raw_ref` functions, with allocation-count tests (§3.10, B03-5 A);
    - the wording of review m-8 of WP-L03 about when Murmur counts an attempt (§3.6), and the runtime requirement (§3.8);
    - a work log `docs/WP-B03.md`.
 2. near (§6): the `mumble-bot`/`mumble-bot-fake` rev, the lockfile, `scripts/check.sh`, FOLLOW-UPS U6 and the rows of
@@ -76,8 +104,8 @@ clock cannot hold (§2.4, B03-1).
 
 ### Non-goals
 
-- **No change of the bot's public API** (types, signatures, variants, `Display` texts). Where an option would change
-  it, it is a decision for the owner (B03-3 C) and is not the recommendation.
+- **No change of the bot's public API** (types, signatures, variants, `Display` texts). This is why residual R-3 of
+  WP-L04 (the owned `Bytes` of a delivered raw packet) is not in this package (§3.10, F-B03-7).
 - **No change to librumble.** Whatever this package finds in librumble (B03-4) is proposed as librumble work, done by
   librumble's own session with the owner's go.
 - The bot does **not** use `connect::connect_host`: it bypasses the connection budget (`lib:src/connect/dial.rs:62-68`), and
@@ -86,9 +114,6 @@ clock cannot hold (§2.4, B03-1).
 - The bot does not set librumble's overall deadline `Timeouts::deadline`, for any stage (ADR-0050 D-7: "the bot leaves
   it unset"; §3.3).
 - No `biased;` in the actor's `select!` (§3.4, "Order of a pong and a tick"): out of scope, registered as F-B03-2.
-- The bot's voice hot path over WP-L04's `_into`/`_raw_ref` functions: not in WP-B03 unless the owner chooses
-  B03-5 A (recommended: B, a bot package of its own right after WP-B03). Under the recommended pin `6132f2e` the bot's
-  existing voice calls already drop to one allocation per packet without any bot change (§2.1).
 - librumble's own open follow-up T8 (the `l03_check` example against a real Murmur, `porting/WP-L03.md` "Real-Murmur
   check") belongs to librumble; §5.4 suggests running it in the same Docker session as this package's conformance run.
 
@@ -141,10 +166,11 @@ librumble, without changing its checkout:
   **605 passed, 39 ignored**, 0 failed.
 - WP-L04's own real-Murmur check (its T9) was not run (no Docker daemon there). The bot's conformance run (§5.4)
   plays to a listener bot through Murmur and repairs UDP outages through the tunnel
-  (`bot:tests/conformance.rs:687-812`), so it exercises the reimplemented encoders and raw decoders end to end. Under
-  B03-6 B that run is also the bot-level interop check of WP-L04.
+  (`bot:tests/conformance.rs:687-812`), so it exercises the reimplemented encoders and raw decoders end to end. With the
+  pin at `6132f2e` that run is also the bot-level interop check of WP-L04, for the bot's paths (after T5b: the `_into`
+  and `_raw_ref` functions themselves).
 
-The pin target is decision B03-6 (§10).
+The pin target was decision B03-6; the owner chose `6132f2e` ("Decisions").
 
 ### 2.2 The bot's copies of the rules (to be replaced)
 
@@ -205,6 +231,14 @@ overflows on macOS, 100 years overflows on FreeBSD"; used at `tokio:time/sleep.r
 `lib:src/connect.rs:51-56`) and adds it with `+` (`:131`). Both constants are private. A duration of 30 years or more
 therefore means "never" for every tokio timer and every librumble timer.
 
+**Whose defect** (asked by the owner's answer to B03-1). All five sites are code of librumble-bot (`connect.rs`,
+`budget.rs`, `actor/live.rs`, `actor/mod.rs`); each adds a duration the bot's own configuration holds to an instant the
+bot took. librumble is not involved in any of them. Where librumble takes a duration it limits it before adding it
+(`lib:src/connect.rs:51-56, 128-138`; `KeepAlive::new`, `lib:src/ping.rs:154-158`), and `Timeouts::handshake_bound`
+saturates (`lib:src/connect.rs:122-125`). The one site that reached librumble at `a299bd6`, the keep-alive interval
+(`bot:src/actor/live.rs:123`), is also the bot's own `interval_at` call, and T5 replaces it with librumble's clamped
+`KeepAlive`. So every fix is in the bot, and nothing goes to the librumble side.
+
 ### 2.5 near at `6bb79e4`
 
 - Pins `mumble-bot` and `mumble-bot-fake` at `d040ac5` (`near:Cargo.toml:39-40`); its lockfile has `mumble-client` at
@@ -245,8 +279,7 @@ lockfile change can pass the gate. A patch release of an existing transitive cra
 
 **T2, the pin move.**
 
-- Root `Cargo.toml:14`: `rev = "d0e8e59"` → `rev = "6132f2e"` under B03-6 B (recommended), `rev = "7416705"` under
-  B03-6 A (short form, as before).
+- Root `Cargo.toml:14`: `rev = "d0e8e59"` → `rev = "6132f2e"` (B03-6 B; short form, as before).
 - `cargo update -p mumble-client` (the whole git source moves: `mumble-client`, `mumble-crypto`, `mumble-proto`). Its
   exact effect, observed on scratch copies for both targets (§12; identical, since `7416705..6132f2e` changes no
   manifest), confirmed by the review for `7416705`, and to be repeated in T2's commit body:
@@ -279,7 +312,7 @@ async fn dial(
     let stream = connect_address(address, name, tls, &timeouts, move || mark.connected())
         .await
         .map_err(|error| {
-            // Under B03-3 B: the library names the stage that failed, the bot's error does not.
+            // The library names the stage that failed, the bot's error does not (B03-3 B).
             debug!(%address, %error, "TCP and TLS step failed");
             ConnectError::from_link(error)
         })?;
@@ -354,7 +387,7 @@ let deadline = clock::deadline(Instant::now(), timeouts.handshake_bound()); // �
 let (mut connection, outcome) = Connection::establish(stream, &client_info, &guard.credentials, options, &timeouts)
     .await
     .map_err(|error| {
-        debug!(%error, "Mumble handshake failed"); // under B03-3 B
+        debug!(%error, "Mumble handshake failed"); // B03-3 B
         ConnectError::from_establish(error)
     })?;
 drop(guard);
@@ -504,7 +537,7 @@ Texts to correct (each claims the accept is "never later" than the mark, or that
 The reviews of WP-B01 (`docs/plans/WP-B01-librumble-bot.code-review.md:178`) are historical documents and stay as they
 are.
 
-### 3.7 Durations the clock cannot hold (T6, decision B03-1; design of the recommended option C)
+### 3.7 Durations the clock cannot hold (T6, decision B03-1 C)
 
 One private module names the bot's ceiling and is the only place that adds a configured duration to an instant:
 
@@ -553,7 +586,6 @@ The five sites of §2.4 call it:
   be equal: each one only has to be representable, and "30 years or more means never" holds for each of them. The doc of
   `MAX_WAIT` names both. Recorded in the ADR-0014 amendment (T0).
 
-Under B03-1 A, B or B', T6 changes as stated in §10.
 
 ### 3.8 Concurrency, ownership, cancellation
 
@@ -578,8 +610,70 @@ None for `mumble-bot` and `mumble-bot-fake` (types, signatures, variants, texts)
 Internal items added: `Timeouts::to_link` (`pub(crate)`), `ConnectError::from_link`/`from_establish` (private),
 `Live::keepalive_tick` (private), the private module `clock` (B03-1 C). Doc changes of public items:
 `Timeouts::ping_interval` (the 0 → 4 case), `Bot::spawn`/`Bot::connect`/crate doc (runtime requirement), `budget`
-(wording of §3.6). Behaviour change of public functions: under B03-1 C, durations that panic at `a299bd6` mean "never";
-under B or B', `BotConfig::validate` refuses more values (§10).
+(wording of §3.6). Behaviour change of public functions: durations that panic at `a299bd6` mean "never" (B03-1 C).
+T5b (§3.10) adds private items only: the field `VoiceTask::datagram_out`, `RawSink::deliver_ref` and
+`RawSink::deliver_audio`; `RawSink::deliver` becomes `#[cfg(test)]`; the test-only module `test_alloc`.
+
+### 3.10 The voice hot path over WP-L04's functions (T5b, decision B03-5 A) and how it is split
+
+**Size, judged on a prototype** (§12). Applied to a scratch copy at `6132f2e`, the change is 2 production files, +51 −13
+(`voice/task.rs` +19 −11, `voice/receive.rs` +32 −2), in line with WP-L04's own consumer check (+58 −13). There is
+also a test-only allocator module of 66 lines and four allocation tests of about 140 lines. The whole `mumble-bot` suite
+passes (609 passed, 39 ignored) and clippy with `-D warnings` is clean. That is one implementer session, so by the
+owner's rule ("fallo ora se non è troppo lavoro") it is folded in as T5b.
+
+**What T5b changes** (all private):
+
+| Place | At `a299bd6` | After T5b |
+| --- | --- | --- |
+| UDP audio send, `VoiceTask::send` (`bot:src/voice/task.rs:678`) | `encode_audio_frame` returns an owned datagram | `datagram_out.clear()`, then `encode_audio_frame_into(.., &mut self.datagram_out)` and `try_send(&self.datagram_out)` |
+| UDP ping, `VoiceTask::ping_tick` (`:424`) | `encode_ping` | `encode_ping_into` into the same `datagram_out` |
+| UDP receive, `VoiceTask::datagram` (`:478`) | `decode_packet_raw` (owned event) | `decode_packet_raw_ref`; the borrow of the session ends before `publish_crypt` |
+| Tunnel receive, `VoiceTask::tunnel` (`:520`) | `decode_tunnel_packet_raw` | `decode_tunnel_packet_raw_ref` (borrows the tunnel packet) |
+| Raw delivery, `RawSink` (`bot:src/voice/receive.rs:129-168`) | `deliver(RawVoiceEvent)` moves the parsed `Vec` into the `Bytes` | `deliver_ref(RawVoiceEventRef)` checks the sender, and only then copies the Opus payload into the packet's `Bytes`; `deliver` and `deliver_ref` share `deliver_audio`; `deliver` becomes `#[cfg(test)]` (its unit tests keep it) |
+
+`datagram_out: BytesMut` is created with `MAX_UDP_PACKET_SIZE` of capacity, next to the tunnel's `out`, and is reused
+for every UDP datagram. The tunnel send path is unchanged: it already encodes into a reused buffer
+(`encode_tunnel_audio_frame_into`, `:689-694`). The results are unchanged: WP-L04's functions give the same bytes and
+events as the owned ones (§2.1), and the bot's voice tests (`voice/task.rs` tests, `tests/voice.rs`,
+`tests/voice_udp.rs`) prove the bot's side.
+
+**The split: R-3 is not folded in.** After T5b, the one allocation left on the receive path is the `Bytes` of a raw
+packet delivered to the application (`VoicePacket::opus`, `bot:src/voice/receive.rs:32-43`, public), WP-L04's residual
+R-3. It happens only with `VoiceReceive::Raw` and a known sender. Raw receive is off by default (`bot:src/config.rs:119-122`,
+ADR-0014 D14), and near never turns it on (no use in `near:crates/near-mumble/src`). No internal change makes it zero:
+
+- the consumer owns each packet for as long as it wants. A packet that borrows a buffer the bot reuses would have to
+  give it back, which is a change of the public type (`VoicePacket`) or of the queue (`VoicePackets`), for example a
+  pooled buffer or a `recv_into`;
+- carving the packets out of a larger `BytesMut` (the tunnel send's pattern) keeps `VoicePacket` as it is, but it
+  only lowers the count to one allocation per block of packets, and a consumer that holds one packet keeps the whole
+  block alive. That is a memory-retention trade-off for the application, which the owner should see before it ships.
+
+So T5b takes the internal hot path to zero, and R-3 is recorded as follow-up F-B03-7 (bot register), with both routes
+and their costs. It is put to the owner when a consumer of raw receive needs it: the only user of
+`VoiceReceive::Raw` is the bot's own conformance oracle. The allocation test `a_delivered_raw_packet_costs_its_own_buffer_only`
+pins the count at exactly one per delivered packet, so a later change sees the residual move.
+
+**The allocation-count tests** (the proof WP-B01's D13 lacked). A counting `#[global_allocator]` in a test-only
+module `src/test_alloc.rs`, the pattern of librumble's `tests/alloc_free_voice.rs` (ADR-0051 D-8), std only, no
+dependency. It counts the allocations and reallocations made on the current thread while a closure runs
+(`allocations_in(|| ..) -> u64`); the thread-local flag and counter are `const`-initialised, so counting never
+allocates. librumble puts its allocator in an integration-test binary of its own. The bot cannot: the voice task is
+private, and its hot-path methods are reachable only from the crate's unit tests. So the allocator is in the
+unit-test binary, behind `#[cfg(test)]`, where every unit test runs with it; for the tests that do not count, its
+cost is one thread-local read per allocation. The tests run the voice task's synchronous methods
+(`send`, `ping_tick`, `datagram`, `tunnel`) on the test thread, over a real loopback UDP socket, because the in-memory
+datagram path of the tests copies every datagram.
+
+**`unsafe` in a test module, justified in writing.** `GlobalAlloc` is an `unsafe` trait, so the module carries
+`#![expect(unsafe_code, reason = "GlobalAlloc is an unsafe trait; each method forwards its caller's arguments to System
+unchanged")]` against the workspace's `unsafe_code = "deny"` (`Cargo.toml:25`). Each `unsafe` block has the `// SAFETY:`
+comment `undocumented_unsafe_blocks` requires (`Cargo.toml:46`). This is the written justification near's
+`CLAUDE.md` asks for ("no `unsafe` without a written justification"). Production code stays free of `unsafe`, and
+the lint still refuses it everywhere else. The alternative without `unsafe` in the bot is a counting-allocator crate as
+a dev-dependency (for example `dhat` or `stats_alloc`), which is a dependency decision for the owner and only
+moves the same `unsafe` into another crate. Not proposed.
 
 ---
 
@@ -600,7 +694,8 @@ under B or B', `BotConfig::validate` refuses more values (§10).
 | 11 | Handshake bound | 25 s, shared with the `ServerConfig` wait | same instant (§3.3: the bot's deadline, not passed to the library) | no | `a_silent_server_hits_the_handshake_bound` (`bot:src/connect.rs:804-812`), `a_server_without_server_config_is_accepted_at_the_bound` sharpened (§5.2, review m-3) |
 | 12 | Error variants and texts | §3.5 | same | no | `rejection_message_names_kind_and_reason`, `a_reject_is_returned_with_kind_and_reason`, `the_handshake_runs_under_the_floor_frame_limit`, `connection_refused_is_a_tcp_error`; `link_errors_map_to_the_bot_errors`, `establish_errors_map_to_the_bot_errors` (§5.2) |
 | 13 | Dependency graph | `protox` 0.9.1 tree, `bytes` 1.12.1, `pin-project-lite` 0.2.17 (yanked) | `protox` 0.10.0, `bytes` 1.12.2, `pin-project-lite` 0.2.19, seven crates fewer (§3.1) | build only | `cargo deny check` |
-| 14 | Debug logs of a failed attempt | the bot's error text | under B03-3 B, also the library's error with its stage | logs only | review of the log lines (no test asserts log text) |
+| 14 | Debug logs of a failed attempt | the bot's error text | also the library's error with its stage (B03-3 B) | logs only | review of the log lines (no test asserts log text) |
+| 15 | Allocations of the voice hot path | 2-4 per UDP datagram sent or received (one per packet after the pin move alone) | 0 per UDP datagram sent or received and per tunnel packet received; exactly one per raw packet delivered to the application (R-3) | memory and CPU only; the bytes on the wire and the events are the same | the five allocation tests of §5.2; the voice suites |
 
 ---
 
@@ -639,11 +734,14 @@ The lifecycle tests use `connect_fake` (`bot:tests/lifecycle.rs:61-71`) with a c
 | `a_ping_interval_beyond_the_clock_means_no_keepalive` | T6, `tests/lifecycle.rs` | a bot with `ping_interval = Duration::MAX` connects (`Bot::connect` returns `Ok`), and no keep-alive ping is sent in one hour | site 1 reverted (the connect fails with "the connection task failed"). Fails at `a299bd6` |
 | `a_shutdown_drain_beyond_the_clock_does_not_panic` | T6, `tests/lifecycle.rs` | a connected bot with `shutdown_drain = Duration::MAX`; `shutdown()` returns and `Disconnected { reason: Shutdown }` is published | site 3 or site 4 reverted (the shutdown passes both in order). Fails at `a299bd6` (actor panic at `live.rs:333`) |
 | `a_reconnect_delay_beyond_the_clock_does_not_panic` | T6, `tests/lifecycle.rs` | `Bot::spawn` with `initial_delay = max_delay = Duration::MAX` against a connector that refuses: `ConnectionStatus::Waiting` is published, then `shutdown()` returns | site 5 reverted. Fails at `a299bd6` (actor panic at `mod.rs:459`) |
+| `the_udp_send_path_allocates_nothing` | T5b, `voice::task` (unit, loopback UDP) | after a warm-up, 50 audio frames (`send`) and 50 pings (`ping_tick`) allocate 0 times; the server's socket receives the 100 datagrams | the owned `encode_ping` (50 allocations, prototype) or `encode_audio_frame`; a `datagram_out` that grows instead of being reused |
+| `the_udp_receive_path_allocates_nothing` | T5b, `voice::task` (unit, loopback UDP) | receive off; 100 server datagrams (audio and pings), encrypted by a peer `VoiceCryptState` and fed to `datagram`: 0 allocations, and every one counted good by the crypt state | the owned `decode_packet_raw` (50, prototype) |
+| `raw_receive_from_an_unknown_sender_allocates_nothing` | T5b, `voice::task` (unit) | raw receive on, the sender not in the snapshot: 0 allocations for the same 100 datagrams | a payload copied before the sender check (50, prototype); the owned decoder |
+| `a_delivered_raw_packet_costs_its_own_buffer_only` | T5b, `voice::task` (unit) | raw receive on, a known sender, the queue drained between batches: exactly one allocation per delivered audio packet (100 for 100), the `Bytes` of R-3 | an added copy or allocation on the delivery path; it also pins R-3, so F-B03-7's later change shows here |
+| `tunnel_receive_allocates_only_for_a_delivered_packet` | T5b, `voice::task` (unit) | `tunnel` with plaintext audio packets: 0 allocations for an unknown sender, exactly one per packet for a known one | the owned `decode_tunnel_packet_raw` |
 
-Under B03-1 A only the T6 tests of sites 1 and the clock helper remain; under B or B' the validation tests of §10 are
-added.
 
-The fail-before evidence of the T6 tests goes into their commit bodies (LESSONS L8), produced on a scratch copy
+The first four T5b tests ran on the prototype of §12 and passed. Each of the three prototype mutants named in their rows failed at least one of them, with 50 allocations where 0 were expected. The fifth is specified, not yet prototyped. The fail-before evidence of the T6 tests goes into their commit bodies (LESSONS L8), produced on a scratch copy
 (LESSONS L9, L10, L18). The listen-queue test depends on Linux's handling of a full accept queue (SYNs dropped while
 `tcp_abort_on_overflow` is 0, its default): checked on the planning machine (§12); the test fails with a message
 naming that setting when the precondition does not hold, it never passes silently.
@@ -655,8 +753,9 @@ One `&&`-chained command (LESSONS L12), `CARGO_BUILD_JOBS=2`:
 `cargo fmt --check && cargo clippy -p mumble-bot --all-targets -- -D warnings && cargo clippy -p mumble-bot-fake --all-targets -- -D warnings && RUSTDOCFLAGS='-D warnings' cargo doc --no-deps && cargo test -p mumble-bot && cargo test -p mumble-bot-fake`
 
 plus `cargo deny check` in T1 and T2 (the only lockfile changes). The whole `mumble-bot` suite runs before every commit
-of T2-T7, since each changes shared behaviour, public docs or the dependency graph (LESSONS L6, L14); the README doc
-tests are part of it.
+of T2-T7 (T5b included), since each changes shared behaviour, public docs or the dependency graph (LESSONS L6, L14);
+the README doc tests are part of it. The allocation tests of T5b are ordinary unit tests: they run in that suite, in
+the debug profile, with no flag and no `--release` (the prototype's did, §12).
 
 ### 5.4 Murmur conformance (owner or reviewer only, Docker)
 
@@ -706,9 +805,10 @@ checks it at the library level and can run in the same Docker session (librumble
 
 - **near-mumble code and texts: no change.** The bot's error variants, `Display` texts, `DisconnectReason` and status
   are unchanged (§3.5), so `convert.rs`, `pump.rs` and the platform events carry the same values; near's logs see the
-  same bot texts. Only the bot's debug lines differ (§3.2, B03-3). Checked on the scratch copy (§12):
+  same bot texts. Only the bot's debug lines differ (§3.2, B03-3). T5b changes only the bot's internal voice paths;
+  near keeps raw receive off and sends the same bytes. Checked on the scratch copy (§12):
   `cargo check -p near-mumble --all-targets` and `cargo test -p near-mumble` pass unchanged against the bot prototype.
-- **near's `Timeouts`: none set** (B03-2 A recommended). near keeps the official client's defaults, which WP-L03
+- **near's `Timeouts`: none set** (B03-2 A). near keeps the official client's defaults, which WP-L03
   implements in one place. near is not exposed to §2.4 (defaults only).
 - `rustls`: no change in near's build (§2.5, §7).
 
@@ -764,14 +864,14 @@ and the near tasks wait for the bot's merge. T0 touches only documents and compi
 
 | Task | Commit | Files | Tests and checks |
 | --- | --- | --- | --- |
-| **T0** (orchestrator, after the owner's answers) | `docs(decisions): record the WP-B03 decisions in ADR-0014` | `docs/decisions/ADR-0014-librumble-bot.md` (a dated amendment: the outcomes of B03-1 to B03-6; D23, the time rules are librumble's from WP-B03 on, ADR-0050 D-1 A, and the bot leaves `Timeouts::deadline` unset, D-7; why the bot keeps its own `MAX_WAIT`; the owner's go), `docs/FOLLOW-UPS.md` (created: the bot's register of open items, rows F-B03-1 to F-B03-n of §11, in the columns of near's register) | none (docs) |
+| **T0** (implementer, first) | `docs(decisions): record the WP-B03 decisions in ADR-0014` | `docs/decisions/ADR-0014-librumble-bot.md` (a dated amendment, "2026-12-06, WP-B03": the owner's answers to B03-1 to B03-6 as quoted in "Decisions", with the chosen options; D23, the time rules are librumble's from WP-B03 on, ADR-0050 D-1 A, and the bot leaves `Timeouts::deadline` unset, D-7; durations of 30 years or more mean "never", and why the bot keeps its own `MAX_WAIT`; D13, the UDP voice path no longer allocates per packet, the copy of a delivered raw packet stays as R-3; the owner's go of 2026-12-05), `docs/FOLLOW-UPS.md` (created: the bot's register of open items in the columns and status legend of near's register, with the rows of §11: F-B03-2, F-B03-4, F-B03-7) | none (docs); the rows checked against §11 |
 | **T1** | `build(deps): move pin-project-lite off its yanked 0.2.17` (the body quotes the CHANGELOG reason, §3.1) | `Cargo.lock` | `cargo deny check` (fails before, passes after: the body records both); whole suites of `mumble-bot` and `mumble-bot-fake` |
-| **T2** | `build(deps): move librumble to 6132f2e (WP-L03 and WP-L04)` (under B03-6 A: `… to 7416705 (WP-L03)`); the body lists the lockfile changes of §3.1 and, under B, WP-L04's additive surface (§2.1) | `Cargo.toml`, `Cargo.lock` | §5.3 gate with unchanged code; `cargo deny check`; `cargo test -p mumble-bot`: 605 passed, 39 ignored, as observed (§12) |
+| **T2** | `build(deps): move librumble to 6132f2e (WP-L03 and WP-L04)`; the body lists the lockfile changes of §3.1 and WP-L04's additive surface (§2.1) | `Cargo.toml`, `Cargo.lock` | §5.3 gate with unchanged code; `cargo deny check`; `cargo test -p mumble-bot`: 605 passed, 39 ignored, as observed (§12) |
 | **T3** | `refactor(connect): dial through librumble's connect_address` | `crates/mumble-bot/src/connect.rs` (and its tests), `src/budget.rs` (`#[cfg(test)] connected_at`) | `link_errors_map_to_the_bot_errors`, `dial_marks_the_slot_when_tcp_completes`, `dial_does_not_mark_when_the_tcp_connect_never_completes` (with their mutants); whole `mumble-bot` suite (`connect_loopback.rs` included) |
 | **T4** | `refactor(connect): bound the handshake with Connection::establish` | `src/connect.rs`, `src/config.rs` (`to_link`, the doc of `ping_interval`) | `link_timeouts_follow_the_bot_settings`, `establish_errors_map_to_the_bot_errors`, the sharpened `a_server_without_server_config_is_accepted_at_the_bound` (with their mutants); removed `handshake_bound_is_ping_interval_times_in_flight_plus_one`; whole suite |
 | **T5** | `refactor(actor): drive the keep-alive with librumble's KeepAlive` | `src/actor/live.rs`, `tests/lifecycle.rs` | `missed_keepalive_ticks_are_delayed` (mutants `Skip`, `Burst`), `a_disabled_liveness_check_never_disconnects`, `a_custom_in_flight_limit_ends_the_connection_at_its_tick` (mutants of §5.2); whole suite (§4 rows 1-4) |
-| **T5b** (only under B03-5 A) | `perf(voice): encode and decode voice into reused buffers` | `src/voice/task.rs`, `src/voice/receive.rs` (and their tests) | as WP-L04's prototype (§10, B03-5 A); whole suite; the allocation proof B03-5 A names |
-| **T6** (B03-1 C; §10 for A, B, B') | `fix: treat durations beyond the clock as never instead of panicking` | `src/clock.rs` (created), `src/lib.rs` (`mod clock`), `src/connect.rs`, `src/budget.rs`, `src/actor/live.rs`, `src/actor/mod.rs`, `tests/lifecycle.rs` | the six B03-1 tests of §5.2 (fail-before at `a299bd6` in the body); whole suite |
+| **T5b** | `perf(voice): encode and decode voice into reused buffers` | `src/voice/task.rs`, `src/voice/receive.rs` (and their tests), `src/test_alloc.rs` (created, test-only), `src/lib.rs` (`#[cfg(test)] mod test_alloc`) | the five allocation tests of §5.2 with their mutants; whole suite (the voice tests prove the results unchanged) |
+| **T6** | `fix: treat durations beyond the clock as never instead of panicking` | `src/clock.rs` (created), `src/lib.rs` (`mod clock`), `src/connect.rs`, `src/budget.rs`, `src/actor/live.rs`, `src/actor/mod.rs`, `tests/lifecycle.rs` | the six B03-1 tests of §5.2 (fail-before at `a299bd6` in the body); whole suite |
 | **T7** | `docs: date the budget slot as Murmur counts and state the runtime requirement` | `src/budget.rs`, `src/connect.rs` (comment), `src/bot.rs` and `src/lib.rs` (docs of the runtime requirement, §3.8), `README.md`, `docs/decisions/ADR-0014-librumble-bot.md` (the D25 correction of §3.6) | gate (rustdoc, README doc tests) |
 | **T8** | `docs: add the WP-B03 work log` | `docs/WP-B03.md`, `CLAUDE.md` (names the log and the register), `docs/FOLLOW-UPS.md` (rows opened or closed by the package as built), this plan ("As built") | none; then the conformance run of §5.4 (owner or reviewer), recorded in the log |
 | — | review, pull request, merge (orchestrator) | | |
@@ -779,7 +879,7 @@ and the near tasks wait for the bot's merge. T0 touches only documents and compi
 | **T10** | near: `docs: record the protox 0.10 pin and close U6` | `docs/decisions/0011-crate-baseline.md`, `docs/decisions/0023-mumble.md` (`:90`, `:110`, `:117`), `docs/process/BUILD.md`, `docs/FOLLOW-UPS.md` (U6 closed, the rows of §6.1), `docs/plans/WP-B03-librumble-l03-alignment.md` (pointer) | none (docs) |
 | **T11** | near: `docs(progress): …` (orchestrator; also at the decisions, as WORKFLOW "Records" asks) | `docs/PROGRESS.md` | none |
 
-Each of T3-T6 is about one implementer session; T0-T2 and T7-T11 are short. The scratch prototype of §12 is T3-T5's
+Each of T3-T6 and T5b is about one implementer session; T0-T2 and T7-T11 are short. The scratch prototype of §12 is T3-T5's
 shape and passed the whole suite, so the risk of the refactors is low.
 
 ---
@@ -800,9 +900,14 @@ shape and passed the whole suite, so the risk of the refactors is low.
 
 ---
 
-## 10. Decisions for the owner
+## 10. Decisions: the options as presented to the owner, and the answers
+
+The text of each decision is revision 2's, kept as the record of what the owner chose from; the answer heads each one
+("Decisions" at the top quotes them with their consequences).
 
 ### B03-1 — Durations too long for the clock
+
+**Decided 2026-12-06: C.** Owner: "correggi la libreria se è un difetto della libreria". The defect is the bot's own (§2.4, "Whose defect"), so all five sites are fixed in the bot (T6).
 
 **Context.** The bot computes deadlines by adding a configured duration to an instant with `+`, which panics when the
 sum cannot be represented (§2.4). Five sites do so with a duration that validation does not bound:
@@ -857,6 +962,8 @@ changes and six tests (T6).
 
 ### B03-2 — Should near set its own timeouts or an overall connect deadline?
 
+**Decided 2026-12-06: A.**
+
 **Context.** near builds `BotConfig` with the default `Timeouts` (§2.5). WP-L03 offers an optional overall deadline
 (`Timeouts::deadline`, ADR-0050 D-7 B) that rumble uses to keep a "connected or failed within 30 s" promise; the bot's
 `config::Timeouts` does not expose it, and the bot leaves it unset (D-7; §3.3). Without it the worst case of one
@@ -874,6 +981,8 @@ for two). near reconnects automatically (ADR-0014 D6) and reports `connecting` m
 **Recommendation: A.**
 
 ### B03-3 — Stage of a timeout in the bot's errors and logs
+
+**Decided 2026-12-06: B.**
 
 **Context.** librumble reports which stage failed or timed out (`ConnectStage`: resolution, TCP connect, TLS
 handshake, Mumble handshake; `lib:src/connect.rs:160-183`; texts such as "TLS handshake timed out: no answer within
@@ -906,6 +1015,8 @@ everything it logs is true. B-strict buys only the microsecond case, without mak
 shows connection errors to users, when the bot's error type has a consumer for the stage.
 
 ### B03-4 — Who chooses the TLS key exchange of the Mumble control channel?
+
+**Decided 2026-12-06: A.** The librumble package is done by the rumble session with the owner's go; F-B03-4 in the bot's register and in near's.
 
 **Context.** The control channel's key-exchange groups are rustls's compiled-in defaults for the aws-lc-rs provider
 (`rustls:src/crypto/aws_lc_rs/mod.rs:254-262`): X25519MLKEM768 (the hybrid of X25519 and ML-KEM-768, FIPS 203;
@@ -943,6 +1054,8 @@ rustls itself provides, and keeps WP-B03 one logical change. near's register get
 until it is closed.
 
 ### B03-5 — Should the bot's voice hot path use WP-L04's allocation-free functions, and when?
+
+**Decided 2026-12-06: A, split.** Owner: "A, fallo ora se non è troppo lavoro, altrimenti dividi". The internal hot path is folded in as T5b; R-3 becomes follow-up F-B03-7 because it needs a public API change (§3.10). The recommendation below (B) was not taken.
 
 **Context.** librumble WP-L04 (`6132f2e`, ADR-0051) adds `_into` encoders and decoders that write into the caller's
 buffers (`encode_audio_frame_into`, `encode_ping_into`, `decode_packet_into`, `decode_tunnel_packet_into`,
@@ -985,6 +1098,8 @@ Folding it in (A) would mix that into a timer package; the same reason as B03-4 
 no second pin move. Under C the rule of `CLAUDE.md` stays broken in a place where the fix is ready.
 
 ### B03-6 — Pin target: `7416705` (WP-L03) or `6132f2e` (WP-L03 and WP-L04)?
+
+**Decided 2026-12-06: B,** `6132f2e`.
 
 **Context.** WP-L04 merged into librumble `main` as `6132f2e` on top of `7416705` while this plan was under review.
 Verified (§2.1, §12): `7416705..6132f2e` changes no manifest and no lockfile entry; it is additive (no public item
@@ -1030,18 +1145,22 @@ implementation, and the bot proves them again with its own suite and the Murmur 
   library live in this repository"), so its open items do too: T0 creates `docs/FOLLOW-UPS.md` with the columns and
   status legend of near's register. Items that concern near also get a row in near's register (the one register of
   near's open items, `near:docs/process/WORKFLOW.md:116-123`), with status *upstream*, as U6 had. Alternative: near's
-  register only, as for WP-B01 and WP-B02 before the documents moved (DOC-04). The owner can say so at T0.
-- **Follow-ups** (rows of the bot's register; near rows marked):
-  - F-B03-1 (only under B03-6 A): WP-L04 (allocation-free voice, `6132f2e`) is a later pin move of its own.
-  - F-B03-6 (under B03-5 B): WP-B04, the bot's voice hot path over WP-L04's `_into`/`_raw_ref` functions, R-3 and the
-    D13 amendment; (under B03-5 C) D13's residual stays accepted, registered as such.
-  - F-B03-2: the actor's `select!` is unbiased, so a pong and the fifth keep-alive tick ready in the same poll can be
-    handled in either order (§3.4). The window is one poll at the 25th second of silence; a dedicated look at the
-    actor loop's arm order, if ever wanted, is its own package.
-  - F-B03-3 (only under B03-1 A): the budget, shutdown and reconnect sites of §2.4.
-  - F-B03-4 (under B03-4 A; also in near's register): the librumble package for a configurable closed set of TLS
-    key-exchange groups, then its bot and near follow-ups.
-  - F-B03-5 (only under B03-3 A): the stage of a timeout is not logged.
+  register only, as for WP-B01 and WP-B02 before the documents moved (DOC-04). The owner did not object (2026-12-06).
+- **The counting allocator's test-only `unsafe`** (§3.10), justified in writing, rather than a dev-dependency.
+- **Follow-ups**: the rows T0 opens in the bot's register (`docs/FOLLOW-UPS.md`), near rows marked:
+  - F-B03-2 (*open*): the actor's `select!` is unbiased, so a pong and the fifth keep-alive tick ready in the same
+    poll can be handled in either order (§3.4). The window is one poll at the 25th second of silence; a dedicated look
+    at the actor loop's arm order, if ever wanted, is its own package.
+  - F-B03-4 (*upstream*; also a row in near's register, status *upstream*): the librumble work package for a
+    configurable closed set of TLS key-exchange groups (and provider), with `default-features = false` on `rustls` and
+    `tokio-rustls`, done by the rumble session with the owner's go (B03-4 A); then the bot's additive API and near's
+    configuration value.
+  - F-B03-7 (*owner*, to be asked when a consumer of raw receive needs it): residual R-3, the `Bytes` each delivered
+    raw packet owns (§3.10). Zero needs a public API change (a pooled buffer returned by the consumer, or a
+    `recv_into`); block carving keeps the API but trades memory retention. No consumer in near.
+  - Not opened, because of the owner's answers: F-B03-1 (a second pin move for WP-L04; B03-6 B), F-B03-3 (the panic
+    sites left by B03-1 A; C was chosen), F-B03-5 (no stage in the logs; B03-3 B), F-B03-6 (a separate voice package;
+    B03-5 A).
 
 ---
 
@@ -1080,8 +1199,22 @@ Revision 2, 2026-12-06 (one compile: the bot unchanged against `6132f2e`):
 | `pin-project-lite` 0.2.19 and `bytes` 1.12.2 CHANGELOGs (cargo registry) | the yank reason quoted in §3.1; the 1.12.2 fixes named in §6.3 |
 | librumble `7416705` | `MAX_WINDOW` private (`connect.rs:51`); the `ConnectError` and `EstablishError` texts (`connect.rs:237-241`, `connection.rs:163-174`); ADR-0050 D-7 and D-10 texts |
 
+Revision 3, 2026-12-06 (a scratch clone at `a299bd6`, rev → `6132f2e`, `pin-project-lite` 0.2.19; own
+`CARGO_TARGET_DIR`, `CARGO_BUILD_JOBS=2`; deleted afterwards):
+
+| Step | Result |
+| --- | --- |
+| Prototype of T5b (§3.10): `datagram_out` with `encode_audio_frame_into`/`encode_ping_into`, `decode_packet_raw_ref`, `decode_tunnel_packet_raw_ref`, `RawSink::deliver_ref` with the shared `deliver_audio`, `deliver` test-only; `src/test_alloc.rs` with `#![expect(unsafe_code, reason = ..)]` and `// SAFETY:` comments | production diff +51 −13 in 2 files; `cargo clippy -p mumble-bot --all-targets -- -D warnings` clean (the `expect` is fulfilled, `undocumented_unsafe_blocks` satisfied) |
+| `cargo test -p mumble-bot` on it | **609 passed, 39 ignored**, 0 failed: the 605 plus four allocation tests |
+| The four allocation tests | send path 0; receive path (receive off) 0; raw receive, unknown sender 0; raw receive, known sender exactly 100 for 100 audio packets (R-3) |
+| Mutant: `ping_tick` through the owned `encode_ping` | `the_udp_send_path_allocates_nothing` fails, 50 against 0 |
+| Mutant: `deliver_ref` copies the payload before the sender check | `raw_receive_from_an_unknown_sender_allocates_nothing` fails, 50 against 0 |
+| Mutant: `datagram` through the owned `decode_packet_raw` | `the_udp_receive_path_allocates_nothing` and the unknown-sender test fail, 50 against 0 each |
+| Whose defect, for B03-1 (§2.4) | the five sites are in the bot's `connect.rs`, `budget.rs`, `actor/live.rs`, `actor/mod.rs`; librumble limits or saturates every duration it takes |
+
 Not run: the Murmur conformance suite (owner or reviewer, §5.4), near's `near` suite (T9 runs it), `cargo deny` on near
-(T9), the mutants of §5.2 (each task runs its own).
+(T9), the mutants of §5.2 other than the three above (each task runs its own), the tunnel allocation test (specified
+only).
 
 ---
 
@@ -1122,6 +1255,5 @@ The claims passed on with that news were checked independently before use (§2.1
 | librumble-bot `main` builds and tests unchanged against it (605 passed, 39 ignored) | scratch copy at `a299bd6` with the rev moved | confirmed: clippy clean, 605 passed, 39 ignored; same lockfile effect and `cargo deny` result as `7416705` |
 | The optional bot alignment is described in `porting/WP-L04.md` "Follow-ups" (2 files, +58 −13) | read | confirmed; "Consumer checks" (b) describes the prototype |
 
-Consequences: decision B03-6 (pin target, recommended `6132f2e`) and decision B03-5 (adopting the `_into`/`_raw_ref`
-functions, recommended as a bot package of its own right after WP-B03), §2.1, §3.1, §7 (voice row), T2, T5b, F-B03-1
-and F-B03-6.
+Consequences: decision B03-6 (pin target, decided B, `6132f2e`) and decision B03-5 (adopting the `_into`/`_raw_ref`
+functions, decided A with the split of §3.10), §2.1, §3.1, §7 (voice row), T2, T5b, F-B03-7.
