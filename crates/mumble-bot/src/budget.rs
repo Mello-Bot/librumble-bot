@@ -28,6 +28,8 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until};
 
+use crate::clock;
+
 /// Attempts per window of [`ConnectionBudget::process_default`], below Murmur's ban threshold of 10.
 const DEFAULT_MAX_ATTEMPTS: u32 = 8;
 
@@ -166,7 +168,10 @@ impl ConnectionBudget {
             attempts.pending += 1;
             return Ok(());
         }
-        Err(attempts.dated.front().map(|&oldest| oldest + self.window))
+        Err(attempts
+            .dated
+            .front()
+            .map(|&oldest| clock::deadline(oldest, self.window)))
     }
 
     /// Turns a pending slot into an attempt dated `at`.
@@ -275,6 +280,15 @@ mod tests {
         }
         assert_eq!(at[7], Duration::ZERO);
         assert_eq!(at[8], WINDOW);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_budget_window_beyond_the_clock_does_not_panic() {
+        let budget = ConnectionBudget::new(1, Duration::MAX);
+        drop(budget.reserve("h").await);
+        // The window never ends: the second attempt waits, and computing when it could go does not panic.
+        let waited = tokio::time::timeout(Duration::from_hours(1), budget.reserve("h")).await;
+        assert!(waited.is_err(), "the full budget keeps the second attempt waiting");
     }
 
     #[tokio::test(start_paused = true)]

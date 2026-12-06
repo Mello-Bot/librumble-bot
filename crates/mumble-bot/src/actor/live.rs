@@ -17,6 +17,7 @@ use tracing::{Instrument as _, debug, info, info_span, warn};
 use super::commands::Lanes;
 use super::{Actor, Phase, Request};
 use crate::blob_store::BlobRead;
+use crate::clock;
 use crate::connect::BoxStream;
 use crate::correlate::{InFlight, PongResult};
 use crate::event::{DisconnectReason, Event};
@@ -346,7 +347,7 @@ impl Actor {
     fn begin_shutdown(&mut self, live: &mut Live) -> Flow {
         self.stopping = true;
         if live.closing.is_none() {
-            live.closing = Some(Instant::now() + self.config.timeouts.shutdown_drain);
+            live.closing = Some(clock::deadline(Instant::now(), self.config.timeouts.shutdown_drain));
         }
         Flow::Continue
     }
@@ -467,7 +468,7 @@ impl Actor {
         if matches!(reason, DisconnectReason::Shutdown) {
             // The terminator of a playback in progress is queued before the writer closes.
             // One deadline for both steps: the shutdown after the drain takes `shutdown_drain` at most.
-            let deadline = Instant::now() + self.config.timeouts.shutdown_drain;
+            let deadline = clock::deadline(Instant::now(), self.config.timeouts.shutdown_drain);
             live.voice.close(deadline).await;
             self.close_gracefully(&mut live, deadline).await;
         }

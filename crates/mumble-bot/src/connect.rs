@@ -25,6 +25,7 @@ use tracing::{debug, warn};
 use zeroize::Zeroize;
 
 use crate::budget::{ConnectMark, ConnectionBudget};
+use crate::clock;
 use crate::config::{BotConfig, ConfigError, ServerAddress};
 use crate::identity::Identity;
 use crate::io::{adaptive_frame_limit, weight};
@@ -416,7 +417,7 @@ async fn establish_with(
     let timeouts = config.timeouts.to_link();
     // The handshake and the wait for the `ServerConfig` end together: librumble takes the same bound from its own
     // reading of the clock a few microseconds later, so its handshake never ends before this deadline.
-    let deadline = Instant::now() + timeouts.handshake_bound();
+    let deadline = clock::deadline(Instant::now(), timeouts.handshake_bound());
     let client_info = ClientInfo {
         release: config.release.clone(),
         hide_os: true,
@@ -986,6 +987,15 @@ mod tests {
             established.connection.frame_limit(),
             crate::config::ResourceLimits::default().frame_limit
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_handshake_bound_beyond_the_clock_does_not_panic() {
+        let connector = FakeConnector::new(FakeServer::new());
+        let mut timeouts = config().timeouts.clone();
+        timeouts.ping_interval = Duration::MAX;
+        let established = establish(&connector, &config().with_timeouts(timeouts)).await;
+        assert!(established.is_ok(), "{:?}", established.err());
     }
 
     #[tokio::test(start_paused = true)]
