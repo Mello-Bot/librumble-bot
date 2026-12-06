@@ -29,7 +29,7 @@ use bytes::{Bytes, BytesMut};
 use mumble_client::codec::Bitrate;
 use mumble_client::ping::PingStats;
 use mumble_client::voice::{
-    CryptSetupUpdate, MAX_UDP_PACKET_SIZE, RawVoiceEvent, VoiceSession, VoiceSessionError, build_decrypt_iv_reply,
+    CryptSetupUpdate, MAX_UDP_PACKET_SIZE, RawVoiceEventRef, VoiceSession, VoiceSessionError, build_decrypt_iv_reply,
     build_resync_request,
 };
 use tokio::sync::{mpsc, watch};
@@ -146,6 +146,8 @@ pub(crate) struct VoiceTask {
     frames: FrameCounter,
     /// The tunnel packet being encoded; split off and frozen for each frame.
     out: BytesMut,
+    /// The UDP datagram being encoded, cleared before each one: sending over UDP allocates nothing.
+    datagram_out: BytesMut,
     /// One frame of silence, the payload of terminators.
     silence: Vec<i16>,
     active: Option<Active>,
@@ -242,6 +244,7 @@ impl VoiceTask {
             applied: None,
             frames: FrameCounter::new(),
             out: BytesMut::with_capacity(16 * MAX_UDP_PACKET_SIZE),
+            datagram_out: BytesMut::with_capacity(MAX_UDP_PACKET_SIZE),
             silence: vec![0; FRAME_SAMPLES * channels],
             active: None,
         };
@@ -421,10 +424,11 @@ impl VoiceTask {
         if let Some(to) = plan.switch {
             self.switched(to);
         }
-        match self.session.encode_ping(plan.timestamp) {
-            Ok(datagram) => {
+        self.datagram_out.clear();
+        match self.session.encode_ping_into(plan.timestamp, &mut self.datagram_out) {
+            Ok(()) => {
                 if let Some(udp) = &self.udp
-                    && let Err(error) = udp.path.try_send(&datagram)
+                    && let Err(error) = udp.path.try_send(&self.datagram_out)
                 {
                     debug!(%error, "a UDP ping was not sent");
                 }
@@ -475,13 +479,14 @@ impl VoiceTask {
             return;
         };
         let mut pong = None;
-        match self.session.decode_packet_raw(&udp.rx[..len]) {
+        // The event borrows the session's plaintext buffer; it ends with this match, before the counters are read.
+        match self.session.decode_packet_raw_ref(&udp.rx[..len]) {
             Ok(event) => {
                 udp.resync.on_good(now);
-                if let RawVoiceEvent::Ping { timestamp } = event {
+                if let RawVoiceEventRef::Ping { timestamp } = event {
                     pong = Some(udp.policy.on_pong(timestamp, now));
                 } else if let Some(raw) = &self.raw {
-                    raw.sink.deliver(event);
+                    raw.sink.deliver_ref(event);
                 }
             }
             Err(VoiceSessionError::Decrypt(_)) => {
@@ -517,9 +522,9 @@ impl VoiceTask {
         let Some(raw) = &self.raw else {
             return;
         };
-        match self.session.decode_tunnel_packet_raw(packet) {
+        match self.session.decode_tunnel_packet_raw_ref(packet) {
             Ok(event) => {
-                raw.sink.deliver(event);
+                raw.sink.deliver_ref(event);
             }
             Err(error) => debug!(?error, len = packet.len(), "a tunnelled voice packet was not usable"),
         }
@@ -675,8 +680,12 @@ impl VoiceTask {
         if self.transport == VoiceTransport::Udp
             && let Some(udp) = &self.udp
         {
-            return match self.session.encode_audio_frame(pcm, TARGET_NORMAL, number, terminator) {
-                Ok(datagram) => match udp.path.try_send(&datagram) {
+            self.datagram_out.clear();
+            let encoded =
+                self.session
+                    .encode_audio_frame_into(pcm, TARGET_NORMAL, number, terminator, &mut self.datagram_out);
+            return match encoded {
+                Ok(()) => match udp.path.try_send(&self.datagram_out) {
                     Ok(()) => Sent::Queued,
                     Err(error) => {
                         debug!(%error, "a voice datagram was not sent");
@@ -717,12 +726,17 @@ mod tests {
     use mumble_client::mumble_proto::tcp::CryptSetup;
     use mumble_client::mumble_proto::udp::Audio;
     use mumble_client::udp::{self, UdpMessage};
+    use mumble_client::voice_crypto::VoiceCryptState;
     use tokio::io::{AsyncRead, AsyncWriteExt, DuplexStream, ReadBuf};
     use tokio::task::JoinHandle;
     use tokio::time::{advance, sleep, timeout};
 
     use super::*;
     use crate::config::AudioChannels;
+    use crate::test_alloc::allocations_in;
+    use crate::voice::VoicePackets;
+    use crate::voice::receive_tests::{KNOWN, STRANGER, relayed, state_with};
+    use crate::voice::udp_tests::{CLIENT_NONCE, KEY, SERVER_NONCE};
     use crate::voice::{ConnectionVoice, Gain, VoiceLink, start};
 
     /// What the voice task put on the lane, with the virtual time of each packet.
@@ -1709,5 +1723,214 @@ mod tests {
             "the pause is cleared after it, so no timer is registered again"
         );
         assert!(Instant::now() >= now + RECV_ERROR_BACKOFF, "the pause was waited out");
+    }
+
+    // ---- allocations of the UDP hot path -------------------------------------------------------------------
+
+    /// A voice task over a real loopback UDP socket, driven by the test thread through its synchronous methods, and
+    /// the server's end: its socket and its crypt state.
+    struct Alloc {
+        task: VoiceTask,
+        server: std::net::UdpSocket,
+        crypt: VoiceCryptState,
+        counters: Arc<CryptCounters>,
+        packets: VoicePackets,
+        _state: watch::Sender<Arc<crate::state::ServerState>>,
+        _lane: mpsc::Receiver<VoiceJob>,
+        _commands: mpsc::Sender<VoiceCommand>,
+        _from_task: mpsc::Receiver<VoiceToActor>,
+        _tunnel: mpsc::Sender<Bytes>,
+    }
+
+    /// `raw`: whether the bot receives raw voice; the state cache knows [`KNOWN`].
+    fn alloc_rig(raw: bool) -> Alloc {
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let path = DatagramPath::bind(server.local_addr().unwrap()).unwrap();
+        let stats = Arc::new(StatsAtomics::default());
+        let counters = Arc::new(CryptCounters::default());
+        let (lane, lane_rx) = mpsc::channel(64);
+        let (commands_tx, commands) = mpsc::channel(8);
+        let (to_actor, from_task) = mpsc::channel(8);
+        let (state_tx, state_rx) = watch::channel(state_with(&[KNOWN]));
+        let (sender, packets) = crate::voice::packet_channel(128);
+        let (tunnel_tx, tunnel_rx) = mpsc::channel(128);
+        let setup = crypt_setup();
+        let session = crate::voice::build_session(AudioChannels::Mono, Some(&setup), None).unwrap();
+        let task = VoiceTask::new(TaskParts {
+            session,
+            commands,
+            to_actor,
+            lane,
+            stats: Arc::clone(&stats),
+            crypt: Arc::clone(&counters),
+            udp: Some(UdpParts {
+                path,
+                known_broken: Arc::default(),
+            }),
+            raw: raw.then(|| RawParts {
+                sink: RawSink::new(sender, state_rx, stats),
+                tunnel: tunnel_rx,
+            }),
+            channels: 1,
+            requested_bandwidth: 72_000,
+            server_bandwidth: None,
+        });
+        Alloc {
+            task,
+            server,
+            crypt: VoiceCryptState::new(&KEY, SERVER_NONCE, CLIENT_NONCE),
+            counters,
+            packets,
+            _state: state_tx,
+            _lane: lane_rx,
+            _commands: commands_tx,
+            _from_task: from_task,
+            _tunnel: tunnel_tx,
+        }
+    }
+
+    impl Alloc {
+        /// The datagrams the server's socket holds.
+        fn received_by_server(&self) -> usize {
+            let mut buffer = [0_u8; 2048];
+            std::iter::from_fn(|| self.server.recv_from(&mut buffer).ok()).count()
+        }
+
+        /// `count` datagrams the server relays, alternating audio of `sender` and pings, encrypted in advance.
+        fn relayed_datagrams(&mut self, sender: u32, count: u64) -> Vec<Vec<u8>> {
+            (0..count)
+                .map(|n| {
+                    let message = if n % 2 == 0 {
+                        UdpMessage::Audio(relayed(sender, n, &[7; 60]))
+                    } else {
+                        UdpMessage::Ping(mumble_client::mumble_proto::udp::Ping {
+                            timestamp: n,
+                            ..Default::default()
+                        })
+                    };
+                    self.crypt.encrypt(&udp::encode(&message)).unwrap()
+                })
+                .collect()
+        }
+
+        /// Hands each datagram to the task as if the socket had received it.
+        fn feed(&mut self, datagrams: &[Vec<u8>]) {
+            for datagram in datagrams {
+                let udp = self.task.udp.as_mut().unwrap();
+                udp.rx[..datagram.len()].copy_from_slice(datagram);
+                self.task.datagram(Ok(datagram.len()));
+            }
+        }
+
+        fn delivered(&mut self) -> usize {
+            std::iter::from_fn(|| self.packets.try_recv()).count()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_udp_send_path_allocates_nothing() {
+        let mut rig = alloc_rig(false);
+        let pcm = vec![0_i16; FRAME_SAMPLES];
+        // Warm-up: the reused buffers reach their size.
+        for _ in 0..5 {
+            assert!(matches!(rig.task.send(&pcm, false), Sent::Queued));
+            rig.task.ping_tick();
+        }
+        assert_eq!(rig.received_by_server(), 10);
+        let (allocations, ()) = allocations_in(|| {
+            for _ in 0..50 {
+                assert!(matches!(rig.task.send(&pcm, false), Sent::Queued));
+            }
+            for _ in 0..50 {
+                rig.task.ping_tick();
+            }
+        });
+        assert_eq!(allocations, 0, "50 audio frames and 50 pings");
+        assert_eq!(rig.received_by_server(), 100, "every datagram reached the server");
+    }
+
+    #[tokio::test]
+    async fn the_udp_receive_path_allocates_nothing() {
+        let mut rig = alloc_rig(false);
+        let datagrams = rig.relayed_datagrams(KNOWN, 110);
+        rig.feed(&datagrams[..10]);
+        let (allocations, ()) = allocations_in(|| rig.feed(&datagrams[10..]));
+        assert_eq!(allocations, 0, "100 datagrams, audio and pings");
+        assert_eq!(rig.counters.load().good, 110, "each one decrypted");
+    }
+
+    #[tokio::test]
+    async fn raw_receive_from_an_unknown_sender_allocates_nothing() {
+        let mut rig = alloc_rig(true);
+        let datagrams = rig.relayed_datagrams(STRANGER, 110);
+        rig.feed(&datagrams[..10]);
+        let (allocations, ()) = allocations_in(|| rig.feed(&datagrams[10..]));
+        assert_eq!(
+            allocations, 0,
+            "no payload is copied for a session the cache does not know"
+        );
+        assert_eq!(rig.delivered(), 0);
+        assert_eq!(rig.counters.load().good, 110);
+    }
+
+    #[tokio::test]
+    async fn a_delivered_raw_packet_costs_its_own_buffer_only() {
+        let mut rig = alloc_rig(true);
+        // 50 audio packets and 50 pings; the audio is delivered, the queue is drained between batches.
+        let datagrams = rig.relayed_datagrams(KNOWN, 280);
+        // Warm-up past two blocks of the queue (32 slots each), so that its blocks are recycled.
+        for batch in datagrams[..180].chunks(20) {
+            rig.feed(batch);
+            assert_eq!(rig.delivered(), 10);
+        }
+        let mut delivered = 0;
+        let mut allocations = 0;
+        for batch in datagrams[180..].chunks(20) {
+            let (count, ()) = allocations_in(|| rig.feed(batch));
+            allocations += count;
+            delivered += rig.delivered();
+        }
+        assert_eq!(delivered, 50);
+        assert_eq!(allocations, 50, "one `Bytes` per delivered audio packet, nothing else");
+    }
+
+    #[tokio::test]
+    async fn tunnel_receive_allocates_only_for_a_delivered_packet() {
+        let mut rig = alloc_rig(true);
+        let packets = |sender: u32| -> Vec<Bytes> {
+            (0..100)
+                .map(|n| udp::encode(&UdpMessage::Audio(relayed(sender, n, &[7; 60]))))
+                .collect()
+        };
+        let unknown = packets(STRANGER);
+        let known = packets(KNOWN);
+        // Warm-up past two blocks of the queue (32 slots each), so that its blocks are recycled.
+        for batch in known.chunks(20) {
+            for packet in batch {
+                rig.task.tunnel(packet);
+            }
+            assert_eq!(rig.delivered(), 20);
+        }
+        let (allocations, ()) = allocations_in(|| {
+            for packet in &unknown {
+                rig.task.tunnel(packet);
+            }
+        });
+        assert_eq!(allocations, 0, "an unknown sender costs nothing");
+        assert_eq!(rig.delivered(), 0);
+        let mut allocations = 0;
+        let mut delivered = 0;
+        for batch in known.chunks(20) {
+            let (count, ()) = allocations_in(|| {
+                for packet in batch {
+                    rig.task.tunnel(packet);
+                }
+            });
+            allocations += count;
+            delivered += rig.delivered();
+        }
+        assert_eq!(delivered, 100);
+        assert_eq!(allocations, 100, "one `Bytes` per delivered packet");
     }
 }

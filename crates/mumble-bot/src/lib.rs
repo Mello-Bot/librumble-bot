@@ -37,6 +37,8 @@ mod io;
 mod ratelimit;
 mod redact;
 #[cfg(test)]
+mod test_alloc;
+#[cfg(test)]
 mod test_dir;
 
 /// Compiles the code snippets of the repository's README as doc tests.
