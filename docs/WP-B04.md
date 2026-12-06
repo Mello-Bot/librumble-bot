@@ -156,3 +156,13 @@ nits, documentation and comments only.
   bot's datagrams again, and record that Murmur 1.5.939 took about 30 s after the heal in two runs.
 
 Counts after the fixes: `mumble-bot` 627 passed, 39 ignored; `mumble-bot-fake` 186.
+
+## Murmur conformance
+
+Run by the reviewer (plan section 5.4) against Murmur 1.5.939, in a disposable local container; details in the
+sections "Conformance run against Murmur" and "Re-check of the fixes" of the code review.
+
+- At `47e846a`: the main suite passed (38), and the ban control passed alone on a fresh container.
+- At `defd0d1`, after the review fixes: `udp_outage_is_repaired` passed for both outages (2/2). With the 35 s outage the
+  bot fell back about 24.6 s after the break; the server answered UDP pings again 19.6 s after the heal, and the bot
+  was back on UDP 10.6 s later, about 30 s after the heal.
