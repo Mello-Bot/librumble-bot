@@ -178,24 +178,24 @@ impl RawSink {
         if self.snapshots.borrow().user(sender).is_none() {
             return Delivery::UnknownSender;
         }
-        let packet = VoicePacket {
+        // The room is taken before the payload is copied, so a packet that finds no room costs no allocation.
+        let permit = match self.packets.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.counters.add_voice_packet_dropped();
+                return Delivery::Dropped;
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => return Delivery::NoConsumer,
+        };
+        permit.send(VoicePacket {
             sender,
             frame_number,
             opus: Bytes::copy_from_slice(opus_data),
             is_terminator,
             context,
-        };
-        match self.packets.try_send(packet) {
-            Ok(()) => {
-                self.counters.add_voice_packet_received();
-                Delivery::Queued
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.counters.add_voice_packet_dropped();
-                Delivery::Dropped
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => Delivery::NoConsumer,
-        }
+        });
+        self.counters.add_voice_packet_received();
+        Delivery::Queued
     }
 }
 

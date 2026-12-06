@@ -1896,6 +1896,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn raw_packets_dropped_on_a_full_queue_allocate_nothing() {
+        let mut rig = alloc_rig(true);
+        let datagrams = rig.relayed_datagrams(KNOWN, 360);
+        // 130 audio packets from a known sender meet a queue of 128 that nobody drains.
+        rig.feed(&datagrams[..260]);
+        let (allocations, ()) = allocations_in(|| rig.feed(&datagrams[260..]));
+        assert_eq!(
+            allocations, 0,
+            "50 audio packets dropped on the full queue cost nothing"
+        );
+        assert_eq!(rig.delivered(), 128, "only the queue's capacity was delivered");
+        assert_eq!(rig.counters.load().good, 360);
+    }
+
+    #[tokio::test]
     async fn tunnel_receive_allocates_only_for_a_delivered_packet() {
         let mut rig = alloc_rig(true);
         let packets = |sender: u32| -> Vec<Bytes> {
