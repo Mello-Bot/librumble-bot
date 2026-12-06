@@ -79,11 +79,13 @@ pub struct ConnectionBudget {
 
 impl ConnectionBudget {
     /// A budget of `max_attempts` attempts per `window` and address. A `max_attempts` of 0 is treated as 1, so that
-    /// a reservation can always be granted eventually.
+    /// a reservation can always be granted eventually. A window of 30 years or more, `Duration::MAX` included, means
+    /// "no limit on the wait": it is limited to about 30 years, after which a slot frees.
     pub fn new(max_attempts: u32, window: Duration) -> Arc<Self> {
         Arc::new(Self {
             max_attempts: Some(usize::try_from(max_attempts.max(1)).unwrap_or(usize::MAX)),
-            window,
+            // The pruning and the wake-up instant use the same window, so a slot frees when the waiter wakes.
+            window: window.min(clock::MAX_WAIT),
             attempts: Mutex::new(HashMap::new()),
             changed: Notify::new(),
         })
@@ -292,6 +294,34 @@ mod tests {
         // The window never ends: the second attempt waits, and computing when it could go does not panic.
         let waited = tokio::time::timeout(Duration::from_hours(1), budget.reserve("h")).await;
         assert!(waited.is_err(), "the full budget keeps the second attempt waiting");
+    }
+
+    #[test]
+    fn a_window_of_thirty_years_or_more_ends_after_thirty_years() {
+        // Run on a thread of its own with a real-time watchdog: a budget that spins instead of waiting never returns.
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            let granted = runtime.block_on(async {
+                let budget = ConnectionBudget::new(1, Duration::MAX);
+                drop(budget.reserve("h").await);
+                tokio::time::timeout(Duration::from_hours(24 * 365 * 31), budget.reserve("h"))
+                    .await
+                    .is_ok()
+            });
+            let _ = done.send(granted);
+        });
+        let granted = result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the budget spun instead of waiting");
+        assert!(
+            granted,
+            "a window of 'never' is limited to 30 years, after which the slot frees"
+        );
     }
 
     #[tokio::test(start_paused = true)]
