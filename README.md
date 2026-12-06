@@ -196,9 +196,10 @@ with every keep-alive, also while on the tunnel, and reads the counters of the k
 datagrams the server decrypted, and how many of the server's it decrypted itself. Voice falls back to the tunnel when a
 direction has not counted for more than 20 s: about 20 s into a path that is broken from the start, and 15 to 30 s after
 a path breaks mid-connection (with the default 5 s keep-alive; the thresholds do not scale with it). It returns to UDP
-once four datagrams got through each way, 15 to 25 s after the path heals; a path whose round trip is longer than the
-ping interval returns too. A server is remembered as having no UDP, in memory only, when a direction never worked in
-a connection.
+once four datagrams got through each way, 15 to 25 s after the server decrypts the bot's datagrams again; a server may
+take longer to resume after a break (Murmur 1.5.939 answered no UDP ping for about 20 s after the heal in two runs, so
+there the return came about 30 s after the heal). A path whose round trip is longer than the ping interval returns
+too. A server is remembered as having no UDP, in memory only, when a direction never worked in a connection.
 
 The bot sends no ping through the tunnel, as the official client does not. When UDP fails only from the server to the
 bot, Murmur keeps sending voice to the dead path until the bot sends something through the tunnel: a bot that plays does

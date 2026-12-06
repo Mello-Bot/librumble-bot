@@ -817,11 +817,12 @@ async fn udp_outage_is_repaired(backend: &MurmurBackend, outage: std::time::Dura
 /// back on UDP after a fallback, as the server's counters move again.
 ///
 /// The bound follows librumble's return rule (`TransportPolicy`: at least four UDP pings and four echoes since the
-/// fallback, one keep-alive tick apart), counted from the moment the server answers UDP pings again, which the caller
-/// has waited for: four ticks for the four echoes, one tick for the echo that the voice task reads one tick late (the
-/// documented slack), and one tick for the phase of the first ping, so six ticks of the default 5 s keep-alive,
-/// 30 s. From the heal the whole return then takes the server's resync (about 20 s observed, 60 s at most, bounded by
-/// the wait of the caller) plus these 30 s.
+/// fallback, one keep-alive tick apart). When this helper starts, the caller has already waited for echoes: each echo
+/// is a ping the server decrypted and a reply the bot decrypted, so three of the four counts each way are made. The
+/// return then needs about one more ping plus one tick of lag, about two ticks (10 s) of the default 5 s keep-alive.
+/// The bound is six ticks, 30 s, deliberately loose: a ceiling for a run against Murmur, not a tight check. The tight
+/// timings are checked by the fake-server tests of `voice::udp_tests`. From the heal the whole return takes the
+/// server's resync (about 20 s observed, 60 s at most, bounded by the wait of the caller) plus this bound.
 async fn bot_returns_to_udp(bot: &Bot, relay: &Relay, up_voice_at_heal: u32) {
     const TICK: std::time::Duration = std::time::Duration::from_secs(5);
     let bound = TICK * 6;

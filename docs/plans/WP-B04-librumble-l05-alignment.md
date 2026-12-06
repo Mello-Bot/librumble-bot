@@ -419,8 +419,8 @@ starts in `voice::start`, before `KeepAlive` (`bot:src/actor/live.rs:100, 131`).
 
 **Slack.** Whether the server has counted a tick's UDP ping when it answers that tick's TCP ping is a race (§3.3). When
 it has not, the rise shows one tick later. The voice task's biased `select!` (commands before datagrams) is a second
-source of the same lag: a `TcpPong` ready in the same poll as the tick's echo is read first. The slack covers both. Every bound below includes that tick. The ADR texts of T0 and T8 use
-these bounds and no exact instants.
+source of the same lag: a `TcpPong` ready in the same poll as the tick's echo is read first. The slack covers both.
+Every bound below includes that tick. The ADR texts of T0 and T8 use these bounds and no exact instants.
 
 | Case | `b291c3f` (D11) | After: bound | Usually |
 | --- | --- | --- | --- |

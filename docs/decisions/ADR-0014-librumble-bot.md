@@ -236,10 +236,12 @@ aligns only when the owner says so) and answered the decisions of the plan with 
   two additions of ADR-0052 (detection of a break mid-connection, and the ping gate):
   - the connection starts on UDP, or on the tunnel when the in-memory mark is set;
   - loss: a direction whose count has not risen for more than 20 s with at least four UDP pings attempted, which is
-    about 20 s into a path broken from the start and 15-30 s after a break (one tick of slack: whether the server has counted
-    a tick's UDP ping when it answers that tick's TCP ping is a race, and the voice task reads a pong before a
-    datagram that is ready in the same poll, a second source of the same lag);
-  - return: at least four datagrams each way since the fallback, 15-25 s after the path heals;
+    about 20 s into a path broken from the start and 15-30 s after a break (one tick of slack: whether the server has
+    counted a tick's UDP ping when it answers that tick's TCP ping is a race, and the voice task reads a pong before
+    a datagram that is ready in the same poll, a second source of the same lag);
+  - return: at least four datagrams each way since the fallback, 15-25 s after the server decrypts the bot's datagrams
+    again; a server may take longer to resume after a break (Murmur 1.5.939 answered no UDP ping for about 20 s after
+    the heal in two runs, so there the return came about 30 s after the heal);
   - a stall or a suspend is no loss (the ping gate); a UDP round trip longer than a tick still returns;
   - the thresholds do not scale with `ping_interval`.
   The documented behaviour of `UdpMode::Auto` changes; the bot's public API does not.

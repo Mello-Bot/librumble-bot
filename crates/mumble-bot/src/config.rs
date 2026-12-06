@@ -109,7 +109,9 @@ pub enum UdpMode {
     ///   attempted since. With the default ping interval (5 s) that is about 20 s into a path that is broken from the
     ///   start, and 15 to 30 s after a path breaks mid-connection; that much voice can be lost.
     /// - It returns to UDP once at least four datagrams got through each way since the fallback, 15 to 25 s after the
-    ///   path heals. A path whose round trip is longer than the ping interval still returns.
+    ///   server decrypts the bot's datagrams again. A server may take longer to resume after a break (Murmur 1.5.939
+    ///   answered no UDP ping for about 20 s after the heal in two runs, so there the return came about 30 s after the
+    ///   heal). A path whose round trip is longer than the ping interval still returns.
     /// - A server is marked only when a direction never worked in a connection. A break after UDP worked both ways
     ///   does not mark it, and a return clears the mark.
     /// - A stall of the bot (a suspended machine, a stopped runtime) is not a loss. The thresholds do not scale with

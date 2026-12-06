@@ -38,8 +38,8 @@ Commit `b891d12`. `UdpState` holds `TransportPolicy`, `PingClock` and librumble'
 Rig of `udp_tests.rs`: `tick_at` follows each tick with a `TcpPong` whose count is read after the server collected the
 tick's ping (the library's order); `tick_at_late` sends it before the server read the ping; the route is observed with
 `probe_route` (one frame, tunnel or not); every rig counts the packets of the tunnel lane that are not plaintext audio
-and `shutdown` asserts there are none, so a tunnelled ping fails every test that
-ends. Changed: `no_fallback_within_20s`,
+and `shutdown` asserts there are none, so a tunnelled ping fails every test that ends. Changed:
+`no_fallback_within_20s`,
 `falls_back_at_the_20s_pong_when_nothing_is_received` (link cut), `mid_connection_break_falls_back_and_recovers`
 (not marked; `Udp` through the 30 s pong, `Tunnel` after the 35 s pong, back after the 55 s pong),
 `a_transient_receive_error_...` (the 20 s pong), `a_single_receive_error_is_retried_at_once`,
@@ -124,9 +124,11 @@ Review: `docs/plans/WP-B04-librumble-l05-alignment.code-review.md` (`d0220c0`): 
 
 - **S-1**: after the heal, `udp_outage_is_repaired` plays short bursts in the 35 s case until the relay's `up_voice`
   rises above its value at the heal, and asserts it (`bot_returns_to_udp`). The bound is six keep-alive ticks (30 s)
-  counted from the moment the server answers UDP pings again, which the test already waits for (60 s at most): four
-  ticks for the four echoes of librumble's return rule, one for the echo the voice task reads a tick late, one for the
-  phase of the first ping. The test compiles; it was not run against Murmur here.
+  counted from the moment the server answers UDP pings again, which the test already waits for (60 s at most). When the
+  helper starts, the caller has already waited for echoes, so three of the four counts each way of librumble's return
+  rule are made; the return needs about one more ping plus one tick of lag, about two ticks (10 s). The 30 s bound is
+  deliberately loose, a ceiling for a Murmur run; the tight timings are checked by the fake-server tests of
+  `voice::udp_tests`. The test compiles; it was not run against Murmur here.
 - **n-1**: the doc of `probe_route` says a probe costs two nonces (the frame and its terminator).
 - **n-2**: the pong-first break test asserts `failures == 0`, like its sibling.
 - **n-3**: both. `a_lossy_path_returns_once_four_echoes_arrived` claims loss only; the new
@@ -140,5 +142,17 @@ Review: `docs/plans/WP-B04-librumble-l05-alignment.code-review.md` (`d0220c0`): 
   the ADR-0014 amendment and plan section 3.5 say the bounds' slack covers it.
 - **Work log**: the T4 window holds only when the policy and the keep-alive start within 100 ms of the test's start;
   paused time guarantees it. The earlier wording ("whatever the offset") overstated it.
+
+## Review fixes of the re-check
+
+Re-check: the "Re-check of the fixes" section of `docs/plans/WP-B04-librumble-l05-alignment.code-review.md`: three
+nits, documentation and comments only.
+
+- **R-1**: the paragraphs of ADR-0014, the plan (section 3.5) and this log that exceeded 120 columns are rewrapped.
+- **R-2**: the comment of `bot_returns_to_udp` and the S-1 entry above say that three of the four counts are made when
+  the helper starts and the return needs about two ticks. The 30 s bound (`TICK * 6`) is kept, as a deliberately loose
+  ceiling for a Murmur run; a tighter bound would need another Murmur run.
+- **R-3**: README, ADR-0014 and the rustdoc of `UdpMode::Auto` count the 15 to 25 s from when the server decrypts the
+  bot's datagrams again, and record that Murmur 1.5.939 took about 30 s after the heal in two runs.
 
 Counts after the fixes: `mumble-bot` 627 passed, 39 ignored; `mumble-bot-fake` 186.
