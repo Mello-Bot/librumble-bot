@@ -169,7 +169,9 @@ pub enum RejectPolicy {
 
 /// Reconnection of a bot.
 ///
-/// A delay of 30 years or more, `Duration::MAX` included, means "no limit": the bot waits until it is shut down.
+/// A retry delay is drawn between half and all of `min(initial_delay × 2ⁿ, max_delay)`. A delay of 30 years or more is
+/// waited as about 30 years, so a `max_delay` of `Duration::MAX` means in practice no further attempt until the bot is
+/// shut down; a `reset_after` of `Duration::MAX` never resets the delays.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReconnectPolicy {
