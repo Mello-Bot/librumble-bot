@@ -1,6 +1,9 @@
 //! Deterministic Mumble bot layer over [librumble](https://github.com/Mello-Bot/librumble).
 //!
 //! Every command a bot sends returns a definite, typed outcome, and many bots share one tokio runtime.
+//! A bot needs a tokio runtime with its time and I/O drivers enabled (`#[tokio::main]` and `Builder::enable_all()`
+//! both do); without them its timers and sockets panic.
+//!
 //! The design is recorded in the plan `WP-B01-librumble-bot.md` of the near repository, and the repository's README
 //! gives an overview with examples.
 //!

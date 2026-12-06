@@ -90,6 +90,9 @@ impl Bot {
     /// with backoff like any later one. Returns at once; follow the connection through [`Events`], [`Bot::status`]
     /// or [`Bot::wait_connected`].
     ///
+    /// The runtime must have its time and I/O drivers enabled (`#[tokio::main]` and `Builder::enable_all()` both do):
+    /// the bot's timers and sockets panic otherwise, and only the presence of a runtime is checked here.
+    ///
     /// # Errors
     ///
     /// [`ConfigError::NoRuntime`] outside a tokio runtime, or the error [`BotConfig::validate`] finds.
@@ -111,6 +114,8 @@ impl Bot {
     /// attempt is returned and no bot is left running. Later losses are retried as the reconnect policy says.
     ///
     /// The returned [`Events`] already holds the events of the first attempt, `Connected` included.
+    ///
+    /// The runtime must have its time and I/O drivers enabled, as for [`Bot::spawn`].
     ///
     /// # Errors
     ///

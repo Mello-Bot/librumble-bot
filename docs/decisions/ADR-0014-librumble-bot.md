@@ -216,3 +216,11 @@ D-10 of librumble: the bot aligns to WP-L03 only when the owner says so) and ans
   F-B03-7: it reaches zero only through a change of the public API.
 - **B03-6 B.** The librumble pin moves to `6132f2e` (WP-L03 and WP-L04) in one move.
 - Register of the bot's open items: `docs/FOLLOW-UPS.md`, in the columns and status legend of near's register.
+
+**Amendment (2026-12-06, WP-B03; corrects the D25 amendment above, which is kept as written):** Murmur counts an
+attempt in `Meta::banCheck`, called from `Server::newClient` on the queued `newConnection` signal, before the TLS
+handshake. For a completed connect the client's TCP completion comes first, then the server's accept, then the queued
+`newClient`: Murmur's date is slightly *later* than the moment the bot marks, not "never later". The 130 s window (the
+timeframe plus 10 s) absorbs the lag; behaviour is unchanged. A connect that failed or was abandoned has no accept after
+its end, so dating it at its end stays safe. The texts of `budget`, `ConnectMark::connected` and the README are
+corrected in the same change.

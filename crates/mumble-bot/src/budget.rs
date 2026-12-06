@@ -8,9 +8,11 @@
 //!
 //! Murmur counts an attempt when it accepts the TCP connection, which can be long after the bot decided to connect:
 //! a lost SYN is retransmitted after about 1, 3, 7 and 15 seconds. A slot is therefore dated when the TCP connect
-//! completes ([`ConnectMark::connected`]), not when it was reserved. The server's accept is never later than that
-//! moment, and a connect that failed or was abandoned was never accepted later than the moment it ended, so the date
-//! errs on the safe side. Until then the slot is pending: it counts against the limit and has no date.
+//! completes ([`ConnectMark::connected`]), not when it was reserved. That is the earliest moment the client knows the
+//! server has seen the connection; Murmur's own count follows a moment later (the final ACK reaches it, then its
+//! queued `newClient` runs), so the budget's date can be slightly earlier than Murmur's, and the 10 s margin of the
+//! window covers that lag. A connect that failed or was abandoned is never counted by the server after it ended, so
+//! dating it at its end is safe. Until then the slot is pending: it counts against the limit and has no date.
 //!
 //! # What an attempt is keyed by
 //!
@@ -222,7 +224,8 @@ impl Drop for Slot<'_> {
 pub struct ConnectMark(Arc<OnceLock<Instant>>);
 
 impl ConnectMark {
-    /// Records now as the moment the server accepted the connection, at the latest. Only the first call counts.
+    /// Records the present instant as the moment the TCP connect completed; Murmur counts the attempt a moment later
+    /// (see the module docs). Only the first call counts.
     pub fn connected(&self) {
         let _ = self.0.set(Instant::now());
     }
