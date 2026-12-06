@@ -279,3 +279,119 @@ reconnect). `tunnel_voice_is_relayed` and `raw_receive_over_the_tunnel` pass wit
 
 **Clean-up.** The container is removed, the pulled image deleted, the throw-away password file deleted; `dockerd` left
 running. Free disk on `/home` afterwards: 3.8 GB.
+
+## Re-check of the fixes (2026-12-06)
+
+**Range:** `d0220c0..defd0d1` (`9f3b724` S-1, `1512dd9` n-1, n-2, n-3, `defd0d1` docs, n-4, n-5, work log); librumble
+pin unchanged (`ac75709`, read with `git show`).
+
+### Verdict
+
+**Mergeable.** S-1 and the five nits are fixed as asked, and the Murmur run observes the return to UDP after the 35 s
+outage, 10.6 s after the server answered UDP pings again, inside the 30 s bound. Three new nits, all optional: R-1 (two
+prose lines over 120 columns introduced by the rewrap itself), R-2 (the derivation of the 30 s bound overcounts; the
+bound is safe) and R-3 (against Murmur the return takes longer than the documented 15-25 s after the heal). No change
+of behaviour, public API or dependency outside the fixes.
+
+### The fixes
+
+- **S-1, fixed.** `bot_returns_to_udp` (`tests/conformance.rs:816-850`) plays 10-frame bursts until `relay.up_voice`
+  rises above its value at the heal.
+  - *The measurement proves UDP voice.* The relay carries only the bot's UDP datagrams: tunnelled voice goes over the
+    TLS stream of the `TcpTlsConnector`, which never passes through it. `up_voice` counts forwarded datagrams over 40
+    bytes; a UDP ping is far smaller (the 35 s run shows 6 pings in `up 16, voice 10`), and while the bot is on the
+    tunnel every voice frame, terminators included, takes the tunnel (`route()` is `Tunnel` in `Fallback`). So the
+    counter rises only on a UDP voice frame, which the voice task sends only after `TransportChange::Recovered`.
+  - *It cannot pass vacuously.* The helper runs only for the 35 s case, after `end > during` has proven the fallback;
+    `up_voice_at_heal` is read after the playback is stopped and before any wait, while the bot is still on the tunnel
+    (the return needs four counts each way, which take ticks); and the final assertion is `after > up_voice_at_heal`.
+    A bot that never returns, or that tunnels every burst, fails it after 30 s.
+  - *The bound.* librumble's return (`transport.rs:428-439` at `ac75709`) needs `since_fallback >= 4` in both
+    directions, counted at the TCP pongs. The helper starts when three echoes have arrived since the heal (the caller
+    waits for `samples + 3`); each echo is a ping the server decrypted (its `good` rose) and a datagram the bot
+    decrypted (its `good` rose), so three of the four counts each way are already made. One more ping, at most a tick
+    later, and the one tick of lag (the race at the server, or the biased `select!`) give `Recovered` at most about two
+    ticks after the helper starts, plus one burst cycle (0.7 s) for the relay to see UDP voice. Six ticks (30 s) is a
+    safe bound with about 19 s of margin; see R-2 for the comment.
+- **n-1, fixed.** `probe_route` says two nonces, the frame and its terminator.
+- **n-2, fixed.** `mid_connection_break_falls_back_and_recovers_when_the_pong_comes_first` asserts `failures == 0`.
+- **n-3, fixed both ways.** The lossy test claims loss only. `an_echo_later_than_a_tick_still_counts_towards_the_return`
+  starts remembered-broken and answers the start ping at once; from then on the server answers the ping of tick T only
+  after the TCP pong of tick T+5 s, so each echo reaches the bot a full tick late and counts at the pong of T+10 s.
+  Traced: the local count is 1, 1, 2, 3 at the 5-20 s pongs (`broken` asserted at each) and 4 at the 25 s pong
+  (`!broken`); the remote count is already 2-5. In time, the count would be 4 at the 15 s pong, so the test fails both
+  on an echo that does not count and on one that counts early. Mutant rerun on a scratch copy with its own target
+  directory (echoes with an RTT over 1 s subtracted from the local count in `tcp_pong`): only this test fails
+  (`udp_tests.rs:679`, the assertion at 25 s); the other 128 `voice::` unit tests and the `voice` and `voice_udp`
+  suites pass. 30 runs of the test and 10 runs of `voice::udp_tests` (27 tests): 0 failures.
+- **n-4, fixed for the lines named**, with R-1 below. The lines over 120 columns left in the touched files predate the
+  package (the same counts at `b291c3f`: README 6, `conformance.rs` 4, string literals and a type rustfmt does not wrap,
+  and the plan's tables, which markdown cannot wrap). Acceptable: rewrapping them is churn outside the package.
+- **n-5, fixed.** The comment on the voice task's `select!` (`voice/task.rs:305-308`) names the second source of the
+  one-tick lag; the ADR-0014 amendment and plan §3.5 say the slack covers it.
+- **Work log, fixed.** The T4 window holds when the policy and the keep-alive start within 100 ms of the test's start,
+  which paused time guarantees.
+
+### New findings
+
+- **R-1 (nit) - the rewrap introduced two prose lines over 120 columns.** `docs/decisions/ADR-0014-librumble-bot.md:239`
+  (125 columns) and `docs/plans/WP-B04-librumble-l05-alignment.md:422` (184), both from `defd0d1` (the n-5 text);
+  `docs/WP-B04.md:41-42` also breaks after "fails every test that". Rendering is unaffected. Fix: rewrap the three
+  paragraphs to 120 columns.
+- **R-2 (nit) - the derivation of the 30 s bound overcounts.** `tests/conformance.rs:819-824` and the S-1 entry of
+  `docs/WP-B04.md` count "four ticks for the four echoes" from the moment the server answers UDP pings again, but the
+  caller has already waited for three echoes by then, so the return needs about two ticks (see S-1 above); the run
+  shows 10.6 s. The bound is safe, only looser than its reasoning says: a return slowed to three times its expected
+  time would still pass. Fix: correct the comment ("three of the four counts are made when the helper starts: one more
+  ping, one tick of lag, one tick of margin for the phase"), and optionally tighten the bound to four ticks (20 s).
+
+- **R-3 (nit) - the documented return time does not hold against Murmur after a break that lost voice.**
+  `README.md:198-199` ("It returns to UDP once four datagrams got through each way, 15 to 25 s after the path heals")
+  and the ADR-0014 amendment (line 242, "return: ... 15-25 s after the path heals") count from the heal. Against Murmur
+  1.5.939 the server answered no UDP ping for 18.5 s and 19.6 s after the heal in the two runs (most likely its crypt
+  resync: the UDP voice lost during the break moved the bot's encrypt nonce far past the server's; not traced in
+  Murmur), and the return came 30.2 s after the heal (below). The library behaves as designed; only the stated bound is
+  optimistic. Failure scenario: an operator who reads the README expects the bot back on UDP within 25 s of the network
+  healing and sees it tunnel for about 30 s. Fix: say in both places that the 15-25 s count from when the server
+  decrypts the bot's datagrams again, which against Murmur takes about 20 s more after a break that lost voice, as the
+  comment of `bot_returns_to_udp` already says.
+
+### Commands run
+
+All with `CARGO_BUILD_JOBS=2` and the shared target directory outside the tree, at `defd0d1`.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --check` | clean |
+| `cargo clippy -p mumble-bot -p mumble-bot-fake --all-targets -- -D warnings` | clean |
+| `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps` | clean |
+| `cargo test -p mumble-bot` | **627 passed, 39 ignored**, 0 failed (unit 427, the integration suites as before, doc tests 4) |
+| `cargo test -p mumble-bot-fake` | **186 passed** |
+| `an_echo_later_than_a_tick_still_counts_towards_the_return` 30 times; `voice::udp_tests` 10 times | 0 failures |
+| Mutant of n-3 on a scratch copy (own target directory, deleted) | killed by the late-echo test only |
+| `git diff d0220c0..defd0d1 -- Cargo.toml Cargo.lock crates/*/Cargo.toml` | empty |
+| `git diff d0220c0..defd0d1 -- crates/*/src` | two comments (`voice/mod.rs`, `voice/task.rs`) and test code; no `pub` item |
+
+### Conformance run against Murmur
+
+Run by the reviewer, following `README.md` "Conformance tests against Murmur": `dockerd` 29.9.3 started; image
+`docker.io/mumblevoip/mumble-server@sha256:2373aaf071dfcea95b0d45bc2ddf6c10318674a313a7e4816e826e9ba4bca942` (the
+server logs "Murmur 1.5.939"); a fresh container with its ports published on `127.0.0.1:64738` only, a throw-away
+`SuperUser` password generated for it and never written to the repository, `MUMBLE_CONFIG_REMEMBERCHANNEL=false`; no
+live server contacted. `conformance_setup` once ("conf-admin is in the admin group"), then one process:
+`cargo test -p mumble-bot --test conformance -- --ignored --exact udp_outage_beyond_the_grace_period_is_repaired
+udp_outage_below_the_grace_period_is_repaired --test-threads=1 --nocapture`. **2 passed** on the first attempt
+(96.8 s); no rerun was needed.
+
+| Outage | Heard at 2 s / at the end | Fallback after the break | UDP pongs back after the heal | `up_voice` rises after the pongs | Margin of the 30 s bound |
+| --- | --- | --- | --- | --- | --- |
+| 8 s | 10 / 10 | none, as asserted | 11.74 s (1 -> 4 samples) | not measured (no fallback) | - |
+| 35 s | 10 / 530 | about 24.6 s (520 frames, 10.4 s, tunnelled) | 19.63 s (1 -> 4 samples) | 10.56 s (10 -> 15 voice datagrams) | 19.4 s |
+
+The fallback came inside the documented 15-30 s (24.6 s here, 18.5 s in the first review's run). The return came
+30.2 s after the heal: Murmur's crypt resync (19.6 s, before which no UDP ping is answered) plus about two ticks, as
+derived above. That is outside the "15 to 25 s after the path heals" of the README and ADR-0014, which assume the server
+counts the bot's datagrams from the heal on (R-3). The 30 s bound of the helper left 19.4 s of margin.
+
+**Clean-up.** The container is stopped (removed by `--rm`), the image deleted, the password file shredded, the mutant's
+scratch copy and target directory deleted; `dockerd` left running. Free disk on `/`: 58 GB.
