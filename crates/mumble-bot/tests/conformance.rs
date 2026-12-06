@@ -710,9 +710,17 @@ async fn plays_to_the_listener(bot: &Bot, listener: &voice::Listener) {
 }
 
 /// The speaker's UDP path fails for `outage` while it plays, then heals. Afterwards the server answers the bot's UDP
-/// pings again, whichever transport the bot used meanwhile (a bot falls back to the tunnel after 15 seconds), and voice
-/// played afterwards reaches a listener: the encryption state of the datagrams that were lost has been repaired.
+/// pings again, whichever transport the bot used meanwhile (a bot falls back to the tunnel 15 to 30 seconds after the
+/// path breaks, by the official client's rule that librumble implements), and voice played afterwards reaches a
+/// listener: the encryption state of the datagrams that were lost has been repaired.
+///
+/// The outage is below 15 seconds (the bot stays on UDP) or from 35 seconds on (it has fallen back at least a few
+/// seconds before the outage ends); anything in between depends on the phase of the keep-alive and is refused.
 async fn udp_outage_is_repaired(backend: &MurmurBackend, outage: std::time::Duration) {
+    assert!(
+        outage < std::time::Duration::from_secs(15) || outage >= std::time::Duration::from_secs(35),
+        "an outage of {outage:?} may or may not end on the tunnel: use less than 15 s or at least 35 s"
+    );
     let relay = Arc::new(Relay::default());
     let connector = Arc::new(Relayed {
         inner: TcpTlsConnector::new(None, std::time::Duration::from_secs(10)),
@@ -766,13 +774,14 @@ async fn udp_outage_is_repaired(backend: &MurmurBackend, outage: std::time::Dura
     } else {
         assert!(
             end > during,
-            "after the grace period the bot tunnels its voice, and the server relays it"
+            "after the fallback the bot tunnels its voice, and the server relays it"
         );
     }
     relay.resume();
     let healed = start.elapsed();
     playback.stop();
     let _ = playback.finished().await;
+    let up_voice_at_heal = relay.up_voice.load(Ordering::Relaxed);
     let samples = bot.stats().udp_rtt.samples;
     let waited = std::time::Instant::now();
     for _ in 0..600 {
@@ -795,9 +804,49 @@ async fn udp_outage_is_repaired(backend: &MurmurBackend, outage: std::time::Dura
         "the server answers UDP pings again within 60 s"
     );
 
+    if outage >= std::time::Duration::from_secs(35) {
+        bot_returns_to_udp(&bot, &relay, up_voice_at_heal).await;
+    }
+
     plays_to_the_listener(&bot, &listener).await;
     assert_eq!(bot.stats().reconnects, 0, "the bot kept its connection");
     bot.shutdown().await;
+}
+
+/// Plays short bursts until the relay has forwarded UDP voice datagrams beyond `up_voice_at_heal`, which shows the bot
+/// back on UDP after a fallback, as the server's counters move again.
+///
+/// The bound follows librumble's return rule (`TransportPolicy`: at least four UDP pings and four echoes since the
+/// fallback, one keep-alive tick apart). When this helper starts, the caller has already waited for echoes: each echo
+/// is a ping the server decrypted and a reply the bot decrypted, so three of the four counts each way are made. The
+/// return then needs about one more ping plus one tick of lag, about two ticks (10 s) of the default 5 s keep-alive.
+/// The bound is six ticks, 30 s, deliberately loose: a ceiling for a run against Murmur, not a tight check. The tight
+/// timings are checked by the fake-server tests of `voice::udp_tests`. From the heal the whole return takes the
+/// server's resync (about 20 s observed, 60 s at most, bounded by the wait of the caller) plus this bound.
+async fn bot_returns_to_udp(bot: &Bot, relay: &Relay, up_voice_at_heal: u32) {
+    const TICK: std::time::Duration = std::time::Duration::from_secs(5);
+    let bound = TICK * 6;
+    let started = std::time::Instant::now();
+    while relay.up_voice.load(Ordering::Relaxed) <= up_voice_at_heal && started.elapsed() < bound {
+        let mut burst = bot
+            .play(
+                std::io::Cursor::new(voice::tone_pcm(10, 2, 8000.0)),
+                mumble_bot::voice::Gain::UNITY,
+            )
+            .await
+            .expect("burst starts");
+        let _ = burst.finished().await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let after = relay.up_voice.load(Ordering::Relaxed);
+    eprintln!(
+        "return to UDP: voice datagrams to the server {up_voice_at_heal} -> {after} within {:?} of the pongs",
+        started.elapsed()
+    );
+    assert!(
+        after > up_voice_at_heal,
+        "the bot is back on UDP within {bound:?} of the server answering UDP pings again"
+    );
 }
 
 #[tokio::test]
@@ -811,5 +860,6 @@ async fn udp_outage_below_the_grace_period_is_repaired() {
 #[ignore = "needs a Murmur server, see the module documentation; takes about a minute"]
 async fn udp_outage_beyond_the_grace_period_is_repaired() {
     let backend = MurmurBackend::from_env().await;
-    udp_outage_is_repaired(&backend, std::time::Duration::from_secs(22)).await;
+    // The fallback comes 15 to 30 s after the path breaks: 35 s leaves a few seconds on the tunnel.
+    udp_outage_is_repaired(&backend, std::time::Duration::from_secs(35)).await;
 }

@@ -98,15 +98,31 @@ pub enum AudioChannels {
 pub enum UdpMode {
     /// UDP from the start, with a fallback to the TCP tunnel when UDP fails (the default).
     ///
-    /// Like the official client, a connection starts on UDP, unless UDP was lost at the end of an earlier connection
-    /// of the same bot (remembered in memory only). Unlike it, the bot sends a UDP ping with every keep-alive, also
-    /// while on the tunnel, and decides on recent pongs instead of cumulative counters: voice falls back to the
-    /// tunnel at the first keep-alive tick (every `Timeouts::ping_interval`, 5 s by default) that finds no UDP pong
-    /// for more than 15 s, and returns to UDP after two consecutive pongs. Up to 15 s plus one tick (20 s by default)
-    /// of voice can be lost on a UDP path that is broken from the start or breaks mid-connection. A path whose round
-    /// trip is longer than the ping interval never recovers UDP, because a ping still unanswered at the next tick
-    /// resets the count of consecutive pongs; such a path is useless for voice anyway. A transport without a server
-    /// address (an in-memory connector) has no UDP path.
+    /// The rule is the official client's, as librumble implements it (`mumble_client::transport::TransportPolicy`,
+    /// ADR-0052):
+    ///
+    /// - A connection starts on UDP, unless the bot's in-memory mark says UDP never worked on an earlier connection
+    ///   (never persisted).
+    /// - The bot sends a UDP ping with every keep-alive, also while on the tunnel, and reads the counters at the
+    ///   keep-alive pongs: the server's count of the bot's datagrams that decrypted, and its own count of the server's.
+    /// - Voice falls back to the tunnel when a direction has not risen for more than 20 s, with at least four UDP pings
+    ///   attempted since. With the default ping interval (5 s) that is about 20 s into a path that is broken from the
+    ///   start, and 15 to 30 s after a path breaks mid-connection; that much voice can be lost.
+    /// - It returns to UDP once at least four datagrams got through each way since the fallback, 15 to 25 s after the
+    ///   server decrypts the bot's datagrams again. A server may take longer to resume after a break (Murmur 1.5.939
+    ///   answered no UDP ping for about 20 s after the heal in two runs, so there the return came about 30 s after the
+    ///   heal). A path whose round trip is longer than the ping interval still returns.
+    /// - A server is marked only when a direction never worked in a connection. A break after UDP worked both ways
+    ///   does not mark it, and a return clears the mark.
+    /// - A stall of the bot (a suspended machine, a stopped runtime) is not a loss. The thresholds do not scale with
+    ///   `Timeouts::ping_interval`; with no keep-alive tick there is no fallback.
+    ///
+    /// The bot sends no ping through the tunnel, as the official client does not. With a one-way loss (UDP works from
+    /// the bot to the server but not back) Murmur keeps sending voice to the dead UDP path until the bot sends a
+    /// tunnelled message: a bot that plays moves its incoming voice to TCP with its first frame, but a bot that only
+    /// listens ([`VoiceReceive::Raw`] and no playback) receives nothing until it does.
+    ///
+    /// A transport without a server address (an in-memory connector) has no UDP path.
     #[default]
     Auto,
     /// Always the TCP tunnel: no UDP socket and no UDP ping.

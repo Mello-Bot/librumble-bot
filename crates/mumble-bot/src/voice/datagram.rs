@@ -1,7 +1,7 @@
 //! The datagram path of voice: a connected UDP socket, or an in-memory pair in tests.
 //!
 //! The policy tests of the voice task run on the in-memory pair under paused time. With a real socket the clock
-//! would auto-advance while the task waits for I/O, and the 15 s rules could not be driven deterministically.
+//! would auto-advance while the task waits for I/O, and the 20 s rules could not be driven deterministically.
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -110,6 +110,7 @@ pub(super) mod memory {
     pub(in crate::voice) struct Link {
         cut: Arc<AtomicBool>,
         recv_errors: Arc<AtomicU32>,
+        send_errors: Arc<AtomicU32>,
     }
 
     impl Link {
@@ -127,6 +128,12 @@ pub(super) mod memory {
         /// Makes the next `count` receives on the task's end fail, each losing the datagram that woke it.
         pub(in crate::voice) fn fail_recvs(&self, count: u32) {
             self.recv_errors.store(count, Ordering::Relaxed);
+        }
+
+        /// Makes the next `count` sends from the task's end fail with an error, as a socket does when its route
+        /// vanished (`u32::MAX` for as long as a test lasts). The datagram is not delivered.
+        pub(in crate::voice) fn fail_sends(&self, count: u32) {
+            self.send_errors.store(count, Ordering::Relaxed);
         }
 
         /// The failures of [`Self::fail_recvs`] that have not happened yet.
@@ -148,6 +155,12 @@ pub(super) mod memory {
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1))
                 .is_ok()
         }
+
+        fn take_send_error(&self) -> bool {
+            self.send_errors
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1))
+                .is_ok()
+        }
     }
 
     /// The voice task's end.
@@ -160,6 +173,9 @@ pub(super) mod memory {
 
     impl MemoryEnd {
         pub(super) fn try_send(&self, datagram: &[u8]) -> io::Result<()> {
+            if self.link.take_send_error() {
+                return Err(io::Error::from(io::ErrorKind::NetworkUnreachable));
+            }
             send(&self.tx, &self.link, datagram)
         }
 

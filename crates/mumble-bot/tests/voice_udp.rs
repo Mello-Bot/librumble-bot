@@ -14,14 +14,14 @@ use std::time::Duration;
 
 use mumble_bot::config::{BotConfig, Timeouts, UdpMode, VoiceConfig};
 use mumble_bot::voice::Gain;
-use mumble_bot_fake::FakeServer;
+use mumble_bot_fake::{FakeServer, Script};
 use mumble_client::message::Message;
 use mumble_client::mumble_proto::udp::{Audio, Ping};
 use mumble_client::udp::{self, UdpMessage};
 use mumble_client::voice_crypto::VoiceCryptState;
 use scenarios::{Backend, FakeBackend, Role};
 use tokio::net::UdpSocket;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 /// Real time a test waits for something that must happen.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -274,4 +274,62 @@ async fn raw_receive_over_a_real_udp_socket() {
     .await;
     assert_eq!(receiver.bot.stats().voice_packets_dropped, 0);
     timeout(LIMIT, receiver.bot.shutdown()).await.unwrap();
+}
+
+/// UDP is blocked from the start: the bot's datagrams go to a socket nobody reads and nothing comes back, while the
+/// TCP connection works. The actor hands the keep-alive pongs, with the server's count of datagrams (none), to the
+/// voice task, which falls back to the tunnel at the 20 s pong, and the bot sends no tunnelled ping.
+///
+/// A pong that arrives exactly 20 s after the start is not "more than 20 s", so the test delays the pong of the 20 s
+/// keep-alive ping by a scripted pause of the server: the answer comes at about 20.1 s, the first pong that counts.
+#[tokio::test(start_paused = true)]
+async fn udp_blocked_from_the_start_falls_back_through_the_actor() {
+    let backend = FakeBackend::new();
+    let blocked = UdpServer::bind().await;
+    backend.connector.set_udp_peer(Some(blocked.addr()));
+    let speaker = backend.bot_with("udp-blocked", |config| config).await;
+    let conn = speaker.conn.unwrap();
+    let start = Instant::now();
+    let tunnelled = || {
+        backend
+            .server
+            .received_messages(conn)
+            .iter()
+            .filter(|message| matches!(message, Message::UdpTunnel(_)))
+            .count()
+    };
+
+    // Before the 20 s pong voice goes over UDP, where nothing arrives: the fake sees no tunnelled frame.
+    sleep_until(start + Duration::from_secs(19)).await;
+    speaker.bot.play(pcm(1), Gain::UNITY).await.unwrap().finished().await;
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(tunnelled(), 0, "still on UDP at 19 s");
+
+    // The server holds the 20 s keep-alive ping for 200 ms, and the model answers it afterwards.
+    sleep_until(start + Duration::from_millis(19_900)).await;
+    backend
+        .server
+        .script(conn, Script::new().sleep(Duration::from_millis(200)))
+        .unwrap();
+    sleep_until(start + Duration::from_millis(20_500)).await;
+    speaker.bot.play(pcm(1), Gain::UNITY).await.unwrap().finished().await;
+    until("tunnelled audio after the 20 s pong", || tunnelled() == 2).await;
+
+    // Voice stays on the tunnel, and nothing but audio ever goes through it.
+    sleep_until(start + Duration::from_secs(45)).await;
+    let packets: Vec<_> = backend
+        .server
+        .received_messages(conn)
+        .into_iter()
+        .filter_map(|message| match message {
+            Message::UdpTunnel(payload) => Some(udp::decode(&payload).unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(packets.len(), 2, "the frame and its terminator");
+    assert!(
+        packets.iter().all(|packet| matches!(packet, UdpMessage::Audio(_))),
+        "no tunnelled ping: {packets:?}"
+    );
+    timeout(LIMIT, speaker.bot.shutdown()).await.unwrap();
 }

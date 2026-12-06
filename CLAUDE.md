@@ -21,8 +21,8 @@ and tags.
 Design and task list: `docs/plans/WP-B01-librumble-bot.md` (with its reviews) and `docs/decisions/ADR-0014-librumble-bot.md`,
 moved here from the `near` repository on 2026-12-05. Plans and decisions about this library live in this repository;
 `near` may ask for library work, but the library's decisions are recorded here. WP-B02 was planned in section 9 of
-`near/docs/plans/WP-N11-mumble.md` before that rule. The work logs are `docs/WP-B01.md`, `docs/WP-B02.md` and
-`docs/WP-B03.md`; the register of open items is `docs/FOLLOW-UPS.md`.
+`near/docs/plans/WP-N11-mumble.md` before that rule. The work logs are `docs/WP-B01.md`, `docs/WP-B02.md`,
+`docs/WP-B03.md` and `docs/WP-B04.md`; the register of open items is `docs/FOLLOW-UPS.md`.
 
 ## Commands
 

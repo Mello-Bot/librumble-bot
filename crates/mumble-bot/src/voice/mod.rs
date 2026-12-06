@@ -7,8 +7,9 @@
 //! producer).
 //!
 //! Voice goes over UDP, encrypted, while UDP works, and through the plaintext TCP tunnel otherwise; librumble encodes
-//! a tunnel packet without encryption because TCP is already inside TLS. `udp::UdpPolicy` chooses the transport
-//! from UDP pings and pongs (see that module), `datagram::DatagramPath` is the socket behind it.
+//! a tunnel packet without encryption because TCP is already inside TLS. librumble's `TransportPolicy` chooses the
+//! transport from the counters of the server's keep-alive pongs (see `task`), `udp::PingClock` numbers the UDP pings
+//! and `datagram::DatagramPath` is the socket behind them.
 //!
 //! With raw receive on, the audio of other users, from UDP datagrams (decrypted) and from the tunnel (plaintext),
 //! goes to the consumer as [`VoicePacket`]s; see `receive`.
@@ -128,8 +129,11 @@ pub(crate) enum VoiceCommand {
     Bandwidth(u32),
     /// A `CryptSetup` the server sent after the handshake.
     CryptSetup(Box<CryptSetup>),
-    /// The keep-alive clock of the actor ticked: the voice task sends a UDP ping and applies the loss rule.
+    /// The keep-alive clock of the actor ticked: the voice task sends a UDP ping.
     PingTick,
+    /// The pong of a keep-alive ping arrived with the server's count of the bot's datagrams that decrypted (absent:
+    /// 0): the voice task applies the transport rule.
+    TcpPong { remote_good: u32 },
     /// End the playback with [`PlaybackEnd::Shutdown`] (after a terminator), acknowledge, and stop.
     Close { done: oneshot::Sender<()> },
 }

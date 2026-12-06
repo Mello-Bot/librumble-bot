@@ -209,13 +209,17 @@ impl Live {
             // Counted already: a ping the full lane cannot take still counts, a writer that does not drain is as
             // dead as a server that does not answer.
             Tick::Ping => {
+                // The voice task pings over UDP with the same clock. Its UDP ping is asked for before the TCP ping of
+                // the tick, as the official client sends it (`ServerHandler::sendPingInternal`) and as librumble's
+                // `TransportPolicy` documents, so the server has usually counted it when it answers the TCP ping. The
+                // two channels are independent: the order only makes the usual case likely, and the rule tolerates a
+                // tick of lag.
+                self.voice.notify(VoiceCommand::PingTick);
                 let timestamp = self.next_ping_id();
                 match self.control.try_send(WriterJob::Ping { timestamp }) {
                     Ok(()) => self.fifo.push(InFlight::keepalive(timestamp, Instant::now())),
                     Err(error) => debug!(%error, "keep-alive ping not queued"),
                 }
-                // The voice task pings over UDP with the same clock and applies its loss rule.
-                self.voice.notify(VoiceCommand::PingTick);
                 Flow::Continue
             }
         }
@@ -360,7 +364,7 @@ impl Actor {
     /// state exactly after its own window, never after messages of the next one.
     fn handle_inbound(&mut self, live: &mut Live, first: Inbound) -> Flow {
         let mut events = Vec::new();
-        let mut pong = None;
+        let mut pong: Option<(Option<u64>, Option<u32>)> = None;
         let mut end = None;
         let mut error = None;
         let mut item = Some(first);
@@ -372,7 +376,7 @@ impl Actor {
                     drop(permit);
                     count += 1;
                     if let Message::Ping(ping) = *message {
-                        pong = Some(ping.timestamp);
+                        pong = Some((ping.timestamp, ping.good));
                         break;
                     }
                     forward_to_voice(live, &message, &self.stats);
@@ -410,8 +414,8 @@ impl Actor {
         if let Some(reason) = error.or(end) {
             return Flow::Teardown(reason);
         }
-        if let Some(timestamp) = pong
-            && let Some(reason) = self.on_pong(live, timestamp)
+        if let Some((timestamp, good)) = pong
+            && let Some(reason) = self.on_pong(live, timestamp, good)
         {
             return Flow::Teardown(reason);
         }
@@ -434,7 +438,11 @@ impl Actor {
     }
 
     /// Closes the window a pong ends. Returns the reason to tear down when the server answers out of order.
-    fn on_pong(&mut self, live: &mut Live, timestamp: Option<u64>) -> Option<DisconnectReason> {
+    ///
+    /// The pong of a keep-alive ping goes on to the voice task with the server's `good` count (absent: 0), where the
+    /// transport rule reads it. The pongs of command barriers do not: the rule evaluates at the keep-alive's own
+    /// pace, and a burst of barrier pongs would fill the voice task's command channel up to its control reserve.
+    fn on_pong(&mut self, live: &mut Live, timestamp: Option<u64>, good: Option<u32>) -> Option<DisconnectReason> {
         // Any pong proves that the server is alive, whether or not a window is waiting for it.
         live.keepalive.on_pong();
         let Some(timestamp) = timestamp else {
@@ -448,6 +456,11 @@ impl Actor {
                 }
                 self.rtt.push(closed.rtt.as_secs_f64() * 1000.0);
                 self.stats.set_tcp_rtt(&self.rtt);
+                if closed.is_keepalive() {
+                    live.voice.notify(VoiceCommand::TcpPong {
+                        remote_good: good.unwrap_or(0),
+                    });
+                }
                 closed.finish(&self.state);
                 None
             }
@@ -619,6 +632,7 @@ mod tests {
     use super::*;
     use crate::bot::ConnectionStatus;
     use crate::budget::ConnectionBudget;
+    use crate::command::CommandKind;
     use crate::config::{BotConfig, ServerAddress};
     use crate::connect::{ConnectError, Connector, Transport};
     use crate::state::ServerState;
@@ -691,5 +705,135 @@ mod tests {
         let start = Instant::now();
         actor.teardown(Box::new(live), DisconnectReason::Shutdown).await;
         assert_eq!(start.elapsed(), drain, "one deadline for both steps");
+    }
+
+    /// The actor, `Live` with a running-voice link whose commands the test reads, and the writer's end of the
+    /// control lane. Nothing runs: the test drives the actor's methods.
+    fn rig() -> (Actor, Live, mpsc::Receiver<VoiceCommand>, mpsc::Receiver<WriterJob>) {
+        let config = Arc::new(BotConfig::new("mumble.example.org", 64738, "alice").with_rate_limit(
+            crate::config::RateLimitConfig {
+                enabled: false,
+                ..crate::config::RateLimitConfig::default()
+            },
+        ));
+        let (_request_tx, requests) = mpsc::channel(1);
+        let (status, _) = watch::channel(ConnectionStatus::Stopped);
+        let (state, _) = watch::channel(Arc::new(ServerState::disconnected(0)));
+        let (events, _) = tokio::sync::broadcast::channel(4);
+        let actor = Actor::new(super::super::Args {
+            config: Arc::clone(&config),
+            connector: Arc::new(NeverConnects),
+            requests,
+            status,
+            state,
+            events,
+            stats: Arc::new(StatsAtomics::default()),
+            voice_packets: None,
+            first: None,
+        });
+        let (control, writer) = mpsc::channel(64);
+        let mut live = Live::detached(&config, SessionId(1), control);
+        let (commands, command_rx) = mpsc::channel(16);
+        let (_to_actor, from_task) = mpsc::channel(16);
+        live.voice = VoiceLink::Running {
+            commands,
+            from_task,
+            tunnel: None,
+            sink: None,
+        };
+        (actor, live, command_rx, writer)
+    }
+
+    /// Delivers a pong of `timestamp` carrying `good` the way the reader does.
+    async fn pong(actor: &mut Actor, live: &mut Live, timestamp: u64, good: Option<u32>) -> Flow {
+        let ping = mumble_client::mumble_proto::tcp::Ping {
+            timestamp: Some(timestamp),
+            good,
+            ..Default::default()
+        };
+        let permit = ByteBudget::new(16).acquire(1).await;
+        actor.handle_inbound(
+            live,
+            Inbound::Message {
+                message: Box::new(Message::Ping(ping)),
+                permit,
+            },
+        )
+    }
+
+    fn keepalive_timestamp(writer: &mut mpsc::Receiver<WriterJob>) -> u64 {
+        match writer.try_recv().expect("a keep-alive ping was queued") {
+            WriterJob::Ping { timestamp } => timestamp,
+            _ => panic!("not a ping"),
+        }
+    }
+
+    /// The pong of a keep-alive ping reaches the voice task after the tick's `PingTick`, with the server's count
+    /// (absent: 0).
+    #[tokio::test]
+    async fn a_keepalive_pong_hands_the_servers_count_to_the_voice_task() {
+        let (mut actor, mut live, mut voice, mut writer) = rig();
+        for (good, expected) in [(Some(7), 7), (None, 0)] {
+            assert!(matches!(live.keepalive_tick(Tick::Ping), Flow::Continue));
+            let timestamp = keepalive_timestamp(&mut writer);
+            assert!(matches!(voice.try_recv(), Ok(VoiceCommand::PingTick)));
+            assert!(voice.try_recv().is_err(), "nothing before the pong");
+            assert!(matches!(
+                pong(&mut actor, &mut live, timestamp, good).await,
+                Flow::Continue
+            ));
+            match voice.try_recv() {
+                Ok(VoiceCommand::TcpPong { remote_good }) => assert_eq!(remote_good, expected),
+                other => panic!("expected the pong for {good:?}, got {other:?}"),
+            }
+            assert!(voice.try_recv().is_err(), "one command per pong");
+        }
+    }
+
+    /// The pong of a command's barrier closes its window and goes no further: the transport rule evaluates at the
+    /// keep-alive's own pace.
+    #[tokio::test]
+    async fn a_barrier_pong_is_not_handed_to_the_voice_task() {
+        let (mut actor, mut live, mut voice, mut writer) = rig();
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        actor.accept(&mut live, CommandKind::SetSelfMute(true), reply);
+        actor.dispatch(&mut live);
+        let WriterJob::Command { barrier, .. } = writer.try_recv().expect("the command was written") else {
+            panic!("not a command");
+        };
+        assert!(matches!(
+            pong(&mut actor, &mut live, barrier, Some(9)).await,
+            Flow::Continue
+        ));
+        assert!(answer.try_recv().is_ok(), "the barrier's window was closed");
+        assert!(voice.try_recv().is_err(), "a barrier pong is not a keep-alive pong");
+    }
+
+    /// Thirty-two barrier pongs while the voice task does not run leave the command channel with room: a play
+    /// request still reaches it. Handing every pong over would fill the channel up to its control reserve, and
+    /// `play` would answer `NotConnected`.
+    #[tokio::test]
+    async fn a_burst_of_barrier_pongs_does_not_crowd_out_a_play() {
+        let (mut actor, mut live, mut voice, mut writer) = rig();
+        let mut answers = Vec::new();
+        for index in 0..32 {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            actor.accept(&mut live, CommandKind::SetSelfMute(index % 2 == 0), reply);
+            actor.dispatch(&mut live);
+            let WriterJob::Command { barrier, .. } = writer.try_recv().expect("the command was written") else {
+                panic!("not a command");
+            };
+            pong(&mut actor, &mut live, barrier, Some(1)).await;
+            answers.push(answer);
+        }
+        assert!(answers.iter_mut().all(|answer| answer.try_recv().is_ok()));
+        let (reply, mut played) = tokio::sync::oneshot::channel();
+        live.voice.play(voice::PlayRequest {
+            source: Box::new(std::io::Cursor::new(Vec::new())),
+            gain: voice::Gain::UNITY,
+            reply,
+        });
+        assert!(matches!(voice.try_recv(), Ok(VoiceCommand::Play(_))));
+        assert!(played.try_recv().is_err(), "the request was queued, not refused");
     }
 }

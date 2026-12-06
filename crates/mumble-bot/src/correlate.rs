@@ -82,6 +82,11 @@ pub(crate) struct Closed {
 }
 
 impl Closed {
+    /// Whether the closed entry was a keep-alive ping: no command waits for it.
+    pub(crate) fn is_keepalive(&self) -> bool {
+        self.command.is_none()
+    }
+
     /// Answers the command of the window, if there is one, from the state as of the pong. The state must already
     /// include every message of the window and none after it.
     pub(crate) fn finish(self, state: &StateMut) {
