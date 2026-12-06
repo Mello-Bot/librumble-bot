@@ -313,7 +313,7 @@ impl Rig {
     }
 
     /// Where voice goes now: plays one 20 ms frame and says whether it reached the tunnel or went to UDP (where a
-    /// cut link loses it, which costs the server's crypt state one nonce at most).
+    /// cut link loses it, which costs the server's crypt state two nonces at most: the frame and its terminator).
     async fn probe_route(&mut self) -> VoiceTransport {
         let before = self.tunnel_numbers().len();
         let mut playback = self.play(1).await;
@@ -523,6 +523,7 @@ async fn mid_connection_break_falls_back_and_recovers_when_the_pong_comes_first(
         tunnel,
         "and the tunnel carried nothing more"
     );
+    assert_eq!(rig.server.failures, 0);
     rig.shutdown().await;
 }
 
@@ -633,13 +634,49 @@ async fn a_lossy_path_returns_once_four_echoes_arrived() {
     rig.server.answer();
     rig.settle().await;
     // From here on every other ping is answered; the server counts all of them. A path that loses pongs does not
-    // flap, and one whose round trip exceeds a tick still returns.
+    // flap.
     for seconds in [5, 10, 15, 20, 25] {
         rig.tick_at(seconds, seconds % 10 == 0).await;
         assert!(rig.broken(), "fewer than four echoes at {seconds} s");
     }
     rig.tick_at(30, true).await;
     assert!(!rig.broken(), "the fourth echo at 30 s");
+    rig.shutdown().await;
+}
+
+/// A path whose round trip exceeds a tick: each ping is answered only after the next tick's TCP pong, so every echo
+/// reaches the bot a full tick late. The echoes count all the same, one pong later each: the start ping's echo and
+/// the echoes of the pings of 5, 10 and 15 s make four at the 25 s pong (in time they make four at 15 s).
+#[tokio::test(start_paused = true)]
+async fn an_echo_later_than_a_tick_still_counts_towards_the_return() {
+    let mut rig = rig(true, 72_000);
+    rig.settle().await;
+    rig.server.answer();
+    rig.settle().await;
+    let mut held: Vec<u64> = Vec::new();
+    for seconds in [5, 10, 15, 20] {
+        rig.ping_tick_at(seconds).await;
+        let sent: Vec<u64> = rig
+            .server
+            .collect()
+            .into_iter()
+            .filter_map(|message| match message {
+                UdpMessage::Ping(ping) => Some(ping.timestamp),
+                UdpMessage::Audio(_) => None,
+            })
+            .collect();
+        rig.settle().await;
+        rig.tcp_pong().await;
+        for stamp in std::mem::replace(&mut held, sent) {
+            rig.server.pong(stamp);
+        }
+        rig.settle().await;
+        assert!(rig.broken(), "fewer than four echoes at {seconds} s");
+    }
+    rig.ping_tick_at(25).await;
+    rig.settle().await;
+    rig.tcp_pong().await;
+    assert!(!rig.broken(), "four echoes, each one tick late, at 25 s");
     rig.shutdown().await;
 }
 
