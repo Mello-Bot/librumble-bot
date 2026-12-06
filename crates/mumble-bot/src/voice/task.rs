@@ -341,6 +341,8 @@ impl VoiceTask {
             }
             VoiceCommand::CryptSetup(message) => self.crypt_setup(&message),
             VoiceCommand::PingTick => self.ping_tick(),
+            // The transport rule reads the count from WP-B04's T3 on.
+            VoiceCommand::TcpPong { remote_good: _ } => {}
             VoiceCommand::Close { done } => {
                 self.close();
                 // The actor may have stopped waiting.

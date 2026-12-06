@@ -130,6 +130,15 @@ pub(crate) enum VoiceCommand {
     CryptSetup(Box<CryptSetup>),
     /// The keep-alive clock of the actor ticked: the voice task sends a UDP ping and applies the loss rule.
     PingTick,
+    /// The pong of a keep-alive ping arrived with the server's count of the bot's datagrams that decrypted (absent:
+    /// 0): the voice task applies the transport rule.
+    TcpPong {
+        #[cfg_attr(
+            not(test),
+            expect(dead_code, reason = "read by the transport rule of the voice task")
+        )]
+        remote_good: u32,
+    },
     /// End the playback with [`PlaybackEnd::Shutdown`] (after a terminator), acknowledge, and stop.
     Close { done: oneshot::Sender<()> },
 }
