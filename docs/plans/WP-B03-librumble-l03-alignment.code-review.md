@@ -314,3 +314,101 @@ Rewrap at 120 when r-1 is fixed.
 ### Owner decisions
 
 None. The Murmur conformance run of plan §5.4 stays the owner's gate before the merge.
+
+## Re-check of r-1 and r-2 (2026-12-06)
+
+- **r-1, closed** (`56c2803`). The `ReconnectPolicy` doc (`config.rs:170-174`) states the drawn delay
+  (`[d/2, d]` with `d = min(initial_delay × 2ⁿ, max_delay)`, as `backoff.rs` computes it), that a delay of 30 years or
+  more is waited as about 30 years, that `max_delay = Duration::MAX` therefore means in practice no further attempt
+  until shutdown, and that `reset_after = Duration::MAX` never resets the delays. It now agrees with the `retry_at` and
+  `ConnectionBudget::new` docs. `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps` and `cargo fmt --check` are clean.
+- **r-2, closed** (`61a38c5`). The work log and plan §14 are rewrapped at 120 columns; no added line of the range is
+  longer (the one line awk counts at 122 is the `ReconnectPolicy` doc line, 120 characters with two multi-byte ones).
+  Wording only, no other change.
+
+No finding remains open from this review.
+
+## Conformance run against Murmur (2026-12-06)
+
+Run once, by the reviewer, at `61a38c5` (the code under test is that of `396ac89`; the two later commits change docs
+only), following `README.md` "Conformance tests against Murmur" and `CLAUDE.md`.
+`CARGO_TARGET_DIR=/home/user/librumble-bot-target`, `CARGO_BUILD_JOBS=2`.
+
+**Setup.** `dockerd` 29.9.2 started in the background (log under the reviewer's scratchpad). Image
+`docker.io/mumblevoip/mumble-server@sha256:2373aaf071dfcea95b0d45bc2ddf6c10318674a313a7e4816e826e9ba4bca942`, the
+digest the README pins (label `org.opencontainers.image.version` = `v1.5.939`; the server logs "Murmur 1.5.939"),
+pulled through the proxy. A disposable container `mumble-bot-conformance`, ports published on `127.0.0.1:64738` (TCP
+and UDP) only, a throw-away `SuperUser` password generated per container and never written to the repository,
+`MUMBLE_CONFIG_REMEMBERCHANNEL=false`. No live server was contacted. `conformance_setup` ran once per fresh container
+and ended with "conf-admin is in the admin group".
+
+**Process 1** (fresh container): `cargo test -p mumble-bot --test conformance -- --ignored --test-threads=1 --skip
+reconnect_storm_without_a_budget_is_banned`, 08:08:26Z to 08:33:02Z. **38 passed, 0 failed**, libtest time 1475.95 s.
+Transcripts checked against the committed ones (no `MUMBLE_BOT_RECORD`); the working tree is unchanged afterwards.
+
+**Process 2** (the container stopped, which removed it, and a fresh one started; `conformance_setup` again):
+`… --ignored --test-threads=1 --exact reconnect_storm_without_a_budget_is_banned`, 08:33:17Z to 08:34:17Z. **1 passed**
+(60.06 s): without a budget the storm is banned, so the budgeted storm of process 1 proves something.
+
+Durations are wall-clock seconds between consecutive results (the time a test spent waiting for the process-wide
+connection budget, 8 attempts per 130 s, falls on the test that waited, hence the ~126 s entries):
+
+| Test | Result | s |
+| --- | --- | --- |
+| `ban_applied` | ok | 1 |
+| `channel_description_applied` | ok | 0 |
+| `channel_edits_denied_without_permission` | ok | 1 |
+| `channel_ids_follow_the_highest_stored_id` | ok | 131 |
+| `channel_max_users_applied` | ok | 0 |
+| `create_channel_applied` | ok | 1 |
+| `create_channel_denied_without_permission` | ok | 0 |
+| `create_channel_with_a_taken_name_is_denied` | ok | 1 |
+| `handshake_burst` | ok | 126 |
+| `invalid_utf8_text_does_not_disconnect` | ok | 2 |
+| `join_channel_moves_the_bot` | ok | 1 |
+| `kick_and_ban_denied_without_permission` | ok | 1 |
+| `kick_applied` | ok | 126 |
+| `move_channel_applied` | ok | 2 |
+| `move_user_already_there_is_no_effect` | ok | 1 |
+| `move_user_applied` | ok | 1 |
+| `move_user_denied_without_permission` | ok | 1 |
+| `mute_and_deaf_applied` | ok | 127 |
+| `mute_and_deaf_denied_without_permission` | ok | 1 |
+| `own_comment_applied` | ok | 0 |
+| `raw_receive_over_the_tunnel` | ok | 1 |
+| `raw_receive_over_udp` | ok | 131 |
+| `reconnect_storm_respects_attempt_budget` | ok | 384 |
+| `remove_channel_cascades_and_moves_users` | ok | 7 |
+| `rename_channel_applied` | ok | 0 |
+| `rename_to_same_name_is_denied_channel_name` | ok | 1 |
+| `self_mute_and_deaf_applied` | ok | 0 |
+| `stopped_playback_ends_with_a_terminator` | ok | 123 |
+| `temporary_channel_create_moves_the_creator_in` | ok | 5 |
+| `text_burst_of_20_all_delivered` | ok | 17 |
+| `text_to_a_user_is_received` | ok | 1 |
+| `text_to_channels_reaches_their_users` | ok | 112 |
+| `texts_refused_locally` | ok | 1 |
+| `tunnel_voice_is_relayed` | ok | 16 |
+| `udp_outage_below_the_grace_period_is_repaired` | ok | 26 |
+| `udp_outage_beyond_the_grace_period_is_repaired` | ok | 121 |
+| `udp_voice_is_relayed` | ok | 5 |
+| `user_comment_is_read_inline_fetched_and_empty` | ok | 1 |
+| `reconnect_storm_without_a_budget_is_banned` (process 2, alone) | ok | 60 |
+
+**What it proves for WP-B03.** Every test dials through librumble's `connect_address` (TCP, `TCP_NODELAY`, TLS under
+one window) and runs the handshake through `Connection::establish`; `handshake_burst` stresses the latter.
+`reconnect_storm_respects_attempt_budget` passed with no refusal: the budget slot dated by the library's hook keeps a
+storm below Murmur's autoban, and the control shows the same storm without a budget is banned. The voice tests
+(`udp_voice_is_relayed`, `tunnel_voice_is_relayed`, `raw_receive_over_udp`, `raw_receive_over_the_tunnel`,
+`stopped_playback_ends_with_a_terminator`, both `udp_outage_*` repairs) exercise T5b's `encode_audio_frame_into`,
+`encode_ping_into`, `decode_packet_raw_ref`, `decode_tunnel_packet_raw_ref` and `deliver_ref` against a real Murmur:
+this is also the bot-level real-Murmur check WP-L04 lacked. The keep-alive runs in every connected test without a
+liveness teardown; a full keep-alive teardown against Murmur is not in the suite (plan §5.4).
+
+**Flakiness.** None seen: one attempt, every test passed the first time, no retry or rerun. Not run: the record mode,
+the live check, librumble's `l03_check`.
+
+**Clean-up.** The container is removed, the pulled image deleted (LESSONS: temporary images go), the throw-away
+password file deleted; `dockerd` left running. Free disk afterwards: 8.6 GB.
+
+**Verdict.** The conformance gate of plan §5.4 is met. With r-1 and r-2 closed, WP-B03 is ready for its pull request.
