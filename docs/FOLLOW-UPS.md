@@ -12,11 +12,36 @@ A row that is closed moves to "Closed" at the end with what closed it.
 
 | Id | Item | Source | Status |
 | --- | --- | --- | --- |
-| F-B03-2 | The actor's `select!` is unbiased, so a pong and the fifth keep-alive tick ready in the same poll can be handled in either order. The window is one poll at the 25th second of silence; a look at the arm order of the actor loop is its own package | `docs/plans/WP-B03-librumble-l03-alignment.md` §3.4, §11 | open |
+| F-B03-2 | The actor's `select!` is unbiased, so a pong and the fifth keep-alive tick ready in the same poll can be handled in either order. The window is one poll at the 25th second of silence; a look at the arm order of the actor loop is its own package | `docs/plans/WP-B03-librumble-l03-alignment.md` §3.4, §11; review 2026-12-11 B2 | open (wave 1, WP-B05) |
 | F-B03-4 | librumble work package for a configurable closed set of TLS key-exchange groups (and provider), with `default-features = false` on `rustls` and `tokio-rustls`; done by the rumble session with the owner's go; then the bot's additive API and near's configuration value | WP-B03 plan §7, B03-4 A | upstream |
 | F-B03-7 | Residual R-3 of librumble WP-L04: the `Bytes` each delivered raw packet owns. Zero needs a public API change (a pooled buffer returned by the consumer, or a `recv_into`); carving packets out of a block keeps the API but trades memory retention. To be asked when a consumer of raw receive needs it; near has none | WP-B03 plan §3.10 | owner |
 | F-B04-1 | The transport state (UDP, tunnel, remembered-broken) is internal: `BotStats` and `Event` do not expose it. An additive `BotStats` field or `Event` variant when a consumer needs it | WP-B04 plan §3.10, §11 | watch |
 | F-B04-2 | A bot with `VoiceReceive::Raw` that never plays receives no raw packets during a fallback caused by one-way (server-to-client) UDP loss: the official client's limitation, kept because the bot sends no tunnelled ping (P-1, ADR-0052 D-10 as amended). The remedy exists in librumble (`PingPlan::tunnel`); reopen only if a consumer needs listen-only reception on such networks. near is not affected | WP-B04 plan §3.6, §11 | watch |
+| F-R1-M1 | A `UserState` or a `links_add` can name a channel that does not exist: a dangling id (WP-B01 final review m-5, deferred and never registered). near drops such a user from `channels_info`. Only the bot's fix is in wave 1; the shared model is A1 | docs/reviews/2026-12-11-rust-review.md M1; WP-B01 m-5 | open (wave 1, WP-B05) |
+| F-R1-M2 | `try_addresses` copies librumble's address loop but moves to the next address after a TLS error, so a dual-stack host spends twice the anti-ban budget | docs/reviews/2026-12-11-rust-review.md M2 | open (wave 1, WP-B05) |
+| F-R1-M3 | `Display` of `Denial`, `NotApplied` and `ConnectError::Rejected` is built on `Debug`; the text reaches the MPS plugins through near, so the change is announced by near | docs/reviews/2026-12-11-rust-review.md M3 | open (wave 1, WP-B05) |
+| F-R1-M4 | The public API exposes `mumble-client` types (`LimitExceeded`, `ServerTextLimits`, `FrameLimit`) | docs/reviews/2026-12-11-rust-review.md M4 | open (wave 2, breaking) |
+| F-R1-M5 | Every event batch clones the whole user and channel maps (O(n), defaults up to 65 536 each) | docs/reviews/2026-12-11-rust-review.md M5 | owner (not in either wave) |
+| F-R1-M6 | The fake server reads through unbounded channels (WP-B01 final review m-9, never registered), so no test can check write back-pressure | docs/reviews/2026-12-11-rust-review.md M6; WP-B01 m-9 | open (wave 1, WP-B05) |
+| F-R1-B1 | `set_bandwidth` answers `Ok(())` when the voice task does not receive the command | docs/reviews/2026-12-11-rust-review.md B1 | open (wave 1, WP-B05) |
+| F-R1-B3 | The connect task is orphaned if the actor panics | docs/reviews/2026-12-11-rust-review.md B3 | open (wave 1, WP-B05) |
+| F-R1-B4 | String errors that lose their cause (`DisconnectReason::Protocol(String)` and others) | docs/reviews/2026-12-11-rust-review.md B4 | open (wave 2, breaking) |
+| F-R1-B5 | The on-disk blob cache has no size limit (WP-B01 plan §901) and the budget map is never pruned | docs/reviews/2026-12-11-rust-review.md B5 | open (wave 1, WP-B05) |
+| F-R1-B6 | `UserField::ALL`/`ChannelField::ALL` are fixed-length arrays over `#[non_exhaustive]` enums | docs/reviews/2026-12-11-rust-review.md B6 | open (wave 2, breaking) |
+| F-R1-B7 | `Outcome`, `TextOutcome` and `Denial` are not `#[non_exhaustive]` | docs/reviews/2026-12-11-rust-review.md B7 | open (wave 2, breaking) |
+| F-R1-B8 | Positional `bool` and `Option<String>` parameters in the public API | docs/reviews/2026-12-11-rust-review.md B8 | open (wave 2, breaking) |
+| F-R1-B9 | Avoidable copies of textures and texts; B10 outcome statistics counted in the handle; B11 stale docs on where the plan and ADR live; B12 timeless comments | docs/reviews/2026-12-11-rust-review.md B9-B12 | open |
+| F-R1-CR2 | Murmur facts not verified in CR2: the HTML filter, remembered channels, whisper and shout, the race of the first raw packet | docs/reviews/2026-12-11-rust-review.md "Incrocio"; WP-B01 CR2 | watch |
+| F-R1-A1 | Shared server-state model (roster reducer) in librumble: rumble and the bot each have one, with different `ChannelRemove` semantics. Against PORTING §10, so a separate plan and ADR after both waves (owner, 2026-12-11) | docs/reviews/2026-12-11-rust-review.md A1 | upstream (librumble, separate plan) |
+| F-R1-A2 | Blob model (empty, inline or hash field; Murmur's 128 UTF-16 rule; `RequestBlob` answer recognition) in librumble | docs/reviews/2026-12-11-rust-review.md A2 | upstream (librumble) |
+| F-R1-A3 | Adaptive frame limit after `ServerConfig` inside librumble's reader | docs/reviews/2026-12-11-rust-review.md A3 | upstream (librumble) |
+| F-R1-A4 | Typed `Reject` and `PermissionDenied` kinds in `mumble-client` | docs/reviews/2026-12-11-rust-review.md A4 | upstream (librumble) |
+| F-R1-A5 | Voice glue around `TransportPolicy`/`ResyncRule` (decrypt-IV answer, resync request, UDP ping numbering and RTT) as a small driver in librumble | docs/reviews/2026-12-11-rust-review.md A5 | upstream (librumble) |
+| F-R1-W1 | `CredentialsGuard` works around `handshake::Credentials` holding plain `String`s (librumble finding 3, wave 2) | docs/reviews/2026-12-11-rust-review.md W1 | upstream (librumble, wave 2) |
+| F-R1-W2 | `try_addresses` and DNS copied to reserve the budget per address (librumble finding 9, wave 1) | docs/reviews/2026-12-11-rust-review.md W2 | upstream (librumble, WP-L06) |
+| F-R1-W3 | `peek_sender_session`: hand-written protobuf varint parser to read the sender without decoding | docs/reviews/2026-12-11-rust-review.md W3 | upstream (librumble) |
+| F-R1-W4 | `weight()` recomputes each decoded message's length; the reader knows the frame length but does not return it | docs/reviews/2026-12-11-rust-review.md W4 | upstream (librumble) |
+| F-R1-W5 | Messages collected until the first `ServerConfig` after `ServerSync`; an `establish` option could wait for it | docs/reviews/2026-12-11-rust-review.md W5 | upstream (librumble) |
 
 ## Closed
 
