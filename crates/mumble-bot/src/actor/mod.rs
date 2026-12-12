@@ -517,12 +517,19 @@ fn wipe_handshake_secrets(outcome: &mut HandshakeOutcome, early: &mut [Message])
     }
 }
 
-/// Logs a failed connection attempt. A certificate refusal carries the presented fingerprint, so it goes to the
-/// target of the trust module, which a consumer can filter as a group.
+/// Logs a failed connection attempt. The generic record of a certificate refusal carries no error text, which holds
+/// the presented fingerprint: it names the kind only, and the details go to the target of the trust module, which a
+/// consumer can filter as a group.
 fn log_connect_failure(error: &ConnectError, attempt: Option<u32>, retry_in: Option<Duration>) {
     match (error, attempt) {
         (ConnectError::UntrustedCertificate { .. }, _) => {
-            warn!(target: crate::trust::LOG_TARGET, attempt, %error, ?retry_in, "connection attempt refused");
+            warn!(
+                attempt,
+                kind = "untrusted certificate",
+                ?retry_in,
+                "connection attempt failed"
+            );
+            warn!(target: crate::trust::LOG_TARGET, attempt, %error, "connection attempt refused");
         }
         (_, None) => warn!(%error, "the first connection attempt failed"),
         (_, Some(attempt)) => warn!(attempt, %error, ?retry_in, "connection attempt failed"),

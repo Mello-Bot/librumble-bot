@@ -618,3 +618,75 @@ async fn the_fake_writes_no_outcome() {
     assert!(timeout(Duration::from_millis(100), receiver.changed()).await.is_err());
     bot.shutdown().await;
 }
+
+/// Collects the records of the current thread: (target, text with its fields).
+#[derive(Default, Clone)]
+struct Captured(Arc<Mutex<Vec<(String, String)>>>);
+
+struct Text(String);
+
+impl tracing::field::Visit for Text {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, "{}={value:?} ", field.name());
+    }
+}
+
+impl tracing::Subscriber for Captured {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut text = Text(String::new());
+        event.record(&mut text);
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((event.metadata().target().to_owned(), text.0));
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn a_refusal_is_logged_with_the_pin_only_under_the_trust_target() {
+    let captured = Captured::default();
+    let _guard = tracing::subscriber::set_default(captured.clone());
+    let front = Front::start(SELF_SIGNED, SELF_SIGNED_KEY).await;
+    let config = front
+        .config()
+        .with_trust(ServerTrust::new().with_first_use(FirstUse::Refuse));
+    let (bot, mut events) = Bot::spawn(config).unwrap();
+    connect_failed(&mut events).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(bot);
+
+    let records = captured.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let pin = pin_of(SELF_SIGNED).to_string();
+    let with_pin: Vec<_> = records.iter().filter(|(_, text)| text.contains(&pin)).collect();
+    assert!(!with_pin.is_empty(), "the refusal is logged with its pin: {records:?}");
+    for (target, text) in &with_pin {
+        assert_eq!(
+            target, "mumble_bot::trust",
+            "the pin leaked into a record of {target}: {text}"
+        );
+    }
+    // The generic record exists, names the kind and carries no fingerprint.
+    assert!(
+        records
+            .iter()
+            .any(|(target, text)| target != "mumble_bot::trust" && text.contains("untrusted certificate")),
+        "{records:?}"
+    );
+}
