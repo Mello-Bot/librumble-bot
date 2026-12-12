@@ -1,7 +1,7 @@
 # WP-B05 — librumble-bot: review fixes, wave 1 (additive), server-certificate trust, librumble WP-L06 pin
 
-**Status:** revision 2, 2026-12-12. The owner answered §10 on 2026-12-12 (recorded in "Decisions" below and, by T0,
-in an amendment to ADR-0014). Revision 2 answers the adversarial review
+**Status:** revision 2, **accepted by the owner on 2026-12-12**. The owner answered §10 on 2026-12-12 (recorded in
+"Decisions" below and, by T0, in an amendment to ADR-0014). Revision 2 answers the adversarial review
 (`docs/plans/WP-B05-review-fixes-wave-1.review.md`, `fa6163b`; §14) and asks the owner two small confirmations
 (§10.2).
 - Revision history:
@@ -85,12 +85,12 @@ provides the complete mechanism and stores nothing on disk.
 | **B05-5, B05-9, B05-10** | As recommended; T10 with the full list of copies (X14) | §3.4, §3.6, §3.1 |
 | **X8-X16** | All adopted | §14 |
 
-### Still open (§10.2)
+### The remaining confirmations (§10.2), answered on 2026-12-12
 
-| Id | Question | Recommendation |
+| Id | Question | Owner's answer (2026-12-12, "as recommended") |
 | --- | --- | --- |
-| **B05-11** | "Without configuration, as today": the default `BotConfig::trust` is `None` (no check, no memory, no refusal; only the report). Confirm that the in-memory latch of X1 applies only when a `ServerTrust` is set | **Yes** |
-| **B05-12** | `FirstUse::Accept` with PKIX roots: a server that once presented a valid chain is later remembered by its pin too. Confirm that a later valid chain with a **different** pin replaces the remembered one (renewal, PKIX first) | **Yes** |
+| **B05-11** | "Without configuration, as today": the default `BotConfig::trust` is `None` (no check, no memory, no refusal; only the report). Does the in-memory latch of X1 apply only when a `ServerTrust` is set? | **Yes.** Without a trust configuration the bot accepts, reports the fingerprint as unverified and remembers nothing; it remembers the accepted pin in memory only when near passes a trust configuration. The owner's reason: there is no build or deploy until librumble, librumble-bot, near and rumble are all done, so the interim does not matter |
+| **B05-12** | A later valid chain with a **different** pin replaces the remembered one (renewal, PKIX first)? | **Yes.** A PKIX-valid renewed certificate is accepted, and the remembered pin is replaced and reported, so that near stores it |
 
 ## 1. Goal, scope and non-goals
 
@@ -955,7 +955,7 @@ The options of revision 1 and the owner's answers ("Decisions" at the top):
 | B05-9 fake | (A) comments, opt-in bounded queue, test; (B) comments only | A | **A** |
 | B05-10 WP-L06 helpers | (A) adopt; (B) later | A | **A**, with the full list of copies (X14) |
 
-### 10.2 Still open: two confirmations
+### 10.2 Two confirmations, answered on 2026-12-12 ("as recommended", see "Decisions")
 
 #### B05-11 — Is the in-memory latch part of "without configuration, as today"?
 

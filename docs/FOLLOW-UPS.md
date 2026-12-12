@@ -42,6 +42,11 @@ A row that is closed moves to "Closed" at the end with what closed it.
 | F-R1-W3 | `peek_sender_session`: hand-written protobuf varint parser to read the sender without decoding | docs/reviews/2026-12-11-rust-review.md W3 | upstream (librumble) |
 | F-R1-W4 | `weight()` recomputes each decoded message's length; the reader knows the frame length but does not return it | docs/reviews/2026-12-11-rust-review.md W4 | upstream (librumble) |
 | F-R1-W5 | Messages collected until the first `ServerConfig` after `ServerSync`; an `establish` option could wait for it | docs/reviews/2026-12-11-rust-review.md W5 | upstream (librumble) |
+| F-B05-1 | The blob disk bound is per server directory, so the total is the cap times the servers used in the last 30 days | WP-B05 plan §3.10, X6 | accepted |
+| F-B05-2 | `FirstUse::Accept` trusts the first certificate a connector sees, and the in-memory pin is lost when the process restarts; after a restart the protection rests on the pins near passes. `FirstUse::Refuse` has no such window | WP-B05 plan §3.3.1, §3.3.2 | accepted |
+| F-B05-3 | librumble verifier helpers: one that reports which path accepted (pin or PKIX), to remove the bot's post-hoc PKIX run, and one that refuses every certificate and reports it, to remove the `NO_MATCH` pin | WP-B05 plan §3.3.2, §12 | upstream (librumble) |
+| F-B05-4 | near stores a pin per instance, shows "certificate to accept" and "certificate changed", offers the acceptance, stores the pin on `FirstUse` and `Pkix`, announces the M3 text change (WP-N31). Mirrors librumble's F-R1-10e | WP-B05 plan §6 | upstream (near, WP-N31) |
+| F-B05-5 | Fold `CheckedTransport` into `Transport` (`#[non_exhaustive]`) when wave 2 breaks the API | WP-B05 plan §3.3.3, §12 | open (wave 2) |
 
 ## Closed
 

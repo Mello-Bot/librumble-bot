@@ -265,3 +265,40 @@ aligns only when the owner says so) and answered the decisions of the plan with 
 - **Conformance.** The relay outage that must be repaired goes from 22 s to 35 s, since the fallback takes 15-30 s.
 - **Follow-ups.** F-B04-1 (the transport state is not exposed) and F-B04-2 (the limitation above), both *watch*, in
   `docs/FOLLOW-UPS.md`.
+
+**Amendment (2026-12-12, accepted; WP-B05, `docs/plans/WP-B05-review-fixes-wave-1.md`, revision 2):** the owner accepted
+the plan of the bot's wave 1 of the 2026-12-11 review fixes and answered its decisions on 2026-12-12. The plan is the
+detailed record; this amendment names what binds later work.
+
+- **Server certificate (owner, 2026-12-11 and 2026-12-12).** The bot verifies the server certificate like the official
+  Mumble client: a valid PKIX chain is accepted, otherwise a pinned certificate; pins are `sha256:<hex>` over the DER of
+  the leaf (librumble ADR-0058 D-1 (d), D-14 (B): librumble decides no policy, the bot does). The bot stores nothing on
+  disk: it receives pins and roots in `BotConfig::trust` (`Option<ServerTrust>`) and reports the presented fingerprint
+  in the outcome of a connection (`ConnectionInfo::server_certificate`) and in the error of a refused one
+  (`ConnectError::UntrustedCertificate`), so that near stores it per instance.
+- **B05-1.** A changed certificate (a pin is known, the chain is not valid, the fingerprint differs) is refused with the
+  presented fingerprint, and the bot **stops**: no retry, whatever `ReconnectPolicy` says, and no restart by itself. A
+  person accepts the new fingerprint in near, which respawns the bot with the new pin.
+- **B05-2.** A per-instance first-use policy, `FirstUse::Accept` or `FirstUse::Refuse`; `Refuse` refuses before the
+  password leaves and reports the fingerprint. near will choose `Refuse`.
+- **B05-11.** Without a trust configuration the bot behaves as before (accepts, reports the fingerprint as
+  `TrustBasis::NotChecked`) and remembers nothing; the pin is remembered in memory only when a `ServerTrust` is passed.
+  Reason (owner): nothing is built or deployed until librumble, librumble-bot, near and rumble are all done, so the
+  interim does not matter.
+- **B05-12.** A PKIX-valid renewed certificate is accepted (PKIX first) and the remembered pin is replaced and reported,
+  so that near stores it.
+- **The latch and its limit.** A connector remembers in memory, per server, the pin it accepted as first use or by a
+  valid chain, and from then on refuses a different invalid certificate. The memory lasts as long as the connector:
+  after a restart of near the protection rests only on the pins near passes. `FirstUse::Accept` trusts the first
+  certificate a connector sees (accepted residual).
+- **B05-3, B05-4.** PKIX roots come from near's configuration; no new dependency. The report is a field of
+  `ConnectionInfo` and a provided `Connector::connect_checked`; a connector that wraps another must forward it.
+- **B05-5, B05-9, B05-10.** A `UserState` or a link to an unknown channel never leaves a dangling id (the rule of
+  channels); the fake's channels are justified and offer an opt-in bounded queue; the small WP-L06 helpers are adopted.
+- **B05-6.** The actor's `select!` is `biased`: requests, tasks, keep-alive, timers first, then inbound, voice and blob
+  reads; a dead tick first drains the inbound already queued.
+- **B05-8.** The bandwidth reaches the voice task through a `watch` channel (latest value, never queued, never dropped).
+- **B05-7.** The blob directory of each server is capped (default 256 MiB, 90 % hysteresis), and server directories
+  unused for 30 days are removed; the bound is per server directory times the servers used in the last 30 days
+  (accepted residual).
+- **Wave 2.** M4, B4, B6-B8 stay for wave 2 (breaking); `CheckedTransport` may be folded into `Transport` then.
