@@ -14,7 +14,7 @@
 **Origin.** The Rust review of 2026-12-11 (`docs/reviews/2026-12-11-rust-review.md`) and its register rows
 (`docs/FOLLOW-UPS.md`, rows F-R1-*). The owner split the fixes in two waves on 2026-12-11: wave 1 is additive where
 possible, the breaking items (M4, B4, B6-B8) wait for wave 2, and A1 (the shared roster model) gets its own plan with an
-ADR. This package is the bot's wave 1. Its librumble counterpart is WP-L06 (implemented, under review, not merged).
+ADR. This package is the bot's wave 1. Its librumble counterpart is WP-L06 (merged on librumble `main` at `27e057e`).
 
 **Target repositories.**
 - `librumble-bot`: a work branch from `main` `7dbde07` (the merge of #8; the code is that of `52a1616`, which the
@@ -73,7 +73,7 @@ provides the complete mechanism and stores nothing on disk.
 
 | Id | Owner's decision (2026-12-12) | Where |
 | --- | --- | --- |
-| **B05-1** changed certificate (a pin is known, the chain is not valid, the fingerprint differs) | The bot refuses with `ConnectError::UntrustedCertificate`, which carries the presented fingerprint, and **does not retry**: it stops (X3), and does not restart by itself. A person restarts it after accepting the new fingerprint in near, if they recognise it; near then passes the new pin in the configuration | §3.3.4 |
+| **B05-1** changed certificate (a pin is known, the chain is not valid, the fingerprint differs) | The bot refuses with `ConnectError::UntrustedCertificate`, which carries the presented fingerprint, and **does not retry**: it stops (X3), and does not restart by itself. A person accepts the new fingerprint in near, if they recognise it, and restarts the bot by hand (owner's decision: near does not restart it); the next start passes the new pin in the configuration | §3.3.4 |
 | **B05-2** first use (no pin) | A per-instance policy in `BotConfig`, two values: `Accept` (accept, report the fingerprint, remember it in memory) and `Refuse` (refuse as in B05-1 and report the fingerprint, so a person accepts it in near before the password ever leaves). Without configuration the library behaves exactly as today (the change is additive); near will choose `Refuse` in its package | §3.3.1 |
 | **X1** | The connector remembers in memory the pin it accepted and from then on uses the checked configuration. Documented: after a restart of near the protection rests only on the pins near passes | §3.3.2 |
 | **X2** | A valid PKIX chain without pins is accepted, but the fingerprint is always reported, remembered in memory and flagged for near to store | §3.3.2, §6 |
@@ -547,7 +547,7 @@ already is (`Identity::tls_config`, `bot:src/identity.rs:88`).
   status becomes `Stopped`, and nothing more is attempted, so no budget slot and no Murmur-counted connection is spent
   on a server whose certificate a person must look at. With `Bot::connect` the first attempt's error goes to the caller
   as for any error (`:410-425`). The rustdoc of `ReconnectPolicy` says so. Restarting is near's (a person accepts the
-  fingerprint, near respawns the bot with the new pin).
+  fingerprint in near and restarts the bot by hand; the next start carries the new pin).
 - **Run-time configuration error (X10).** `validate` already built the checked configuration, so its failure at
   connect time is unreachable; the connector still keeps the error rather than falling back to the open configuration
   (fail closed), and `retry_delay` stops on `ConnectError::Config(ConfigError::Trust(_))` as well.
@@ -854,7 +854,7 @@ near keeps compiling and keeps its behaviour without any change: every addition 
    "certificate to accept" (`NotValid`, no pin yet) or "certificate changed" (`Changed`), with the presented
    fingerprint, in the client API and the frontend.
 5. **Acceptance API for the frontend.** An action "accept this certificate" that stores the presented pin for the
-   instance (replacing the old one after a change) and restarts the bot with it. Only an authenticated administrator
+   instance (replacing the old one after a change); it does **not** restart the bot: the user restarts it by hand (owner's decision), and the next start passes the new pin. Only an authenticated administrator
    may call it; the request carries the pin the person saw, and near accepts it only if it equals the last presented
    pin it recorded (no blind acceptance).
 6. **Store on success.** On `Event::Connected`, read `state.connection().server_certificate`: on `FirstUse` or `Pkix`

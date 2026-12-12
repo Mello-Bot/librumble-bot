@@ -278,7 +278,7 @@ detailed record; this amendment names what binds later work.
   (`ConnectError::UntrustedCertificate`), so that near stores it per instance.
 - **B05-1.** A changed certificate (a pin is known, the chain is not valid, the fingerprint differs) is refused with the
   presented fingerprint, and the bot **stops**: no retry, whatever `ReconnectPolicy` says, and no restart by itself. A
-  person accepts the new fingerprint in near, which respawns the bot with the new pin.
+  person accepts the new fingerprint in near and restarts the bot by hand; the next start passes the new pin.
 - **B05-2.** A per-instance first-use policy, `FirstUse::Accept` or `FirstUse::Refuse`; `Refuse` refuses before the
   password leaves and reports the fingerprint. near will choose `Refuse`.
 - **B05-11.** Without a trust configuration the bot behaves as before (accepts, reports the fingerprint as
