@@ -3,6 +3,21 @@
 //! [`Live`] holds what exists only while a connection is up: the reader and writer tasks, the channel they feed,
 //! the ping FIFO and the keep-alive clock. The actor processes the inbound channel in batches (see
 //! [`Actor::handle_inbound`]) and tears the connection down when anything ends it.
+//!
+//! # The order of the event loop
+//!
+//! [`Actor::step_connected`] selects with `biased;`: the arms that are rarely ready come first and the high-volume arms
+//! last, so that a stream of messages from the server can never starve the shutdown, the connection tasks or the
+//! keep-alive. The order is: requests (a shutdown), connection tasks, the keep-alive tick, the drain deadline, the
+//! limiter, and then the inbound messages, the voice task and the blob reads. The keep-alive comes before the inbound
+//! messages because the ping it writes is what keeps the server from dropping a client it has heard nothing from: a
+//! long burst from a large server (inbound ready at every poll) must not delay it. Requests come from the local
+//! process through a bounded queue and at most [`REQUEST_BATCH_LIMIT`] are taken per round, so they can delay the
+//! inbound processing but not the keep-alive.
+//!
+//! With the keep-alive first, a tick can win against a pong that is already queued in the same poll. A tick that the
+//! rule declares dead therefore first takes what the inbound channel already holds (never awaiting), and the
+//! connection ends only if no pong was among it.
 
 use std::sync::Arc;
 
@@ -199,7 +214,8 @@ impl Live {
         id
     }
 
-    /// One tick of the keep-alive clock: ends the connection when the server stopped answering, else pings.
+    /// One tick of the keep-alive clock that is not dead: counts it, asks the voice task for its UDP ping and writes a
+    /// TCP ping. [`Tick::Dead`] is the actor's to handle ([`Actor::keepalive_event`]).
     fn keepalive_tick(&mut self, tick: Tick) -> Flow {
         match tick {
             Tick::Dead { unanswered } => {
@@ -251,19 +267,21 @@ impl Actor {
         };
         let drain_deadline = live.closing;
         let limiter_wake = live.limiter_wake;
+        // `biased;`: rarely ready arms first, the high-volume arms last (see the module documentation).
         let event = tokio::select! {
+            biased;
             request = self.requests.recv(), if self.requests_open => LiveEvent::Request(request),
-            item = live.inbound.recv() => LiveEvent::Inbound(item),
-            read = live.blob_results.recv() => LiveEvent::BlobRead(read),
-            request = live.voice.recv() => LiveEvent::Voice(request),
-            tick = live.keepalive.tick() => LiveEvent::Keepalive(tick),
             Some(joined) = live.tasks.join_next() => LiveEvent::Task(joined),
+            tick = live.keepalive.tick() => LiveEvent::Keepalive(tick),
             () = sleep_until(drain_deadline.unwrap_or_else(Instant::now)), if drain_deadline.is_some() => {
                 LiveEvent::DrainElapsed
             }
             () = sleep_until(limiter_wake.unwrap_or_else(Instant::now)), if limiter_wake.is_some() => {
                 LiveEvent::LimiterDue
             }
+            item = live.inbound.recv() => LiveEvent::Inbound(item),
+            request = live.voice.recv() => LiveEvent::Voice(request),
+            read = live.blob_results.recv() => LiveEvent::BlobRead(read),
         };
         let flow = match event {
             LiveEvent::Request(request) => self.live_request(&mut live, request),
@@ -271,7 +289,7 @@ impl Actor {
             LiveEvent::Inbound(None) => Flow::Teardown(DisconnectReason::Protocol(
                 "the connection tasks ended without a report".to_owned(),
             )),
-            LiveEvent::Keepalive(tick) => live.keepalive_tick(tick),
+            LiveEvent::Keepalive(tick) => self.keepalive_event(&mut live, tick),
             LiveEvent::Task(Err(error)) if error.is_panic() => {
                 warn!(%error, "a connection task panicked");
                 Flow::Teardown(DisconnectReason::Protocol("a connection task panicked".to_owned()))
@@ -345,6 +363,33 @@ impl Actor {
             };
         }
         Flow::Continue
+    }
+
+    /// One tick of the keep-alive clock. A tick the rule declares dead first takes the pongs already queued: the
+    /// keep-alive arm comes before the inbound arm, so a pong that is ready in the same poll as the tick has not been
+    /// read yet. The connection ends only if the count of unanswered pings is still at the limit afterwards; when a
+    /// pong was among the queued items the tick is a missed one (no ping is written for it, the next tick follows one
+    /// interval later).
+    ///
+    /// The drain never awaits and takes at most [`BATCH_LIMIT`] batches of what the channel already holds.
+    fn keepalive_event(&mut self, live: &mut Live, tick: Tick) -> Flow {
+        let Tick::Dead { unanswered } = tick else {
+            return live.keepalive_tick(tick);
+        };
+        for _ in 0..BATCH_LIMIT {
+            if live.keepalive.in_flight() < unanswered {
+                break;
+            }
+            let Ok(item) = live.inbound.try_recv() else { break };
+            if let teardown @ Flow::Teardown(_) = self.handle_inbound(live, item) {
+                return teardown;
+            }
+        }
+        if live.keepalive.in_flight() < unanswered {
+            debug!(unanswered, "a pong was queued behind the dead tick; the tick is missed");
+            return Flow::Continue;
+        }
+        live.keepalive_tick(tick)
     }
 
     /// Starts the drain: no command is accepted from now on, those in flight get `shutdown_drain` to finish.
@@ -710,13 +755,26 @@ mod tests {
     /// The actor, `Live` with a running-voice link whose commands the test reads, and the writer's end of the
     /// control lane. Nothing runs: the test drives the actor's methods.
     fn rig() -> (Actor, Live, mpsc::Receiver<VoiceCommand>, mpsc::Receiver<WriterJob>) {
+        let (actor, live, commands, writer, _requests) = rig_with_requests();
+        (actor, live, commands, writer)
+    }
+
+    /// Like [`rig`], and the sender of the actor's request channel, which the caller keeps open (a closed channel is
+    /// a request to shut down).
+    fn rig_with_requests() -> (
+        Actor,
+        Live,
+        mpsc::Receiver<VoiceCommand>,
+        mpsc::Receiver<WriterJob>,
+        mpsc::Sender<Request>,
+    ) {
         let config = Arc::new(BotConfig::new("mumble.example.org", 64738, "alice").with_rate_limit(
             crate::config::RateLimitConfig {
                 enabled: false,
                 ..crate::config::RateLimitConfig::default()
             },
         ));
-        let (_request_tx, requests) = mpsc::channel(1);
+        let (request_tx, requests) = mpsc::channel(8);
         let (status, _) = watch::channel(ConnectionStatus::Stopped);
         let (state, _) = watch::channel(Arc::new(ServerState::disconnected(0)));
         let (events, _) = tokio::sync::broadcast::channel(4);
@@ -741,7 +799,7 @@ mod tests {
             tunnel: None,
             sink: None,
         };
-        (actor, live, command_rx, writer)
+        (actor, live, command_rx, writer, request_tx)
     }
 
     /// Delivers a pong of `timestamp` carrying `good` the way the reader does.
@@ -835,5 +893,128 @@ mod tests {
         });
         assert!(matches!(voice.try_recv(), Ok(VoiceCommand::Play(_))));
         assert!(played.try_recv().is_err(), "the request was queued, not refused");
+    }
+
+    const INTERVAL: Duration = Duration::from_secs(5);
+
+    /// Gives `actor` the connection `live` with a fresh inbound channel, whose sender is returned.
+    fn connect(actor: &mut Actor, mut live: Live) -> mpsc::Sender<Inbound> {
+        let (inbound_tx, inbound) = mpsc::channel(INBOUND_CAPACITY);
+        live.inbound = inbound;
+        actor.phase = Phase::Connected(Box::new(live));
+        inbound_tx
+    }
+
+    /// Runs `ticks` keep-alive ticks of a connection that nobody answers, the way the actor does, and returns the
+    /// timestamp of the first ping: the
+    /// server answers in order, so its pong is the next to arrive.
+    async fn unanswered_ticks(live: &mut Live, writer: &mut mpsc::Receiver<WriterJob>, ticks: u32) -> u64 {
+        let mut first = None;
+        for _ in 0..ticks {
+            tokio::time::advance(INTERVAL).await;
+            let tick = live.keepalive.tick().await;
+            assert!(matches!(tick, Tick::Ping), "{tick:?}");
+            assert!(matches!(live.keepalive_tick(tick), Flow::Continue));
+            let timestamp = keepalive_timestamp(writer);
+            first.get_or_insert(timestamp);
+        }
+        first.unwrap_or_default()
+    }
+
+    fn pong_message(timestamp: u64, permit: tokio::sync::OwnedSemaphorePermit) -> Inbound {
+        Inbound::Message {
+            message: Box::new(Message::Ping(mumble_client::mumble_proto::tcp::Ping {
+                timestamp: Some(timestamp),
+                ..Default::default()
+            })),
+            permit,
+        }
+    }
+
+    /// The fifth tick of a connection whose first ping was answered in the same poll: the pong is queued, the tick is
+    /// due. The connection stays up whatever the order of the two, so the test repeats against a random select.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_pong_beats_a_simultaneous_fifth_tick() {
+        for round in 0..64 {
+            let (mut actor, mut live, _voice, mut writer, _requests) = rig_with_requests();
+            let first = unanswered_ticks(&mut live, &mut writer, 4).await;
+            assert_eq!(live.keepalive.in_flight(), 4);
+            let inbound = connect(&mut actor, live);
+            let permit = ByteBudget::new(16).acquire(1).await;
+            inbound.send(pong_message(first, permit)).await.unwrap();
+            tokio::time::advance(INTERVAL).await;
+            actor.step_connected().await;
+            let Phase::Connected(live) = &actor.phase else {
+                panic!("round {round}: the connection was torn down although a pong was queued");
+            };
+            assert_eq!(live.keepalive.in_flight(), 0, "round {round}: the pong was read");
+            assert!(
+                writer.try_recv().is_err(),
+                "round {round}: a missed tick writes no ping"
+            );
+        }
+    }
+
+    /// With no pong queued, the fifth tick ends the connection.
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_tick_without_a_queued_pong_still_tears_down() {
+        let (mut actor, mut live, _voice, mut writer, _requests) = rig_with_requests();
+        unanswered_ticks(&mut live, &mut writer, 4).await;
+        let _inbound = connect(&mut actor, live);
+        tokio::time::advance(INTERVAL).await;
+        actor.step_connected().await;
+        assert!(
+            matches!(actor.phase, Phase::Waiting { .. }),
+            "the connection ended and a retry is scheduled"
+        );
+    }
+
+    /// Items that are not pongs do not save the connection: the drain looks at the count, not at the queue.
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_tick_with_other_queued_items_still_tears_down() {
+        let (mut actor, mut live, _voice, mut writer, _requests) = rig_with_requests();
+        unanswered_ticks(&mut live, &mut writer, 4).await;
+        let inbound = connect(&mut actor, live);
+        for _ in 0..8 {
+            inbound.send(Inbound::Written { id: 999 }).await.unwrap();
+        }
+        tokio::time::advance(INTERVAL).await;
+        actor.step_connected().await;
+        assert!(matches!(actor.phase, Phase::Waiting { .. }));
+    }
+
+    /// A server that keeps the inbound channel full does not delay the keep-alive: a ping is written at every interval.
+    #[tokio::test(start_paused = true)]
+    async fn a_flooding_server_does_not_stop_the_keep_alive() {
+        for round in 0..16 {
+            let (mut actor, live, _voice, mut writer, _requests) = rig_with_requests();
+            let inbound = connect(&mut actor, live);
+            for interval in 0..3 {
+                // Full before every step: the inbound arm is ready at every poll.
+                while inbound.try_send(Inbound::Written { id: 999 }).is_ok() {}
+                tokio::time::advance(INTERVAL).await;
+                actor.step_connected().await;
+                assert!(
+                    matches!(writer.try_recv(), Ok(WriterJob::Ping { .. })),
+                    "round {round}, interval {interval}: no keep-alive ping while the server floods"
+                );
+            }
+        }
+    }
+
+    /// A shutdown request is taken before the inbound messages that are ready in the same poll.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_beats_ready_inbound() {
+        for round in 0..16 {
+            let (mut actor, live, _voice, _writer, requests) = rig_with_requests();
+            let inbound = connect(&mut actor, live);
+            while inbound.try_send(Inbound::Written { id: 999 }).is_ok() {}
+            requests.send(Request::Shutdown).await.unwrap();
+            actor.step_connected().await;
+            assert!(
+                matches!(actor.phase, Phase::Stopped),
+                "round {round}: the shutdown waited behind the inbound messages"
+            );
+        }
     }
 }

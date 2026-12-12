@@ -240,7 +240,9 @@ impl Actor {
     // ---- waiting and connecting -----------------------------------------------------------------------------
 
     async fn step_waiting(&mut self, until: Instant) {
+        // `biased;`: a shutdown request is looked at before the retry timer.
         let idle = tokio::select! {
+            biased;
             request = self.requests.recv() => Idle::Request(request),
             () = sleep_until(until) => Idle::Due,
         };
@@ -254,7 +256,9 @@ impl Actor {
         let Phase::Connecting { attempt, mut task } = std::mem::replace(&mut self.phase, Phase::Stopped) else {
             return;
         };
+        // `biased;`: a shutdown request is looked at before the result of the attempt.
         let result = tokio::select! {
+            biased;
             request = self.requests.recv() => Err(request),
             joined = &mut task => Ok(joined),
         };
