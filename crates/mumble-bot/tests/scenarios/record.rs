@@ -414,7 +414,54 @@ pub(crate) fn path(scenario: &str) -> PathBuf {
         .join(format!("{scenario}.txt"))
 }
 
+/// The lines whose position next to the last barrier of a section the server does not fix, by scenario.
+///
+/// Murmur removes the emptied temporary channel while it handles the move that empties it, and sends the removal
+/// either just before or just after the answer to the barrier ping that closes the move. Both are correct; the
+/// comparison treats them alike.
+const FLOATING_AFTER_LAST_BARRIER: &[(&str, &str)] = &[(
+    "temporary_channel_create_moves_the_creator_in",
+    "ChannelRemove channel=temp",
+)];
+
+/// Moves `line`, when a section of `text` has it just before its last barrier, to just after that barrier. Every other
+/// line, and a `line` anywhere else, stays where it is.
+pub(crate) fn line_after_last_barrier(text: &str, line: &str) -> String {
+    let mut lines: Vec<&str> = text.lines().collect();
+    let mut start = 0;
+    while start < lines.len() {
+        let end = lines[start + 1..]
+            .iter()
+            .position(|candidate| candidate.starts_with("## "))
+            .map_or(lines.len(), |offset| start + 1 + offset);
+        let last_barrier = lines[start..end].iter().rposition(|candidate| *candidate == BARRIER);
+        if let Some(barrier) = last_barrier.map(|offset| start + offset)
+            && barrier > start
+            && lines[barrier - 1] == line
+        {
+            lines.swap(barrier - 1, barrier);
+        }
+        start = end;
+    }
+    let mut out = lines.join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// `text` with the order of the lines the server does not fix, for `scenario`, made canonical.
+fn canonical(scenario: &str, text: &str) -> String {
+    FLOATING_AFTER_LAST_BARRIER
+        .iter()
+        .filter(|(name, _)| *name == scenario)
+        .fold(text.to_owned(), |text, (_, line)| line_after_last_barrier(&text, line))
+}
+
 /// Writes the transcript when `MUMBLE_BOT_RECORD` is set, otherwise compares `text` with the committed one.
+///
+/// The comparison accepts either order of the lines in [`FLOATING_AFTER_LAST_BARRIER`]; the recorded file keeps the
+/// text as it was run.
 pub(crate) fn check(scenario: &str, text: &str) {
     let file = path(scenario);
     if std::env::var("MUMBLE_BOT_RECORD").is_ok_and(|value| value == "1") {
@@ -425,8 +472,52 @@ pub(crate) fn check(scenario: &str, text: &str) {
     let committed = std::fs::read_to_string(&file)
         .unwrap_or_else(|error| panic!("no committed transcript {}: {error}", file.display()));
     assert!(
-        text == committed,
+        canonical(scenario, text) == canonical(scenario, &committed),
         "the transcript of {scenario} differs from the one recorded from Murmur ({})\n--- recorded from Murmur\n{committed}--- this run\n{text}",
         file.display()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REMOVE: &str = "ChannelRemove channel=temp";
+
+    #[test]
+    fn the_normaliser_accepts_both_orders_and_moves_nothing_else() {
+        let after = "## admin1\nUserState a\n-- barrier\nUserState b\n-- barrier\nChannelRemove channel=temp\n";
+        let before = "## admin1\nUserState a\n-- barrier\nUserState b\nChannelRemove channel=temp\n-- barrier\n";
+        assert_eq!(line_after_last_barrier(before, REMOVE), after);
+        assert_eq!(line_after_last_barrier(after, REMOVE), after);
+
+        // A removal before an earlier barrier, or another line before the last one, is not touched.
+        let early = "## admin1\nChannelRemove channel=temp\n-- barrier\nUserState b\n-- barrier\n";
+        assert_eq!(line_after_last_barrier(early, REMOVE), early);
+        let other = "## admin1\nUserState b\nChannelRemove channel=other\n-- barrier\n";
+        assert_eq!(line_after_last_barrier(other, REMOVE), other);
+        // Without a barrier, and for an empty text, nothing happens.
+        assert_eq!(
+            line_after_last_barrier("## admin1\nChannelRemove channel=temp\n", REMOVE),
+            "## admin1\nChannelRemove channel=temp\n"
+        );
+        assert_eq!(line_after_last_barrier("", REMOVE), "");
+    }
+
+    #[test]
+    fn every_section_is_normalised_on_its_own() {
+        let text = "## admin1\nChannelRemove channel=temp\n-- barrier\n## guest1\nUserState x\nChannelRemove channel=temp\n-- barrier\n";
+        let expected = "## admin1\n-- barrier\nChannelRemove channel=temp\n## guest1\nUserState x\n-- barrier\nChannelRemove channel=temp\n";
+        assert_eq!(line_after_last_barrier(text, REMOVE), expected);
+    }
+
+    #[test]
+    fn only_the_listed_scenario_is_normalised() {
+        let before = "## admin1\nChannelRemove channel=temp\n-- barrier\n";
+        assert_ne!(
+            canonical("temporary_channel_create_moves_the_creator_in", before),
+            before
+        );
+        assert_eq!(canonical("another_scenario", before), before);
+    }
 }
