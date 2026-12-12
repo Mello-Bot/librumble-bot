@@ -170,3 +170,58 @@ async fn every_connection_reserves_an_attempt_in_the_budget() {
         "the second attempt waited for a slot"
     );
 }
+
+#[tokio::test]
+async fn a_tls_failure_spends_one_slot() {
+    let (listener, address) = listener().await;
+    tokio::spawn(async move {
+        loop {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            // Not a TLS record: the handshake fails after the TCP connect completed.
+            let _ = tcp.write_all(b"HTTP/1.0 400 Bad Request\r\n\r\n").await;
+            let _ = tcp.shutdown().await;
+        }
+    });
+    let connector = TcpTlsConnector::new(None, Duration::from_secs(10));
+    let budget = ConnectionBudget::new(1, Duration::from_millis(400));
+    let error = connector.connect(&address, &budget).await.unwrap_err();
+    assert!(matches!(error, ConnectError::Tls(_)), "{error:?}");
+    // The failed attempt is dated at its TCP connect, so the next attempt waits for the window.
+    let started = Instant::now();
+    let error = connector.connect(&address, &budget).await.unwrap_err();
+    assert!(matches!(error, ConnectError::Tls(_)), "{error:?}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "the second attempt waited for a slot: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn the_slot_is_dated_at_the_tcp_connect_not_at_the_end_of_the_attempt() {
+    let (listener, address) = listener().await;
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            // The TCP connect completes and TLS never starts: the attempt ends by its timeout.
+            let (tcp, _) = listener.accept().await.unwrap();
+            held.push(tcp);
+        }
+    });
+    let connector = TcpTlsConnector::new(None, Duration::from_millis(300));
+    let budget = ConnectionBudget::new(1, Duration::from_millis(900));
+    let first = Instant::now();
+    let error = connector.connect(&address, &budget).await.unwrap_err();
+    assert!(matches!(error, ConnectError::Timeout), "{error:?}");
+    assert!(first.elapsed() >= Duration::from_millis(250));
+    // The window opened at the TCP connect: about 600 ms are left when the first attempt ends. Dated at the end of the
+    // attempt, the wait would be about 900 ms.
+    let second = Instant::now();
+    let error = connector.connect(&address, &budget).await.unwrap_err();
+    assert!(matches!(error, ConnectError::Timeout), "{error:?}");
+    let waited = second.elapsed().saturating_sub(Duration::from_millis(300));
+    assert!(
+        waited >= Duration::from_millis(450) && waited < Duration::from_millis(800),
+        "waited {waited:?}"
+    );
+}

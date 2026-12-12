@@ -253,12 +253,6 @@ impl ConnectMark {
     pub fn connected(&self) {
         let _ = self.0.set(Instant::now());
     }
-
-    /// The recorded moment, if the connect completed.
-    #[cfg(test)]
-    pub(crate) fn connected_at(&self) -> Option<Instant> {
-        self.0.get().copied()
-    }
 }
 
 #[cfg(test)]
