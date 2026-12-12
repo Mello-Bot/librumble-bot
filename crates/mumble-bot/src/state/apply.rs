@@ -5,7 +5,7 @@
 //! walks over the channel tree are iterative with a depth cap, the number of users and channels is capped, and no
 //! removal leaves an id behind that points at nothing.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -195,7 +195,7 @@ enum ParentRejected {
 pub(crate) struct StateMut {
     connection: Option<Arc<ConnectionInfo>>,
     users: HashMap<SessionId, Arc<User>>,
-    channels: std::collections::BTreeMap<ChannelId, Arc<Channel>>,
+    channels: BTreeMap<ChannelId, Arc<Channel>>,
     limits: StateLimits,
     kicked: Option<Kicked>,
 }
@@ -206,7 +206,7 @@ impl StateMut {
         Self {
             connection: None,
             users: HashMap::new(),
-            channels: std::collections::BTreeMap::new(),
+            channels: BTreeMap::new(),
             limits,
             kicked: None,
         }
@@ -310,14 +310,14 @@ impl StateMut {
                 });
             }
             let mut user = User::new(session);
-            merge_user(&mut user, message, out);
+            merge_user(&mut user, message, &self.channels, out);
             let user = Arc::new(user);
             self.users.insert(session, Arc::clone(&user));
             out.push(Change::UserJoined { user });
             return Ok(());
         };
         let mut updated = (*existing).clone();
-        let changes = merge_user(&mut updated, message, out);
+        let changes = merge_user(&mut updated, message, &self.channels, out);
         if !changes.is_empty() {
             let user = Arc::new(updated);
             self.users.insert(session, Arc::clone(&user));
@@ -367,14 +367,14 @@ impl StateMut {
             }
             let mut channel = Channel::new(id);
             channel.parent = self.parent_of_new_channel(id, message.parent.map(ChannelId));
-            merge_channel(&mut channel, message, out);
+            merge_channel(&mut channel, message, &self.channels, out);
             let channel = Arc::new(channel);
             self.channels.insert(id, Arc::clone(&channel));
             out.push(Change::ChannelCreated { channel });
             return Ok(());
         };
         let mut updated = (*existing).clone();
-        let mut changes = merge_channel(&mut updated, message, out);
+        let mut changes = merge_channel(&mut updated, message, &self.channels, out);
         if let Some(parent) = message.parent.map(ChannelId) {
             match self.check_parent(id, parent) {
                 Ok(()) => changes.insert_if(set(&mut updated.parent, Some(parent)), ChannelField::Parent),
@@ -581,7 +581,16 @@ fn incoming_text(message: &TextMessage) -> IncomingText {
 }
 
 /// Merges the fields `message` carries into `user` and reports which changed. Blob replies go to `out`.
-fn merge_user(user: &mut User, message: &UserState, out: &mut Changes) -> UserChanges {
+///
+/// A `channel_id` that names a channel not in `channels` is ignored and logged, as a parent change to an unknown parent
+/// is: a known user stays where it is, a new user is in the root (`User::new`), so no user ever points at a channel
+/// the state does not hold.
+fn merge_user(
+    user: &mut User,
+    message: &UserState,
+    channels: &BTreeMap<ChannelId, Arc<Channel>>,
+    out: &mut Changes,
+) -> UserChanges {
     let mut changes = UserChanges::default();
     if let Some(name) = &message.name {
         changes.insert_if(set(&mut user.name, name.clone()), UserField::Name);
@@ -592,8 +601,16 @@ fn merge_user(user: &mut User, message: &UserState, out: &mut Changes) -> UserCh
     if let Some(hash) = &message.hash {
         changes.insert_if(set(&mut user.cert_hash, Some(hash.clone())), UserField::CertHash);
     }
-    if let Some(channel) = message.channel_id {
-        changes.insert_if(set(&mut user.channel, ChannelId(channel)), UserField::Channel);
+    if let Some(channel) = message.channel_id.map(ChannelId) {
+        if channels.contains_key(&channel) {
+            changes.insert_if(set(&mut user.channel, channel), UserField::Channel);
+        } else {
+            warn!(
+                session = user.session.0,
+                channel = channel.0,
+                "user state names an unknown channel; ignored"
+            );
+        }
     }
     let flags = [
         (message.mute, &mut user.mute, UserField::Mute),
@@ -644,7 +661,15 @@ fn merge_user(user: &mut User, message: &UserState, out: &mut Changes) -> UserCh
 }
 
 /// Merges every field of `message` except the parent into `channel`.
-fn merge_channel(channel: &mut Channel, message: &ChannelState, out: &mut Changes) -> ChannelChanges {
+///
+/// The ids of `links` and `links_add` that are not in `channels` are dropped (a link is cosmetic): Murmur sends every
+/// channel before any link, so a conformant server loses nothing.
+fn merge_channel(
+    channel: &mut Channel,
+    message: &ChannelState,
+    channels: &BTreeMap<ChannelId, Arc<Channel>>,
+    out: &mut Changes,
+) -> ChannelChanges {
     let mut changes = ChannelChanges::default();
     if let Some(name) = &message.name {
         changes.insert_if(set(&mut channel.name, name.clone()), ChannelField::Name);
@@ -685,14 +710,29 @@ fn merge_channel(channel: &mut Channel, message: &ChannelState, out: &mut Change
     let mut links: BTreeSet<ChannelId> = if message.links.is_empty() {
         channel.links.clone()
     } else {
-        message.links.iter().copied().map(ChannelId).collect()
+        known_ids(&message.links, channels)
     };
-    links.extend(message.links_add.iter().copied().map(ChannelId));
+    links.extend(known_ids(&message.links_add, channels));
     for removed in &message.links_remove {
         links.remove(&ChannelId(*removed));
     }
     changes.insert_if(set(&mut channel.links, links), ChannelField::Links);
     changes
+}
+
+/// The ids of `raw` that name a channel of `channels`; the others are logged and dropped.
+fn known_ids(raw: &[u32], channels: &BTreeMap<ChannelId, Arc<Channel>>) -> BTreeSet<ChannelId> {
+    raw.iter()
+        .copied()
+        .map(ChannelId)
+        .filter(|id| {
+            let known = channels.contains_key(id);
+            if !known {
+                debug!(channel = id.0, "link to an unknown channel dropped");
+            }
+            known
+        })
+        .collect()
 }
 
 /// Merges a blob (comment, texture or description) into `field`; whether the field changed.
@@ -787,6 +827,7 @@ mod tests {
     #[test]
     fn user_state_creates_unknown_session() {
         let mut state = connected();
+        apply_channel(&mut state, channel_msg(3, None));
         let changes = apply_user(
             &mut state,
             UserState {
@@ -817,6 +858,161 @@ mod tests {
         assert_eq!(state.user(SessionId(10)).unwrap().channel, ROOT);
     }
 
+    /// Every user of the state is in a channel the state holds.
+    fn assert_users_resolve(state: &StateMut) {
+        for user in state.snapshot(0).users() {
+            assert!(
+                state.channel(user.channel).is_some(),
+                "user {} points at the missing channel {}",
+                user.session.0,
+                user.channel.0
+            );
+        }
+    }
+
+    #[test]
+    fn a_known_user_moved_to_an_unknown_channel_stays() {
+        let mut state = connected();
+        apply_channel(&mut state, channel_msg(0, None));
+        apply_channel(&mut state, channel_msg(2, Some(0)));
+        apply_user(
+            &mut state,
+            UserState {
+                channel_id: Some(2),
+                ..user_msg(10)
+            },
+        );
+        let changes = apply_user(
+            &mut state,
+            UserState {
+                channel_id: Some(99),
+                ..user_msg(10)
+            },
+        );
+        assert!(changes.is_empty(), "an ignored move is no change: {changes:?}");
+        assert_eq!(state.user(SessionId(10)).unwrap().channel, ChannelId(2));
+        assert_users_resolve(&state);
+    }
+
+    #[test]
+    fn a_known_user_moved_to_an_unknown_channel_still_takes_the_other_fields() {
+        let mut state = connected();
+        apply_channel(&mut state, channel_msg(0, None));
+        apply_user(&mut state, user_msg(10));
+        let changes = apply_user(
+            &mut state,
+            UserState {
+                channel_id: Some(99),
+                mute: Some(true),
+                ..user_msg(10)
+            },
+        );
+        let [Change::UserUpdated { changes, user, .. }] = changes.as_slice() else {
+            panic!("expected one UserUpdated, got {changes:?}");
+        };
+        assert_eq!(changes.iter().collect::<Vec<_>>(), [UserField::Mute]);
+        assert_eq!(user.channel, ROOT);
+    }
+
+    #[test]
+    fn a_new_user_in_an_unknown_channel_is_in_the_root() {
+        let mut state = connected();
+        apply_channel(&mut state, channel_msg(0, None));
+        let changes = apply_user(
+            &mut state,
+            UserState {
+                channel_id: Some(99),
+                ..user_msg(10)
+            },
+        );
+        assert!(matches!(changes.as_slice(), [Change::UserJoined { .. }]));
+        assert_eq!(state.user(SessionId(10)).unwrap().channel, ROOT);
+        assert_users_resolve(&state);
+    }
+
+    #[test]
+    fn a_user_moved_to_a_known_channel_moves() {
+        let mut state = connected();
+        apply_channel(&mut state, channel_msg(0, None));
+        apply_channel(&mut state, channel_msg(2, Some(0)));
+        apply_user(&mut state, user_msg(10));
+        apply_user(
+            &mut state,
+            UserState {
+                channel_id: Some(2),
+                ..user_msg(10)
+            },
+        );
+        assert_eq!(state.user(SessionId(10)).unwrap().channel, ChannelId(2));
+        assert_users_resolve(&state);
+    }
+
+    #[test]
+    fn links_to_unknown_channels_are_dropped() {
+        let mut state = connected();
+        apply_channel(&mut state, channel_msg(0, None));
+        apply_channel(&mut state, channel_msg(1, Some(0)));
+        apply_channel(&mut state, channel_msg(2, Some(0)));
+        let links = |state: &StateMut| {
+            state
+                .channel(ChannelId(1))
+                .unwrap()
+                .links
+                .iter()
+                .map(|c| c.0)
+                .collect::<Vec<_>>()
+        };
+        // `links`: the known id stays, the unknown one goes.
+        apply_channel(
+            &mut state,
+            ChannelState {
+                channel_id: Some(1),
+                links: vec![2, 99],
+                ..ChannelState::default()
+            },
+        );
+        assert_eq!(links(&state), [2]);
+        // `links_add`: an unknown id is not added.
+        apply_channel(
+            &mut state,
+            ChannelState {
+                channel_id: Some(1),
+                links_add: vec![98],
+                ..ChannelState::default()
+            },
+        );
+        assert_eq!(links(&state), [2]);
+        // A new channel's own links follow the same rule.
+        apply_channel(
+            &mut state,
+            ChannelState {
+                links: vec![1, 97],
+                links_add: vec![96, 2],
+                ..channel_msg(3, Some(0))
+            },
+        );
+        let links3: Vec<u32> = state.channel(ChannelId(3)).unwrap().links.iter().map(|c| c.0).collect();
+        assert_eq!(links3, [1, 2]);
+    }
+
+    #[test]
+    fn a_link_to_a_known_channel_is_kept() {
+        let mut state = connected();
+        apply_channel(&mut state, channel_msg(0, None));
+        apply_channel(&mut state, channel_msg(1, Some(0)));
+        apply_channel(&mut state, channel_msg(2, Some(0)));
+        let changes = apply_channel(
+            &mut state,
+            ChannelState {
+                channel_id: Some(1),
+                links_add: vec![2],
+                ..ChannelState::default()
+            },
+        );
+        assert!(matches!(changes.as_slice(), [Change::ChannelUpdated { .. }]));
+        assert!(state.channel(ChannelId(1)).unwrap().links.contains(&ChannelId(2)));
+    }
+
     #[test]
     fn user_state_without_session_is_ignored() {
         let mut state = connected();
@@ -828,6 +1024,7 @@ mod tests {
     #[test]
     fn partial_user_state_merges_present_fields_only() {
         let mut state = connected();
+        apply_channel(&mut state, channel_msg(2, None));
         apply_user(
             &mut state,
             UserState {
@@ -1178,6 +1375,9 @@ mod tests {
     fn channel_links_replace_add_and_remove() {
         let mut state = connected();
         apply_channel(&mut state, channel_msg(0, None));
+        for id in 2..=4 {
+            apply_channel(&mut state, channel_msg(id, Some(0)));
+        }
         apply_channel(
             &mut state,
             ChannelState {
