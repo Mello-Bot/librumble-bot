@@ -165,7 +165,7 @@ impl Actor {
         let store = config
             .blob_dir
             .as_deref()
-            .map(|dir| BlobStore::spawn(dir, &config.server, Arc::clone(&stats)));
+            .map(|dir| BlobStore::spawn(dir, &config.server, Arc::clone(&stats), config.limits.blob_disk_bytes));
         Self {
             blobs: BlobCache::new(config.limits.blob_cache_bytes),
             bandwidth: watch::channel(config.voice.bandwidth).0,

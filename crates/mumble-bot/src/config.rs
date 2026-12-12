@@ -292,6 +292,12 @@ pub struct ResourceLimits {
     pub max_channels: usize,
     /// Bytes of blobs kept in memory (default 8 MiB); 0 disables the in-memory cache.
     pub blob_cache_bytes: usize,
+    /// Bytes the on-disk blob cache may take in the directory of this bot's server (default 256 MiB); `None` leaves
+    /// it unbounded. When the blob files pass the cap the oldest are removed (the least recently read or written
+    /// first) until they take 90 % of it. Server directories next to it that no bot has used for 30 days are removed
+    /// too. The bound is therefore per server directory: the total on disk is the cap times the servers used in the
+    /// last 30 days. Has no effect without [`BotConfig::blob_dir`].
+    pub blob_disk_bytes: Option<u64>,
     /// Capacity of the event broadcast channel (default 1024).
     pub event_capacity: usize,
     /// Capacity of the request channel from `Bot` handles to the actor (default 256).
@@ -322,6 +328,7 @@ impl Default for ResourceLimits {
             max_users: 65_536,
             max_channels: 65_536,
             blob_cache_bytes: 8 * 1024 * 1024,
+            blob_disk_bytes: Some(256 * 1024 * 1024),
             event_capacity: 1024,
             request_queue: 256,
             lane_capacity: 256,
@@ -580,6 +587,9 @@ impl ResourceLimits {
         ];
         if let Some((name, _)) = positive.into_iter().find(|&(_, value)| value == 0) {
             return Err(ConfigError::InvalidLimit(name));
+        }
+        if self.blob_disk_bytes == Some(0) {
+            return Err(ConfigError::InvalidLimit("limits.blob_disk_bytes"));
         }
         // These size channels that allocate their slots up front or panic above their own maximum.
         let bounded = [
@@ -847,6 +857,19 @@ mod tests {
         assert_eq!(
             crate::bot::Bot::spawn(config).unwrap_err(),
             ConfigError::InvalidLimit("limits.event_capacity")
+        );
+    }
+
+    #[test]
+    fn the_blob_disk_bound_is_256_mib_by_default_and_zero_is_refused() {
+        let mut config = valid();
+        assert_eq!(config.limits.blob_disk_bytes, Some(256 * 1024 * 1024));
+        config.limits.blob_disk_bytes = None;
+        assert_eq!(config.validate(), Ok(()), "unbounded stays possible");
+        config.limits.blob_disk_bytes = Some(0);
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::InvalidLimit("limits.blob_disk_bytes"))
         );
     }
 
