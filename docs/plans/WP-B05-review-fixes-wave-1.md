@@ -1,6 +1,15 @@
 # WP-B05 — librumble-bot: review fixes, wave 1 (additive), server-certificate trust, librumble WP-L06 pin
 
-**Status:** draft, revision 1, 2026-12-11. Waiting for the adversarial review and for the owner's answers to §10.
+**Status:** revision 2, 2026-12-12. The owner answered §10 on 2026-12-12 (recorded in "Decisions" below and, by T0,
+in an amendment to ADR-0014). Revision 2 answers the adversarial review
+(`docs/plans/WP-B05-review-fixes-wave-1.review.md`, `fa6163b`; §14) and asks the owner two small confirmations
+(§10.2).
+- Revision history:
+  - revision 1 (`848eea5`, 2026-12-11): first plan;
+  - revision 2 (2026-12-12): the owner's decisions; the review's findings X1-X16, all adopted; the certificate design
+    gains the in-memory latch (X1, X2), the stop on a refused certificate (X3), a latest-value channel for the
+    bandwidth (X5), a new arm order (X4), a sweep of unused server directories (X6), `ServerCertificate::new` (X7);
+    a section "Package for near" (§6).
 
 **Origin.** The Rust review of 2026-12-11 (`docs/reviews/2026-12-11-rust-review.md`) and its register rows
 (`docs/FOLLOW-UPS.md`, rows F-R1-*). The owner split the fixes in two waves on 2026-12-11: wave 1 is additive where
@@ -12,11 +21,13 @@ ADR. This package is the bot's wave 1. Its librumble counterpart is WP-L06 (impl
   review read: `git diff --stat 52a1616 7dbde07 -- crates` is empty).
 - librumble: not changed by this package. It consumes WP-L06 (`claude/vibrant-planck-m2scxi-wp-l06`, head `3030f9e`).
 - near: not changed by this package; §6 lists what near's own package does after the bot's pull request is merged.
+- rumble: out of scope. The owner wants the same certificate flow there; that is another session's package.
 
 **Inputs.**
 - This repository: `CLAUDE.md`; `docs/reviews/2026-12-11-rust-review.md` (M1-M6, B1-B12, A1-A5, W1-W5);
   `docs/FOLLOW-UPS.md`; `docs/decisions/ADR-0014-librumble-bot.md` and its amendments; `docs/plans/WP-B01-librumble-bot.md`
-  (§3.6 for the blob store); `docs/plans/WP-B03-librumble-l03-alignment.md` (§3.4, §11 for F-B03-2); `docs/WP-B04.md`.
+  (§3.6 for the blob store); `docs/plans/WP-B03-librumble-l03-alignment.md` (§3.4, §11 for F-B03-2); `docs/WP-B04.md`;
+  the adversarial review of this plan (`fa6163b`).
 - librumble WP-L06: `porting/plans/WP-L06-review-fixes-wave-1.md` (rev. 3, in particular §3.4, §3.5, §8.2, D-14 and
   §13), `porting/decisions/ADR-0058-review-fixes-wave-1.md`, `porting/WP-L06.md`, and the sources of `connect`,
   `connect/dial.rs`, `tls.rs` and `ping.rs` at `3030f9e`.
@@ -34,6 +45,7 @@ ADR. This package is the bot's wave 1. Its librumble counterpart is WP-L06 (impl
 | `L06:` | librumble `porting/` at `3030f9e` |
 | `near:` | near `main` `fac0b0c`; `near-mumble/` = `crates/near-mumble/` |
 | `review` | `docs/reviews/2026-12-11-rust-review.md` |
+| `X<n>` | finding `X<n>` of the adversarial review of this plan (`fa6163b`) |
 | `mumble:` | `mumble-voip/mumble` `master`, read through the web on 2026-12-11, cited by function; and `mumble@ca092bfa` as cited by `L06:` §2.1 |
 | `rustls:` | rustls 0.23.48 as locked (`~/.cargo/registry`) |
 
@@ -41,31 +53,44 @@ ADR. This package is the bot's wave 1. Its librumble counterpart is WP-L06 (impl
 
 ## Decisions
 
-### Already taken by the owner (2026-12-11), respected here
+### The owner's decisions of 2026-12-11, respected here
 
 | Topic | Owner's decision |
 | --- | --- |
-| Certificate trust | Like the official Mumble client: a valid PKIX chain is accepted, otherwise a pinned certificate. Bots have no interface, so they accept certificates automatically: trust on first use (TOFU). Order: PKIX first, then TOFU. Pins are `sha256:<hex>` over the DER of the leaf certificate (ADR-0058 D-1 (d), D-2 (A), D-4 (A)) |
-| Who stores pins | The bot stores nothing. It receives pins from its configuration and reports the presented fingerprint, in the outcome of a connection and in the error of a refused one, so that near stores it per instance (near's database) |
+| Certificate trust | Like the official Mumble client: a valid PKIX chain is accepted, otherwise a pinned certificate. Bots have no interface, so they can accept certificates automatically: trust on first use (TOFU). Order: PKIX first, then TOFU. Pins are `sha256:<hex>` over the DER of the leaf certificate (ADR-0058 D-1 (d), D-2 (A), D-4 (A)) |
+| Who stores pins | The bot stores nothing on disk. It receives pins from its configuration and reports the presented fingerprint, in the outcome of a connection and in the error of a refused one, so that near stores it per instance (near's database) |
 | Waves | Wave 1 is additive where possible; M4, B4, B6-B8 are wave 2; A1 is a separate plan with an ADR |
 | librumble policy | ADR-0058 D-14 (B): the library decides no policy; the bot and near decide it |
 
-### Open, for the owner (§10)
+### The owner's decisions of 2026-12-12 (answers to §10 of revision 1 and to the review)
+
+**Overall picture (owner).** near stores no server certificate today, and the Python Mello backend accepts any
+certificate (owner's statement; `mello-backend` is not cloned on this machine, so it is not cited by line). The owner
+wants the complete flow: a certificate without a valid chain is suspect (Murmur always generates a self-signed one when
+none is configured), and a person must be able to accept it explicitly. The same holds for rumble, in another session.
+Storage per instance, the Postgres schema change, the API and the frontend action are a near package (§6); the bot
+provides the complete mechanism and stores nothing on disk.
+
+| Id | Owner's decision (2026-12-12) | Where |
+| --- | --- | --- |
+| **B05-1** changed certificate (a pin is known, the chain is not valid, the fingerprint differs) | The bot refuses with `ConnectError::UntrustedCertificate`, which carries the presented fingerprint, and **does not retry**: it stops (X3), and does not restart by itself. A person restarts it after accepting the new fingerprint in near, if they recognise it; near then passes the new pin in the configuration | §3.3.4 |
+| **B05-2** first use (no pin) | A per-instance policy in `BotConfig`, two values: `Accept` (accept, report the fingerprint, remember it in memory) and `Refuse` (refuse as in B05-1 and report the fingerprint, so a person accepts it in near before the password ever leaves). Without configuration the library behaves exactly as today (the change is additive); near will choose `Refuse` in its package | §3.3.1 |
+| **X1** | The connector remembers in memory the pin it accepted and from then on uses the checked configuration. Documented: after a restart of near the protection rests only on the pins near passes | §3.3.2 |
+| **X2** | A valid PKIX chain without pins is accepted, but the fingerprint is always reported, remembered in memory and flagged for near to store | §3.3.2, §6 |
+| **B05-3** | PKIX roots come from near's configuration. No new dependency | §3.3.3 |
+| **B05-4** | A field in `ConnectionInfo` and the constructor `ServerCertificate::new` (X7). Documented: a connector that wraps another must forward `connect_checked` | §3.3.3 |
+| **B05-6 / X4** | `biased;` in the reviewer's order: the rare arms first (requests, tasks, keep-alive, timers), then inbound, voice and blob reads. F-B03-2 is fixed by draining inbound on `Tick::Dead`. A flood test is required | §3.8 |
+| **B05-8 / X5** | A latest-value channel (`watch`) for the bandwidth | §3.7 |
+| **B05-7 / X6** | A per-server cap plus a sweep, or a process-wide cap: the planner chooses and argues; X13's details fixed | §3.10 (chosen: per-server cap plus a sweep of unused server directories) |
+| **B05-5, B05-9, B05-10** | As recommended; T10 with the full list of copies (X14) | §3.4, §3.6, §3.1 |
+| **X8-X16** | All adopted | §14 |
+
+### Still open (§10.2)
 
 | Id | Question | Recommendation |
 | --- | --- | --- |
-| **B05-1** | A server presents a certificate with neither a valid PKIX chain nor a configured pin (it changed): refuse and report, or accept and report? | **A**: refuse, report the presented pin; a human accepts it in near |
-| **B05-2** | First connection, no pin, invalid chain | **A**: accept (TOFU), report it as first use; a stricter per-instance setting exists but is off |
-| **B05-3** | Where PKIX trust anchors come from | **A**: from the configuration (near supplies them); the bot adds no dependency |
-| **B05-4** | How a successful connection reports the certificate | **A**: a field of `ConnectionInfo`, read at `Event::Connected`; no new event |
-| **B05-5** | M1: a `UserState` names an unknown channel | **A**: the same rule as channels: a known user keeps its channel, a new user goes to the root; unknown link ids are dropped |
-| **B05-6** | B2: the actor's `select!` | **A**: `biased;`, requests first, keep-alive last |
-| **B05-7** | B5: the on-disk blob cache | **A**: a size cap (default 256 MiB), oldest files removed first |
-| **B05-8** | B1: `set_bandwidth` when the voice task cannot take the command | **A**: send it on the control reserve; correct the doc |
-| **B05-9** | M6: the fake's unbounded channels | **A**: justify them in place, plus an opt-in bounded inbound queue and one back-pressure test |
-| **B05-10** | Adopt the small WP-L06 helpers in the pin-move task (`PingStats::from`, wiping `CryptSetup` copies) | **A**: yes |
-
----
+| **B05-11** | "Without configuration, as today": the default `BotConfig::trust` is `None` (no check, no memory, no refusal; only the report). Confirm that the in-memory latch of X1 applies only when a `ServerTrust` is set | **Yes** |
+| **B05-12** | `FirstUse::Accept` with PKIX roots: a server that once presented a valid chain is later remembered by its pin too. Confirm that a later valid chain with a **different** pin replaces the remembered one (renewal, PKIX first) | **Yes** |
 
 ## 1. Goal, scope and non-goals
 
@@ -73,7 +98,7 @@ ADR. This package is the bot's wave 1. Its librumble counterpart is WP-L06 (impl
 
 Fix the bot's wave-1 findings of the 2026-12-11 review without breaking `near-mumble`, verify the server certificate
 with the tools of librumble L10, use librumble's address loop and budget hook (L9) instead of the bot's copy, and move
-the librumble pin to the merge commit of WP-L06.
+the librumble pin to the merge commit of WP-L06 (`27e057e`).
 
 ### In scope
 
@@ -99,7 +124,7 @@ the librumble pin to the merge commit of WP-L06.
 - **A1-A5, W1, W3-W5:** upstream rows, unchanged. W2 closes with M2.
 - **M5** (a snapshot per batch): `owner`, in neither wave.
 - **B9-B12:** not in wave 1 (F-R1-B9 stays open).
-- **Storage of pins:** near's (its own package, §6). The bot has no file, database or cache of certificates.
+- **Storage of pins:** near's (its own package, §6). The bot has no file or database of certificates; it only remembers accepted pins in memory for the life of a connector (X1, §3.3.2).
 - **Decoded voice:** the bot only receives raw Opus (`bot:src/config.rs:131-146`, `VoiceReceive::{Off, Raw}`), so
   the decoder cap of L5 (`VoiceSession::set_max_decoders`) has no decoder to cap: the bot calls only
   `decode_packet_raw_ref`/`decode_tunnel_packet_raw_ref` (`bot:src/voice/task.rs:529, 568`). Nothing to do; stated
@@ -174,30 +199,32 @@ the client asks.
 
 ### 3.1 The pin move and the small WP-L06 helpers (T9, T10)
 
-- **Before WP-L06 merges**, the implementer develops the tasks that need it (T10-T14) with an **uncommitted**
-  `.cargo/config.toml` (listed in `.gitignore`, `CLAUDE.md`, "Co-developing with librumble"):
+- **WP-L06 is merged** on librumble `main` (Mello-Bot/librumble#11): merge commit
+  **`27e057e010adca3a7d57b58dcf231ca53e066175`**. Between the reviewed head `3030f9e` and the merge there are three
+  commits: `89d2202` `fix(tls): accept a colon in a pin only between bytes` (the parser of `CertificatePin`, which the
+  bot's `FromStr` delegates to), `7aa6477` and `efcfdde` (documentation only). No signature this plan cites changed.
+- **T9** moves the root `Cargo.toml` `rev` from `ac75709` to `27e057e` and runs `cargo update -p mumble-client`.
+  Expected lockfile effect (ADR-0058 "Dependencies"): the three librumble git packages move; `mumble-client` gains an
+  edge to `aws-lc-rs`, `mumble-proto` an edge to `zeroize`; no crates.io package is added. `cargo deny check` runs (if
+  `cargo-deny` is not installed, the work log says so and the reviewer runs it).
+- **Development needs no local `[patch]`**: the tasks that use WP-L06 (T10-T14) start after T9 on the real pin. A
+  `[patch]` (uncommitted, `CLAUDE.md` "Co-developing with librumble") is only for intermediate checks against a librumble
+  branch, if one is ever needed.
+- **T10 (B05-10, X14)**: `publish_crypt` builds the counters with `PingStats::from(self.session.crypt_state())`
+  (`bot:src/voice/task.rs:421-429`). The prost `CryptSetup` has `Zeroize` but no `Drop` (ADR-0058 D-9 (A)), so each copy
+  the bot owns is wiped with an explicit `zeroize()` where it ends. The copies, found with `grep -n CryptSetup src/`:
 
-  ```toml
-  [patch."https://github.com/Mello-Bot/librumble"]
-  mumble-client = { path = "/path/to/librumble-wp-l06/crates/mumble-client" }
-  ```
+  | Copy | Where it is created | Wiped |
+  | --- | --- | --- |
+  | `HandshakeOutcome::crypt_setup` | the handshake (`bot:src/connect.rs:429`) | by the actor after `Live::start` (`bot:src/actor/mod.rs:373`) |
+  | `Message::CryptSetup` among the `early` messages | `bot:src/connect.rs:446-449` | by the actor after applying `early` (`bot:src/actor/mod.rs:335-351`) |
+  | the inbound `Message::CryptSetup` of a live connection | the reader (`io/inbound.rs`) | by the actor after `forward_to_voice` and `state.apply` (`bot:src/actor/live.rs:374-395`, `:531-533`) |
+  | the clone forwarded to the voice task, `VoiceCommand::CryptSetup(Box<_>)` | `bot:src/actor/live.rs:533` | by the voice task after `apply_crypt_setup_update` (`bot:src/voice/task.rs:357`, `:400-417`) |
+  | the decrypt-IV reply and the resync request, `VoiceToActor::SendCryptSetup` → `WriterJob::CryptSetup` | `bot:src/voice/task.rs:405-408`, `:542` | by the writer after `send_raw` (`bot:src/io/writer.rs:133-134`); a job that the actor fails to queue (`bot:src/actor/live.rs:282-286`) is wiped there |
 
-  No commit of those tasks is pushed before T9 is committed: a commit that only compiles with a local patch would break
-  `main`'s history for anyone bisecting. The tasks that do not need WP-L06 (T1-T8) are committed and pushed at the
-  current pin `ac75709`.
-- **T9** moves the root `Cargo.toml` `rev` from `ac75709` to **the merge commit of WP-L06 on librumble `main`**
-  (Mello-Bot/librumble, the pull request of `claude/vibrant-planck-m2scxi-wp-l06`), recorded with its full hash in the
-  commit message and in the work log, and runs `cargo update -p mumble-client`. Expected lockfile effect (from
-  ADR-0058 "Dependencies"): the three librumble git packages move; `mumble-client` gains an edge to `aws-lc-rs`,
-  `mumble-proto` an edge to `zeroize`; no crates.io package is added. `cargo deny check` runs (if `cargo-deny` is not
-  installed, the work log says so and the reviewer runs it). If the merge commit differs from `3030f9e` by more than a
-  merge (a rebase, review fixes), T9 lists the commits between them.
-- **T10 (B05-10)**: `publish_crypt` builds the counters with `PingStats::from(self.session.crypt_state())`
-  (`bot:src/voice/task.rs:421-429`); the actor wipes the `CryptSetup` of the handshake outcome once the voice session
-  is built (`outcome.crypt_setup`, used at `bot:src/actor/mod.rs:373`, wiped right after `Live::start`), and the voice
-  task wipes each forwarded `CryptSetup` after `apply_crypt_setup_update` (`bot:src/voice/task.rs:400-417`) and each
-  decrypt-IV reply after the writer has sent it (`WriterJob::CryptSetup`, `bot:src/io/writer.rs:23-24`). The prost type
-  has `Zeroize` but no `Drop` (ADR-0058 D-9 (A)), so the wipe is an explicit `zeroize()` call at those sites.
+  A command dropped by a full channel (`try_send` error) is wiped through the error's `into_inner()` where the code
+  already recovers it, otherwise it is freed unwiped: that residual is librumble's R-1 and F-R1-4b (read-path copies)
+  and is named in the work log. Tests where a hook exists: the handshake outcome and the voice command (§5.2).
 
 ### 3.2 M2: the address loop and the budget through `connect_host_with` (T11)
 
@@ -250,56 +277,84 @@ let (stream, address) = link::connect_host_with(&server.host, server.port, tls, 
 **Standards followed.** Nothing here is a mechanism of the bot's own: PKIX path validation (RFC 5280) with the server
 name checked (RFC 6125), done by rustls's `WebPkiServerVerifier`; certificate pinning (OWASP Pinning Cheat Sheet;
 RFC 7469 §2.4 for a pin as a named hash; RFC 6698 DANE-EE "3 0 1", SHA-256 of the full end-entity certificate); trust
-on first use, as SSH host keys (RFC 4251 §4.1); the official client's combination, PKIX first (§2.3). librumble provides
-the parts (ADR-0058 D-1 (d)); the bot adds only the policy an unattended client needs, which ADR-0058 D-14 (B) hands to
-it.
+on first use, as SSH host keys (RFC 4251 §4.1: remember the first key, refuse a different one later); the official
+client's combination, PKIX first (§2.3). librumble provides the parts (ADR-0058 D-1 (d)); the bot adds only the policy
+an unattended client needs, which ADR-0058 D-14 (B) hands to it.
 
 #### 3.3.1 The policy
 
-Acceptance is the union "valid PKIX chain **or** a configured pin", whatever the order; the order "PKIX first" decides
-only what the bot reports when both hold (see `TrustBasis`). With B05-1 A and B05-2 A recommended:
+`BotConfig::trust: Option<ServerTrust>`.
 
-| Pins configured | Roots configured | Chain valid for the host | Leaf matches a pin | Outcome | Reported |
-| --- | --- | --- | --- | --- | --- |
-| none | none | — | — | accepted | `TrustBasis::FirstUse` |
-| none | yes | yes | — | accepted | `TrustBasis::Pkix` |
-| none | yes | no | — | accepted with `FirstUse::Accept` (default); refused with `FirstUse::Refuse` | `FirstUse` / `UntrustedReason::NotValid` |
-| some | any | any | yes | accepted | `TrustBasis::Pinned` |
-| some | yes | yes | no | accepted | `TrustBasis::Pkix` (a renewed public certificate; near may update its pin) |
-| some | none or yes | no | no | **refused (B05-1 A)** | `ConnectError::UntrustedCertificate { reason: Changed, presented, .. }` |
+- **`None` (the default): exactly today's behaviour (B05-2, "additive").** The accept-any configuration
+  (`mumble_client::tls::client_config()`, or the identity's), no refusal, no memory. The only addition is the report:
+  `ConnectionInfo::server_certificate = Some(ServerCertificate { pin, trust: TrustBasis::NotChecked })`. B05-11 asks the
+  owner to confirm that the latch is not part of the default.
+- **`Some(trust)`: the owner's flow.** Acceptance is "valid PKIX chain **or** a known pin" (configured pins plus the
+  pin the connector remembers, §3.3.2); otherwise `trust.first_use` decides when no pin is known, and a known pin that
+  does not match means the certificate changed.
 
-"No pins, no roots, `FirstUse::Refuse`" trusts nothing: `BotConfig::validate` refuses it (`TrustError::NothingTrusted`),
-so a bot cannot be configured to fail every connection silently.
+| Known pins (configured or remembered) | Roots | Chain valid for the host | Leaf matches a known pin | Outcome | Reported | Remembered |
+| --- | --- | --- | --- | --- | --- | --- |
+| none | none | — | — | `FirstUse::Accept`: accepted; `Refuse`: refused, bot stops | `FirstUse` / `UntrustedCertificate { reason: NotValid }` | the pin (if accepted) |
+| none | yes | yes | — | accepted | `Pkix` | the pin (X2) |
+| none | yes | no | — | `Accept`: accepted; `Refuse`: refused, bot stops | `FirstUse` / `UntrustedCertificate { reason: NotValid }` | the pin (if accepted) |
+| some | yes | yes | any | accepted | `Pkix` (PKIX first, X8) | the pin, replacing a remembered one (B05-12) |
+| some | none, or yes but invalid | no | yes | accepted | `Pinned` | unchanged |
+| some | none, or yes but invalid | no | no | **refused, bot stops (B05-1)** | `UntrustedCertificate { reason: Changed }` | unchanged |
 
-The default `ServerTrust` (no pins, no roots, `FirstUse::Accept`) accepts every certificate, which is today's behaviour
-(`mumble_client::tls::client_config()`, librumble's accept-any verifier): a consumer that sets nothing sees no
-behaviour change, only the new report.
+With `Some(trust)`, `FirstUse::Refuse`, no pins and no roots, every server is refused once with its fingerprint: that is
+the intended "fetch the fingerprint, let a person accept it" flow, not a misconfiguration. Revision 1's
+`TrustError::NothingTrusted` is therefore dropped.
 
-#### 3.3.2 Where the check runs
+**Residual of `FirstUse::Accept` (stated in the rustdoc, X2):** on the first connection of a connector (no pin known),
+an attacker in the network path can present a self-signed certificate; it is accepted as `FirstUse` and the password
+and tokens go to the attacker, even with roots configured (a public server is then "downgraded" to first use). This is
+inherent to trust on first use; `FirstUse::Refuse`, which near will use, has no such window. near must also treat a
+`FirstUse` report for an instance that already has a stored pin as an alarm, never as an update (§6).
 
-Two TLS client configurations, built once per connector from the identity's configuration (or librumble's default)
-and shared by every attempt through `Arc`:
+#### 3.3.2 Where the check runs, and the in-memory latch (X1, X2)
 
-- **checked** (when the policy can refuse: pins configured, or `FirstUse::Refuse`): a clone of the base configuration
-  with `pin_or_pkix_server_certificate(config, pins, roots)` when roots are configured, else
-  `pin_server_certificate(config, pins)`. A refusal happens **inside the TLS handshake**: nothing of the Mumble protocol
-  is written, the password never leaves, and the client certificate is not sent (L06 §3.5, "Verifiers"). The
-  presented pin comes from `ConnectError::pin_mismatch()` → `CertificatePinMismatch::presented_pin(algorithm)`.
-- **open** (no pins and `FirstUse::Accept`): the base configuration as today (accept-any, the handshake signature is
-  still verified).
+Two kinds of TLS client configuration, built from the identity's configuration (or librumble's default) and shared by
+the attempts through `Arc`:
 
-After a successful handshake the connector reads the leaf with `tls::peer_certificates`, computes the presented pin
-with the configured algorithm, and classifies:
-- a leaf that matches a configured pin is `Pinned` (`CertificatePin::matches`);
-- otherwise, when roots are configured, the chain is checked with rustls's `WebPkiServerVerifier::verify_server_cert`
-  (end entity, intermediates, `ServerName` of the host, no OCSP, `UnixTime::now()`; `rustls:src/webpki/server_verifier.rs:232-239`):
-  valid is `Pkix`;
-- otherwise `FirstUse` (open configuration only; with the checked configuration the handshake would have failed).
+- **checked**, used whenever the policy can refuse, that is whenever a pin is known or `FirstUse::Refuse` is set:
+  - roots configured: `pin_or_pkix_server_certificate(config, known_pins, roots)` (pins may be empty, `lib:tls.rs:621`);
+  - no roots, pins known: `pin_server_certificate(config, known_pins)`;
+  - no roots, no pins, `Refuse`: `pin_server_certificate(config, vec![NO_MATCH])`, where `NO_MATCH` is the SHA-256 pin
+    of 32 zero bytes. No certificate has that digest (finding one is a SHA-256 preimage), so the verifier refuses every
+    certificate **inside the TLS handshake** and the refusal carries the presented pin. It exists because librumble's
+    `pin_server_certificate` refuses an empty pin list (`NoPins`, fail-closed by design); a librumble helper "refuse
+    every certificate and report it" is registered upstream (§12).
+  A refusal happens inside the TLS handshake: nothing of the Mumble protocol is written, the password never leaves,
+  and the client certificate is not sent (L06 §3.5; the review verified it in rustls, "Owner decisions: the adversary's
+  position", "Refusal inside the handshake"). Session resumption cannot bypass it: rustls resumes only with the same
+  verifier instance (`rustls:src/client/hs.rs:1136`, `:1182`), and each configuration has its own.
+- **open**, used only when no pin is known and `FirstUse::Accept` is set: the base configuration (accept-any; the
+  handshake signature is still verified).
 
-**The classification never decides acceptance.** On the checked path librumble's verifier has decided; on the open path
-the policy accepts every certificate by definition and the classification only labels it. This keeps the bot's code
-out of the security decision. A small librumble helper that reports which path accepted (pin or PKIX) would remove the
-bot's second PKIX run; it is registered upstream (§12), not needed for wave 1.
+**The latch.** `TcpTlsConnector` keeps, behind a `std::sync::Mutex` (never held across an `.await`), a map from the
+server (`host` lower-cased, `port`) to `Latched { pin: CertificatePin, checked: Arc<rustls::ClientConfig> }`. After a
+connection accepted as `FirstUse` or `Pkix` with a pin that is not configured, the connector builds the checked
+configuration for configured pins plus that pin, and stores it. Every later attempt to that server uses it. So:
+
+- a reconnect after a first use refuses a different, invalid certificate (`Changed`, the bot stops): X1;
+- a server that showed a valid chain once is held to its pin too when a later chain is not valid: X2;
+- a valid chain with a different pin is still accepted (PKIX first) and replaces the remembered pin (B05-12).
+
+The latch is memory, not storage: it lives as long as the connector (near builds one per bot,
+`near-mumble/src/lib.rs:52-54`) and is lost when near restarts or respawns the bot. **After a restart the protection
+rests only on the pins near passes** (stated in the rustdoc of `ServerTrust` and in §6). The map is bounded by the
+number of servers a connector is used for (one in near). Clones of a `TcpTlsConnector` share it (`Arc`).
+
+**Classification** after a successful handshake (it never decides acceptance: on the checked path librumble's verifier
+decided; on the open path the policy accepts by definition):
+1. roots configured and `WebPkiServerVerifier::verify_server_cert` succeeds on the presented chain for the host (no
+   OCSP, `UnixTime::now()`; `rustls:src/webpki/server_verifier.rs:232-239`) → `Pkix` (PKIX first, X8);
+2. else the leaf matches a known pin (`CertificatePin::matches`) → `Pinned`;
+3. else → `FirstUse` (reachable only on the open path).
+
+A librumble helper reporting which path of `pin_or_pkix_server_certificate` accepted would remove the bot's second PKIX
+run; registered upstream (§12).
 
 #### 3.3.3 Public API (all additive)
 
@@ -307,7 +362,7 @@ New module `mumble_bot::trust` (`bot:src/trust.rs`):
 
 ```rust
 /// The hash a [`CertificatePin`] is computed with. A closed set chosen by the configuration; the server has no say
-/// in it (RFC 7696). Maps one-to-one onto `mumble_client::tls::PinAlgorithm` in one private function.
+/// in it (RFC 7696). Maps onto `mumble_client::tls::PinAlgorithm` in one private function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum PinAlgorithm {
@@ -339,18 +394,21 @@ pub enum PinParseError {
     WrongLength { algorithm: PinAlgorithm, expected: usize, found: usize },
 }
 
-/// What a bot does with a server it has no pin for and whose chain is not valid.
+/// What a bot does with a server for which it knows no pin and whose chain is not valid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum FirstUse {
-    /// Accept and report it as [`TrustBasis::FirstUse`] (trust on first use; the default).
+    /// Accept, report it as [`TrustBasis::FirstUse`] and remember the pin in memory (the default of
+    /// `ServerTrust`). The password goes to a server that was not verified: see the type's documentation.
     #[default]
     Accept,
-    /// Refuse it with [`UntrustedReason::NotValid`]; the presented pin is in the error.
+    /// Refuse it with [`UntrustedReason::NotValid`]; the presented pin is in the error and the bot stops.
     Refuse,
 }
 
-/// How a bot trusts the server certificate.
+/// How a bot trusts the server certificate. Set in `BotConfig::trust`; `None` there means "no check" (today's
+/// behaviour). The pins a connector accepts are remembered in memory for its lifetime only: after a restart the
+/// protection rests on `pins` alone.
 ///
 /// `Debug` prints the pins and the number of roots.
 #[derive(Clone, Default)]
@@ -360,9 +418,9 @@ pub struct ServerTrust {
     pub pins: Vec<CertificatePin>,
     /// Trust anchors for PKIX validation; `None`: no PKIX path.
     pub roots: Option<Arc<rustls::RootCertStore>>,
-    /// The rule for a server with no pin and no valid chain.
+    /// The rule for a server with no known pin and no valid chain.
     pub first_use: FirstUse,
-    /// The algorithm of the presented pin the bot reports (default SHA-256).
+    /// The algorithm of the presented pin the bot reports and remembers (default SHA-256).
     pub pin_algorithm: PinAlgorithm,
 }
 impl ServerTrust {
@@ -377,11 +435,13 @@ impl ServerTrust {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TrustBasis {
-    /// The chain is valid for the host under the configured roots and matched no pin.
+    /// No `ServerTrust` is configured: every certificate is accepted, as without this module.
+    NotChecked,
+    /// The chain is valid for the host under the configured roots (reported first, even when a pin also matches).
     Pkix,
-    /// The leaf matches a configured pin.
+    /// The leaf matches a configured or remembered pin, and the chain is not valid (or no roots are configured).
     Pinned,
-    /// No pin, no valid chain: accepted by [`FirstUse::Accept`]. The consumer records the pin.
+    /// No known pin, no valid chain: accepted by [`FirstUse::Accept`]. The consumer stores the pin.
     FirstUse,
 }
 
@@ -389,19 +449,23 @@ pub enum TrustBasis {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ServerCertificate {
-    /// The pin of the presented leaf, with [`ServerTrust::pin_algorithm`].
+    /// The pin of the presented leaf, with [`ServerTrust::pin_algorithm`] (SHA-256 without a `ServerTrust`).
     pub pin: CertificatePin,
     /// Why it was accepted.
     pub trust: TrustBasis,
+}
+impl ServerCertificate {
+    /// For connectors and tests outside this crate (X7).
+    pub fn new(pin: CertificatePin, trust: TrustBasis) -> Self;
 }
 
 /// Why a server certificate was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum UntrustedReason {
-    /// Pins are configured, the leaf matches none, and the chain is not valid: the certificate changed.
+    /// A pin is known (configured or remembered), the leaf matches none, and the chain is not valid.
     Changed,
-    /// No pin is configured, the chain is not valid, and [`FirstUse::Refuse`] is set.
+    /// No pin is known, the chain is not valid, and [`FirstUse::Refuse`] is set.
     NotValid,
 }
 impl fmt::Display for UntrustedReason {}
@@ -410,34 +474,39 @@ impl fmt::Display for UntrustedReason {}
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum TrustError {
-    /// `roots` holds no trust anchor.
+    /// `roots` holds no trust anchor (rustls's `VerifierBuilderError::NoRootAnchors`).
     EmptyRoots,
-    /// No pin, no roots and `FirstUse::Refuse`: no certificate could ever be accepted.
-    NothingTrusted,
-    /// rustls refused to build the PKIX verifier; its text.
+    /// rustls refused to build the PKIX verifier for another reason; its text. A string because
+    /// `VerifierBuilderError` is neither `Clone` nor `PartialEq`, which `ConfigError` derives (`bot:src/config.rs:28`).
     Verifier(String),
 }
 ```
+
+**`PinAlgorithm` mapping (X9).** librumble's `PinAlgorithm` is `#[non_exhaustive]` (`lib:tls.rs:237-242`). The bot's
+`FromStr` parses with librumble and then **refuses** a pin whose algorithm does not map to a bot variant
+(`PinParseError::UnknownAlgorithm`), so every wrapped pin has a bot algorithm and the wildcard arm of the private map
+from librumble to the bot is unreachable (a comment says why; no `unreachable!`, the arm returns the default and is
+covered by a test that the parse refuses first).
 
 Additions to existing types:
 
 | Type | Addition | Why it is additive |
 | --- | --- | --- |
-| `config::BotConfig` | `pub trust: ServerTrust` (default `ServerTrust::default()`), `with_trust(self, ServerTrust)` | `#[non_exhaustive]` struct (`bot:src/config.rs:338-340`) |
-| `config::ConfigError` | `Trust(TrustError)`, from `validate` | `#[non_exhaustive]` enum (`:28-30`) |
+| `config::BotConfig` | `pub trust: Option<ServerTrust>` (default `None`), `with_trust(self, ServerTrust)` | `#[non_exhaustive]` struct (`bot:src/config.rs:338-340`) |
+| `config::ConfigError` | `Trust(TrustError)`; `validate` builds the checked configuration once on a throw-away base, so the error surfaces at `Bot::spawn` (X10) | `#[non_exhaustive]` enum (`:28-30`) |
 | `connect::ConnectError` | `UntrustedCertificate { presented: CertificatePin, reason: UntrustedReason, #[source] source: Arc<io::Error> }`, text "the server certificate {presented} is not trusted: {reason}" | `#[non_exhaustive]` enum (`bot:src/connect.rs:127-129`); `Clone` kept (`Arc`) |
-| `state::ConnectionInfo` | `pub server_certificate: Option<ServerCertificate>` (`None` for a transport without TLS, such as the fake) | `#[non_exhaustive]` struct (`bot:src/state/mod.rs:204-206`); its hand-written `Debug` gains the field |
+| `state::ConnectionInfo` | `pub server_certificate: Option<ServerCertificate>` (`None` for a connector that reports nothing, such as the fake) | `#[non_exhaustive]` struct (`bot:src/state/mod.rs:204-206`); its hand-written `Debug` gains the field |
 | `connect::Connector` | provided method `connect_checked` (below) | a provided method; near's implementations keep compiling |
-| `connect::Connected` | new struct, `#[non_exhaustive]`, `transport` and `certificate` fields, `Connected::new(transport)`, `with_certificate` | new type |
-| `connect::TcpTlsConnector` | `with_trust(self, &ServerTrust) -> Result<Self, ConfigError>`; `from_config` reads `config.trust` | new method; `from_config` keeps its signature |
+| `connect::CheckedTransport` | new struct, `#[non_exhaustive]`: `transport`, `certificate`; `CheckedTransport::new(transport)`, `with_certificate(self, ServerCertificate)` (X16: not `Connected`, which `Event` and `ConnectionStatus` use) | new type |
+| `connect::TcpTlsConnector` | `with_trust(self, ServerTrust) -> Result<Self, ConfigError>`; `from_config` reads `config.trust` | new method; `from_config` keeps its signature |
 
 ```rust
 /// A connected transport and what the connector learnt about the server's certificate.
 #[derive(Debug)]
 #[non_exhaustive]
-pub struct Connected {
+pub struct CheckedTransport {
     pub transport: Transport,
-    /// `None` when the transport has no TLS (an in-memory connector).
+    /// `None` when the connector reports nothing (an in-memory connector).
     pub certificate: Option<ServerCertificate>,
 }
 
@@ -445,54 +514,53 @@ pub trait Connector: Send + Sync + 'static {
     fn connect<'a>(&'a self, server: &'a ServerAddress, budget: &'a ConnectionBudget)
         -> Pin<Box<dyn Future<Output = Result<Transport, ConnectError>> + Send + 'a>>;
 
-    /// Like [`Connector::connect`], with the certificate report. The bot calls this one. The default calls
-    /// `connect` and reports no certificate; [`TcpTlsConnector`] implements it.
+    /// Like [`Connector::connect`], with the certificate report. The bot calls this one. The default calls `connect`
+    /// and reports no certificate; [`TcpTlsConnector`] implements it. **A connector that wraps another must forward
+    /// this method** (not only `connect`), or the report, the refusal and the remembered pin of the inner connector are
+    /// lost (X7).
     fn connect_checked<'a>(&'a self, server: &'a ServerAddress, budget: &'a ConnectionBudget)
-        -> Pin<Box<dyn Future<Output = Result<Connected, ConnectError>> + Send + 'a>> {
-        Box::pin(async move { self.connect(server, budget).await.map(Connected::new) })
+        -> Pin<Box<dyn Future<Output = Result<CheckedTransport, ConnectError>> + Send + 'a>> {
+        Box::pin(async move { self.connect(server, budget).await.map(CheckedTransport::new) })
     }
 }
 ```
 
-`TcpTlsConnector::connect` becomes `connect_checked` without the report, so both entry points run the same checks.
+`TcpTlsConnector::connect` is `connect_checked` without the report, so both entry points run the same checks and the
+same latch.
 
-**Why a provided method instead of a `Transport` field (B05-4 context):** `Transport` has public fields and no
-`#[non_exhaustive]` (`bot:src/connect.rs:47-55`), and near builds it with struct literals in four test files (§2.4); a
-field is breaking. The `AsyncStream` trait has a blanket impl (`:40-42`), so it cannot learn about TLS either. Wave 2
-may fold `Connected` into `Transport`.
+**Why a provided method instead of a `Transport` field:** `Transport` has public fields and no `#[non_exhaustive]`
+(`bot:src/connect.rs:47-55`), and near builds it with struct literals in four test files (§2.4); a field is breaking.
+The `AsyncStream` trait has a blanket impl (`:40-42`), so it cannot learn about TLS either. Wave 2 may fold
+`CheckedTransport` into `Transport` (§12).
 
-**Why the bot wraps `CertificatePin`:** the review's M4 asks for the bot's own types at the boundary; a re-export of
-`mumble_client::tls::CertificatePin` would add one more `mumble-client` type to the bot's semver, which wave 2 removes
-for the others (§11). `rustls::RootCertStore` is in the API like `rustls::ClientConfig` already is
-(`Identity::tls_config`, `bot:src/identity.rs:88`); rustls is a direct dependency, and its semver already reaches near.
+**Why the bot wraps `CertificatePin`:** the review's M4 asks for the bot's own types at the boundary; a re-export would
+add one more `mumble-client` type to the bot's semver. `rustls::RootCertStore` is in the API like `rustls::ClientConfig`
+already is (`Identity::tls_config`, `bot:src/identity.rs:88`).
 
-#### 3.3.4 Errors, retries, logs
+#### 3.3.4 Errors, the stop, logs
 
 - `from_link` maps `link::ConnectError::Tls(e)` whose `pin_mismatch()` is `Some(m)` to `UntrustedCertificate {
-  presented: m.presented_pin(algorithm) (wrapped), reason, source: Arc::new(e) }`, `reason` = `Changed` when pins are
-  configured, `NotValid` otherwise. The pin mismatch is read before `e` moves.
-- **Retries:** a refused certificate cannot be cured by retrying before the configuration changes, so
-  `retry_delay` (`bot:src/actor/mod.rs:443-456`) treats it like a configuration reject and follows
-  `ReconnectPolicy::on_reject` (`RejectPolicy::SlowRetry` by default: the next attempt after `max_delay`, 60 s). With
-  `Bot::connect`, the first attempt's error goes to the caller as for any error (`:410-425`). The certificate may
-  change back (a load balancer with two certificates); the slow retry notices that without spending the budget.
-- The rustdoc of `RejectPolicy` gains the sentence; its variants do not change.
+  presented: m.presented_pin(algorithm) (wrapped), reason, source: Arc::new(e) }`, `reason` = `Changed` when a pin was
+  known for the attempt (configured or remembered), `NotValid` otherwise. The mismatch is read before `e` moves.
+- **The bot stops (B05-1, X3).** `retry_delay` (`bot:src/actor/mod.rs:443-456`) returns `None` for
+  `UntrustedCertificate`, whatever `ReconnectPolicy` says: the event is `ConnectFailed { retry_in: None, .. }`, the
+  status becomes `Stopped`, and nothing more is attempted, so no budget slot and no Murmur-counted connection is spent
+  on a server whose certificate a person must look at. With `Bot::connect` the first attempt's error goes to the caller
+  as for any error (`:410-425`). The rustdoc of `ReconnectPolicy` says so. Restarting is near's (a person accepts the
+  fingerprint, near respawns the bot with the new pin).
+- **Run-time configuration error (X10).** `validate` already built the checked configuration, so its failure at
+  connect time is unreachable; the connector still keeps the error rather than falling back to the open configuration
+  (fail closed), and `retry_delay` stops on `ConnectError::Config(ConfigError::Trust(_))` as well.
 - **Logs:** `info!(pin = %pin, basis = ?basis, "server certificate accepted")` after the handshake; `warn!` with the
-  presented pin on a refusal. A pin is the hash of a public certificate, not a secret.
-- **Validation:** `BotConfig::validate` builds nothing it does not need, but checks `TrustError::EmptyRoots`
-  (`RootCertStore::is_empty`) and `NothingTrusted`. `TcpTlsConnector::from_config` stays infallible: if building the
-  checked configuration fails anyway (`VerifierBuilderError`), the connector keeps the error and every attempt fails
-  with `ConnectError::Config(ConfigError::Trust(..))`; it **never** falls back to the open configuration (fail closed).
+  presented pin and the reason on a refusal; `info!` when a pin is remembered. A pin is the hash of a public
+  certificate, not a secret.
 
-#### 3.3.5 The flow for near (TOFU in near's database)
+#### 3.3.5 The flow for near
 
-1. near spawns the bot with the pins it stored for the instance (none the first time) and, if B05-3 A, its roots.
-2. Connected: near reads `state.connection().server_certificate` from `Event::Connected`
-   (`near-mumble/src/pump.rs:212`); `TrustBasis::FirstUse` → store `pin.to_string()` for the instance; `Pkix` → store
-   or update it (near's choice; harmless, PKIX comes first); `Pinned` → nothing.
-3. Refused: `Event::ConnectFailed { error }` with `UntrustedCertificate { presented, reason: Changed, .. }` → near
-   shows the instance as "certificate changed" with `presented`; an administrator who accepts it makes near store the
-   new pin and restart the bot with it (the pins are part of the immutable `BotConfig`).
+near's side is §6. In short: near passes its stored pins (and, if it wants, roots) with `FirstUse::Refuse`; a refusal
+with `NotValid` or `Changed` stops the bot and carries the fingerprint for a person to accept; on `Connected` near
+stores the pin when the basis is `FirstUse` or `Pkix` (X2: mandatory, not optional), and raises an alarm on a
+`FirstUse` for an instance that already has a pin (it must not happen; X1).
 
 ### 3.4 M1: no dangling channel id from `UserState` and links (T2)
 
@@ -516,9 +584,10 @@ The rule of channels applied to users and links (B05-5 A):
 
 `Display` is implemented for `DenialKind`, `NoEffectReason`, `RejectKind` and `Permissions`; `Denial`,
 `NotApplied::NoEffect` and `ConnectError::Rejected` use them. The wording follows the official client's messages
-(`mumble:src/mumble/Messages.cpp`, `MainWindow::msgPermissionDenied` and `msgReject`) in the third person, and **never
-prints user content**: the channel or user name a `ChannelName`/`UserName` denial carries is omitted (the crate's rule
-that user content is not logged; these texts end up in logs and in MPS statuses).
+(`mumble:src/mumble/Messages.cpp`, `MainWindow::msgPermissionDenied` and `msgReject`) in the third person. **The bot adds no name of its own**: the channel or user name a `ChannelName`/`UserName` denial
+carries is omitted (the crate's rule that user content is not logged; these texts end up in logs and in MPS statuses).
+The server's `reason` is printed as the server sent it, as before; for `DenyType::Text` and for reasons written by
+server scripts it may contain names (X11).
 
 | Value | Text |
 | --- | --- |
@@ -547,8 +616,8 @@ takes the permission names from `ChanACL::permName` in `mumble:src/ChanACL.cpp` 
 
 **Behaviour change for near:** the denial text in `PlatformOutcome::Denied` and in the MPS `PermissionDenied` status
 changes from Rust `Debug` (for example `Permission { permission: Permissions(4), channel: ChannelId(3), subject: None }`)
-to the table's text. near announces it (§6); the Python backend never produced the `Debug` form, so no compatibility is
-lost.
+to the table's text. near announces it (§6). What the Python backend sent to plugins for a denial could not be checked here
+(`mello-backend` is not cloned on this machine); WP-N31 compares (X11).
 
 ### 3.6 M6: the fake's channels (T8, B05-9 A)
 
@@ -564,38 +633,54 @@ lost.
 - **One back-pressure test** in `mumble-bot` (below, §5) uses it.
 - `docs/FOLLOW-UPS.md`: F-R1-M6 closed by this task (justified and testable), not *accepted*.
 
-### 3.7 B1: `set_bandwidth` (T5, B05-8 A)
+### 3.7 B1: `set_bandwidth` through a latest-value channel (T5, B05-8 owner: `watch`)
 
-- `SetBandwidth` goes through `VoiceLink::notify_control` (`bot:src/voice/mod.rs:348-356`), which may use the two
-  reserved slots. A command it cannot queue means the channel is completely full or closed: the voice task is stuck or
-  gone and the connection is ending (the reasoning of `play`, `:322-324`).
-- `notify_control` returns whether the command was queued (`#[must_use] -> bool`, crate-private); the existing callers
-  keep ignoring it with a comment.
-- The answer stays `Ok(())`: the value is stored and applies to the next connection in any case (`self.bandwidth`,
-  `actor/live.rs:326`). The rustdoc of `Bot::set_bandwidth` (`bot.rs:560-573`) gains: "on a connection whose voice task
-  cannot take the command (it is stuck and the connection is ending), the value applies from the next connection".
-  The command keeps its definite outcome ("stored"); what is "at once" is now true whenever the voice task runs.
+Revision 1 used the control reserve; the review showed that two bandwidth changes could take both reserved slots and
+make a server `CryptSetup` be dropped (X5; the reserve is documented for `CryptSetup` and `Close` only,
+`bot:src/voice/mod.rs:63-65`). The owner chose a latest-value channel:
 
-### 3.8 B2: the actor's `select!` (T4, B05-6 A)
+- The actor owns a `tokio::sync::watch::Sender<u32>` for the bandwidth, created in `Actor::new` with
+  `config.voice.bandwidth` and kept across connections (it replaces the plain field `bandwidth`,
+  `bot:src/actor/mod.rs:139`). `SetBandwidth` calls `send_replace(bits_per_second)` and answers `Ok(())`
+  (`bot:src/actor/live.rs:325-329` and the idle path `bot:src/actor/mod.rs:290-293`).
+- Each voice task gets a `watch::Receiver<u32>` (`subscribe()`) in `ConnectionVoice`, reads the value when it starts
+  (replacing `requested_bandwidth`), and has one more arm in its `biased` `select!` (`bot:src/voice/task.rs:309-330`),
+  after the command arm: `changed()` → re-plan the bitrate as `VoiceCommand::Bandwidth` does today (`:353`).
+- `VoiceCommand::Bandwidth` is removed (crate-private). The voice queue and its reserve then carry only what their
+  documentation says.
+- A watch never queues and never drops: repeated calls coalesce to the last value, and a voice task that is busy reads
+  it on its next poll. The doc of `Bot::set_bandwidth` (`bot.rs:560-573`) stays true ("follows at once") and gains "a
+  value set while a playback is being planned applies from the next frame".
+- No new dependency (`tokio::sync` is already used).
 
-`biased;` in the three `select!` of the actor, in this order:
+### 3.8 B2: the actor's `select!` (T4, B05-6 owner: the reviewer's order)
+
+`biased;` in the three `select!` of the actor. The rule (X4, the usual `biased` rule): **rarely-ready arms first,
+high-volume arms last**, so that a stream of messages from the server can never starve the shutdown, the tasks or the
+keep-alive.
 
 | Loop | Order |
 | --- | --- |
-| `step_connected` (`actor/live.rs:254-267`) | requests (shutdown first; the local, trusted side), tasks, **inbound**, voice, blob reads, drain deadline, limiter, **keep-alive last** |
-| `step_waiting` (`actor/mod.rs:243`) | requests, then the retry timer |
-| `step_connecting` (`actor/mod.rs:257`) | requests, then the connect task |
+| `step_connected` (`bot:src/actor/live.rs:254-267`) | requests (shutdown), tasks, **keep-alive**, drain deadline, limiter, then **inbound**, voice, blob reads |
+| `step_waiting` (`bot:src/actor/mod.rs:243`) | requests, then the retry timer |
+| `step_connecting` (`bot:src/actor/mod.rs:257`) | requests, then the connect task |
 
-- **F-B03-2 fixed:** a pong already queued is handled before a keep-alive tick ready in the same poll, as librumble's
-  example orders `next_event` before `tick` (`lib:ping.rs:17-31`).
-- **Fairness.** `biased` lets an always-ready earlier arm starve later ones. Requests come first because they hold the
-  shutdown (near's convention "biased, stop first") and come from the local process, which a bounded request queue
-  throttles; one round reads at most `REQUEST_BATCH_LIMIT` (64) of them (`actor/live.rs:41`, `:315-340`). The
-  untrusted server reaches the actor through the inbound arm, which comes after requests, so a flooding server cannot
-  delay a shutdown. Inbound comes before the keep-alive, so a busy server cannot make a pong lose against a tick.
-  The keep-alive arm last cannot be starved for long: its absence of service only delays a ping by the time the earlier
-  arms are continuously ready, during which the connection is visibly alive.
-- The module doc of `actor::live` gains a paragraph with this order and its reasons.
+- **Why the keep-alive before inbound (X4).** Murmur drops a client from which it received nothing for its timeout
+  (30 s by default); the keep-alive ping is what the bot writes when it has no command. With inbound before the
+  keep-alive, a long burst from a large server (inbound ready at every poll, up to `BATCH_LIMIT` = 64 messages per
+  round, `bot:src/actor/live.rs:44`, refilled from `INBOUND_CAPACITY` = 256, `:32`) could keep the ping from being
+  written until the server drops the bot.
+- **F-B03-2 with this order.** The keep-alive arm now wins against a pong that is queued in the same poll, so the
+  handler drains first: on `Tick::Dead`, the actor takes what `live.inbound` already holds with `try_recv`, at most
+  `BATCH_LIMIT` items, through the normal `handle_inbound` path (which observes pongs into the `KeepAlive`), and tears
+  the connection down only if `keepalive.in_flight()` (`lib:ping.rs:184`) is still at the limit. If a pong was among
+  the drained items, the tick is treated as missed: no ping is sent for it, the next tick follows `ping_interval` later.
+  The drain is bounded, never awaits, and touches only what is already queued.
+- **Requests first.** They hold the shutdown (near's convention "biased, stop first") and come from the local process,
+  through a bounded queue, at most `REQUEST_BATCH_LIMIT` (64) per round (`:41`, `:315-340`). An open-loop local producer
+  can delay inbound processing, not the keep-alive; the rustdoc of `Bot` says that a caller that resends faster than
+  answers arrive slows its own bot.
+- The module doc of `actor::live` states the order and these reasons.
 
 ### 3.9 B3: no orphaned connect task (T3)
 
@@ -615,41 +700,72 @@ section removes the entries of other keys whose dates have all left the window a
 (`keys.retain(..)` with the same expiry rule as for the own key). The map then holds only keys with an attempt in the
 last window or a pending one; the scan is O(keys) under a lock already taken per attempt, and the number of keys is the
 number of server addresses seen in one window. An entry with a pending slot is never removed (its `date` would find no
-entry and lose the attempt; `date` already tolerates a missing entry, `:182-193`, but the count would be wrong).
+entry and lose the attempt; `date` tolerates a missing entry, `:182-193`, but the count would be wrong).
 
-**Disk (T7, B05-7 A).** A size cap per server directory:
+**Disk (T7, B05-7: the planner's choice, a per-server cap plus a sweep of unused server directories).**
+
+Revision 1 claimed that a per-server cap "keeps the data directory bounded"; it does not (X6): 200 instances on 200
+servers would hold 200 × the cap, and the directory of a server no bot uses any more is never touched again. Two ways
+were open (owner, 2026-12-12):
+
+- **(chosen) A cap per server directory and a sweep of server directories unused for 30 days.** Each store keeps
+  owning exactly its server's directory, as today (`blob_store.rs:3-12`): no state shared between bots, no new task.
+  The bound is honest and small in near's case: *(servers used by some bot in the last 30 days) × cap*. A server that
+  is gone disappears after 30 days.
+- (not chosen) **A process-wide cap across all server directories.** It bounds the total exactly, but eviction then
+  needs one owner for the whole `blob_dir`: a process-global store task (like `ConnectionBudget::process_default`), shared
+  by bots of different servers and fed by all of them, or a cross-bot lock. That changes the ownership model of the
+  store (one task per bot, `actor/mod.rs:164-167`) for a bound near does not need: near's directory grows with the
+  number of servers its administrators configure, which is small and visible.
+
+Details (X13 included):
+
 - `ResourceLimits::blob_disk_bytes: Option<u64>` (`#[non_exhaustive]` struct, `config.rs:284-311`), default
-  `Some(256 MiB)`; `None` keeps the unbounded behaviour of WP-B01. `validate` refuses `Some(0)`.
-- The store task (the only owner of file operations, `blob_store.rs:3-6`) sums the sizes of its server directory when
-  it starts (the walk it already does for stale temporary files, `:146-174`), adds each write it completes, and when
-  the sum passes the cap it removes the files with the oldest modification time until the sum is under 90 % of the cap.
-  A read hit sets the file's modification time to now (`File::set_modified`, std), so a blob in use stays.
-- Bots of one server share the directory (`blob_store.rs:10-12`): each store sees only its own writes between scans, so
-  the directory can exceed the cap by what the other bots of the server wrote since their last scan; each eviction
-  rescans, which brings every store back to the real size. A file removed while another bot reads it is a miss and is
-  fetched again (the existing rule for unreadable files).
-- The sweep runs on the store task, never on the actor.
+  `Some(256 MiB)`; `None` keeps the unbounded behaviour of WP-B01 (and no sweep). `validate` refuses `Some(0)`. Its
+  rustdoc states the bound: per server directory, and server directories unused for 30 days are removed.
+- **Size and eviction.** When the store task starts, it sums the sizes of the blob files of its server directory in the
+  walk it already does for stale temporary files (`:146-174`). It adds each completed write and, when a write replaces
+  an existing file of the same hash (written by another bot of the server, or after an unreadable file), subtracts the
+  replaced file's size (one `metadata` before the `rename`). When the sum passes the cap, it removes blob files in
+  order of oldest modification time until the sum is under **90 %** of the cap (the hysteresis is part of the
+  contract: it keeps eviction from running at every write). Each eviction rescans the directory, so the stores of one
+  server converge on the real size even though each sees only its own writes between scans.
+- **Temporary files** (`*.tmp-*`) are neither counted nor evicted: they belong to a write in progress, possibly of
+  another bot; the existing rule removes the ones older than one hour.
+- **Read hits** set the file's modification time to now (`std::fs::File::set_modified` on a handle opened for the
+  purpose, on the store task). A failure is ignored (debug log): the blob may then be evicted earlier, and is fetched
+  again if needed.
+- **The sweep.** Each server directory holds a marker file `.last-used`, excluded from size and eviction. The store
+  touches it when it starts and then at most once an hour, on its next read or write. When it starts, the store lists
+  the sibling server directories of `blob_dir` and removes those whose marker (or, without marker, the directory itself)
+  is older than 30 days, best effort, never its own. A bot that starts on a directory being removed loses at most a few
+  blobs: writes recreate the directories (`blob_store.rs:230`) and a missing file is a miss, fetched again.
+- A file removed while another bot reads it is a miss (the existing rule for unreadable files). Every file operation
+  stays on the store task, never on the actor.
+- The residual (the bound is per server, times the servers of the last 30 days) goes into the rustdoc and into
+  `docs/FOLLOW-UPS.md` as *accepted*.
 
 ### 3.11 Concurrency, ownership, cancellation
 
-- No new task and no new channel in `mumble-bot`. The certificate check runs in the connect task (spawned per
-  attempt by the actor, now under `AbortOnDrop`); the prepared TLS configurations and the PKIX verifier are immutable,
-  built once per connector and shared through `Arc`; the budget keeps its `std::sync::Mutex` (no lock across an
-  `.await`; the hook takes the lock only in the slot's `Drop`).
-- Cancellation: dropping the connect future drops a pending reservation (cancel-safe, `budget.rs:113-117`), an unrun
+- **New shared state:** the latch of `TcpTlsConnector` (§3.3.2): `Arc<std::sync::Mutex<HashMap<ServerKey, Latched>>>`,
+  locked only to read or replace an entry (no `.await` under the lock; the checked configuration is built outside it
+  and then inserted). The prepared TLS configurations and the PKIX verifier are immutable and shared through `Arc`.
+- **New channel:** the bandwidth `watch` (§3.7): one sender in the actor, one receiver per voice task; it replaces a
+  queued command, so the voice queue carries less.
+- **No new task.** The certificate check runs in the connect task (spawned per attempt by the actor, under
+  `AbortOnDrop`, §3.9). The blob sweep runs on the existing store task.
+- **Cancellation:** dropping the connect future drops a pending reservation (cancel-safe, `budget.rs:113-117`), an unrun
   hook (the slot is dated) and the half-built TLS stream; no Mumble byte has been written before `establish` gets the
-  stream.
+  stream. A latch is written only after a complete, accepted handshake, so a cancelled attempt remembers nothing.
 - The fake gains one bounded channel, opt-in.
 
 ### 3.12 Public API diff
 
 Only additions (§3.3.3) plus `Display` impls (§3.5) and `ResourceLimits::blob_disk_bytes` (§3.10). No signature
-changes, no removed item, no new required trait method. Behaviour changes are listed in §4. Every commit that adds
-public API is `feat` (LESSONS L5); before T1, T7, T12 and T13 the implementer runs the whole `mumble-bot` suite once
+changes, no removed public item, no new required trait method. Behaviour changes are listed in §4. Every commit that
+adds public API is `feat` (LESSONS L5); before T1, T7, T12 and T13 the implementer runs the whole `mumble-bot` suite once
 (LESSONS L6; the API stays compatible, the run guards the doc tests of `README.md` and the integration tests that build
 configurations).
-
----
 
 ## 4. Behaviour changes, one by one
 
@@ -658,12 +774,13 @@ configurations).
 | A TLS error stops the address loop (one slot per attempt instead of one per address) | every bot on a dual-stack host with a TLS failure; near: fewer budget waits | T11 |
 | A `UserState` to an unknown channel is ignored for a known user; unknown link ids are dropped | near: such a user stays in its channel instead of disappearing from `channels_info` | T2 |
 | Denial, no-effect and reject texts are human text | near: the `PermissionDenied` text of MPS and of the platform | T1 |
-| `set_bandwidth` reaches the voice task through the reserve | nobody in near (it does not call it) | T5 |
-| Arm order of the actor loop | nobody, except that a pong now always beats a simultaneous fifth tick | T4 |
+| The bandwidth reaches the voice task through a `watch`, never dropped | nobody in near (it does not call `set_bandwidth`) | T5 |
+| Arm order of the actor loop; a `Tick::Dead` first drains queued inbound | nobody, except that a queued pong is never lost to a fifth tick and a flood cannot delay the keep-alive | T4 |
 | A panicking actor aborts its connect task | nobody in normal operation | T3 |
 | Budget entries are pruned | nobody (memory only) | T6 |
-| The blob directory of a server is capped at 256 MiB by default | near: old blobs are fetched again after eviction | T7 |
-| The server certificate is checked when pins or roots are configured, and reported always | near: nothing until it passes pins (default trust = today's behaviour) | T13 |
+| A server's blob directory is capped at 256 MiB by default; server directories unused for 30 days are removed | near: old blobs are fetched again after eviction | T7 |
+| Every connection reports the server certificate's pin (`TrustBasis::NotChecked` without a `ServerTrust`) | near: a new field to read; nothing changes if it ignores it | T13 |
+| With a `ServerTrust`: the certificate is checked, an accepted pin is remembered for the connector's life, a refused certificate stops the bot | near: only once its package sets `trust` (WP-N31) | T13 |
 
 ---
 
@@ -681,26 +798,26 @@ configurations).
 
 | Task | Tests (new unless marked) | Fail-before | Mutants that must die |
 | --- | --- | --- | --- |
-| T1 M3 | `denial_texts_are_human` (table over every `DenialKind`); `denial_text_never_contains_a_name` (`ChannelName`/`UserName` with `name: Some("alice-secret")`); `permissions_display_names_the_bits` (single, several, unknown bit, empty); `reject_kind_texts`; `no_effect_texts`; `connect_error_rejected_text` | yes (the `Debug` text fails the table) | `Display` of `DenialKind` falls back to `{:?}`; the name printed; the subject dropped |
-| T2 M1 | in `state/apply.rs`: `a_known_user_moved_to_an_unknown_channel_stays`, `a_new_user_in_an_unknown_channel_is_in_the_root`, `links_to_unknown_channels_are_dropped` (`links` and `links_add`), `a_link_to_a_known_channel_is_kept`; `channels_info`-shaped assertion: every user's channel resolves after any sequence of the test | yes | no filter on `links_add`; no filter on `links`; the root for a known user (if B05-5 A) |
-| T3 B3 | `a_panicking_actor_aborts_the_connect_task` (a `Connector` whose future never completes and sets a flag in a drop guard; `Request::Panic` while `Connecting`; the flag is set) | yes (the flag stays unset with a bare `JoinHandle`) | `Drop` of `AbortOnDrop` does nothing |
-| T4 B2 | `a_queued_pong_beats_a_simultaneous_fifth_tick` (paused clock: four keep-alive pings unanswered, the pong of the fourth queued in `inbound` exactly when the fifth tick is due; 64 iterations, each must stay connected); `a_shutdown_beats_ready_inbound` | yes: with the unbiased `select!` the first test fails with probability 1 − 2⁻⁶⁴ | `biased;` removed; keep-alive before inbound |
-| T5 B1 | `set_bandwidth_reaches_a_voice_task_whose_queue_is_full_to_the_reserve` (the pattern of `a_full_command_channel_still_takes_a_crypt_setup_and_close`, `voice/task.rs:1213`) | yes | `notify` instead of `notify_control` |
+| T1 M3 | `denial_texts_are_human` (table over every `DenialKind`); `the_bot_adds_no_name_to_a_denial` (`ChannelName`/`UserName` with `name: Some("alice-secret")` and no reason); `permissions_display_names_the_bits` (single, several, unknown bit, empty); `reject_kind_texts`; `no_effect_texts`; `connect_error_rejected_text` | yes (the `Debug` text fails the table) | `Display` of `DenialKind` falls back to `{:?}`; the name printed; the subject dropped |
+| T2 M1 | in `state/apply.rs`: `a_known_user_moved_to_an_unknown_channel_stays`, `a_new_user_in_an_unknown_channel_is_in_the_root`, `links_to_unknown_channels_are_dropped` (`links` and `links_add`), `a_link_to_a_known_channel_is_kept`; after every test, each user's channel resolves | yes | no filter on `links_add`; no filter on `links`; the root for a known user |
+| T3 B3 | `a_panicking_actor_aborts_the_connect_task` (a `Connector` whose future never completes and sets a flag in a drop guard; `Request::Panic` while `Connecting`; the test **waits for the flag inside the runtime**, with a bounded paused-clock wait, before the test function returns, because dropping the runtime would drop the orphaned task and set the flag for the wrong reason, X15) | yes (the flag stays unset while the runtime lives) | `Drop` of `AbortOnDrop` does nothing |
+| T4 B2 | `a_queued_pong_beats_a_simultaneous_fifth_tick` (paused clock: four keep-alive pings unanswered, the pong of the fourth queued in `inbound` when the fifth tick is due; 64 iterations, each stays connected); `a_flooding_server_does_not_stop_the_keep_alive` (paused clock; the inbound queue is kept full by the test for longer than three `ping_interval`s; a keep-alive ping is written at every interval, X4); `a_shutdown_beats_ready_inbound`; `a_dead_tick_without_a_queued_pong_still_tears_down` | the first fails with the unbiased `select!` (probability 1 − 2⁻⁶⁴); the flood test fails with inbound before the keep-alive | `biased;` removed; inbound before the keep-alive; no drain on `Tick::Dead`; drain that ignores `in_flight` |
+| T5 B1 | `set_bandwidth_reaches_a_voice_task_whose_queue_is_full` (the queue filled down to the reserve, as in `a_full_command_channel_still_takes_a_crypt_setup_and_close`, `voice/task.rs:1213`); `two_bandwidth_changes_on_a_full_queue_do_not_take_the_crypt_setup_slot` (then a `CryptSetup` is still taken, X5); `bandwidth_changes_coalesce_to_the_last_value`; `a_bandwidth_set_while_disconnected_applies_on_connect` (existing behaviour kept) | the first fails (the command is dropped by `notify`) | the voice task ignores `changed()`; the start value read from the configuration instead of the watch |
 | T6 B5 | `expired_keys_are_pruned` (test-only `key_count()`), `a_key_with_a_pending_slot_is_kept`, `pruning_keeps_the_count_of_other_keys` | yes (the count stays) | prune keys with pending slots; never prune |
-| T7 B5 | `the_store_evicts_the_oldest_files_over_the_cap`, `a_read_hit_keeps_a_blob`, `the_cap_is_checked_at_start`, `none_keeps_every_file`; `validate` refuses `Some(0)` | `the_store_evicts...` fails (nothing evicted) | evict newest first; no `set_modified` on hit; no start scan |
+| T7 B5 | `the_store_evicts_the_oldest_files_over_the_cap` (down to under 90 %); `a_read_hit_keeps_a_blob`; `the_cap_is_checked_at_start`; `temporary_files_are_neither_counted_nor_evicted`; `a_rewrite_of_the_same_hash_is_counted_once`; `a_server_directory_unused_for_30_days_is_swept` (marker dated back with `set_modified`); `the_own_directory_is_never_swept`; `none_keeps_every_file_and_sweeps_nothing`; `validate` refuses `Some(0)` | `the_store_evicts...` fails (nothing evicted) | evict newest first; evict to just under the cap (hysteresis lost); no `set_modified` on hit; no start scan; `.tmp-` files evicted; replaced size not subtracted; sweep ignores the marker |
 | T8 M6 | in the fake: `a_bounded_inbound_queue_stalls_the_client_while_a_script_sleeps`; in `mumble-bot` (new `tests/backpressure.rs`): `a_stalled_server_backs_up_the_writer_and_every_command_still_gets_an_outcome` (fake with `inbound_frames(1)` and a small `stream_capacity`, a script sleep; commands sent during the stall end with the outcomes the lane rules give, `actor/commands.rs:150-180`: queued or `QueueFull`, never silence; after the sleep, every queued command gets its outcome; `Bot::state()` answers during the stall) | n/a (new capability) | the bounded option ignored (unbounded used) |
 | T9 pin | the whole `mumble-bot` and `mumble-bot-fake` suites, unchanged counts (627 and 186 at `52a1616`, review "Esiti") | — | — |
-| T10 helpers | `publish_crypt` equals the old field-by-field values (existing tests of ping stats); `the_handshake_crypt_setup_is_wiped_after_the_voice_session_starts` (test hook reading the outcome after `connected`) | — | wipe removed (test of the outcome) |
-| T11 M2 | `tests/connect_loopback.rs`: existing tests kept; `a_tls_failure_spends_one_slot` (a TLS listener that presents a certificate the configured pin refuses; exactly one dated attempt in the budget); `a_tls_failure_is_not_retried_on_the_next_address` uses `localhost` only if it resolves to two addresses on the machine, otherwise it is skipped with a message (librumble tests the rule with fakes) | the first fails before T13 only in the pin sense; as a regression of M2 it is covered by librumble's tests | hook not run (slot dated at drop instead of at TCP: `every_connection_reserves_an_attempt_in_the_budget` checks the date) |
-| T12 types | `pin_text_round_trips`, `pin_parse_errors` (missing prefix, bare hex, unknown algorithm, wrong length, upper case and `:` accepted), `server_trust_debug_shows_no_root_content`, `validate_refuses_empty_roots_and_nothing_trusted` | n/a | `FromStr` accepting a bare digest |
-| T13 trust | `tests/server_trust.rs` (TLS loopback as in `connect_loopback.rs`): `no_pins_reports_first_use_with_the_presented_pin`; `a_configured_pin_is_reported_pinned`; `a_wrong_pin_refuses_before_any_mumble_byte` (the server side sees no `Version` frame; the error carries the presented pin equal to `CertificatePin` of the server's leaf); `a_valid_chain_is_pkix_without_pins` and `a_valid_chain_wins_over_a_wrong_pin` (fixtures below); `first_use_refuse_refuses_an_invalid_chain`; `a_refused_certificate_slow_retries` (paused clock, `RejectPolicy::SlowRetry` gives `max_delay`); `connection_info_carries_the_certificate` (via `Event::Connected`); `the_fake_reports_no_certificate` (`None`) | n/a (new capability) | classification skipped (always `FirstUse`); refusal mapped to plain `Tls` (pin lost); open configuration used when pins are set; fallback to open on a verifier build error |
-| T14 conformance | `tests/conformance.rs`: `server_certificate_first_use_then_pinned_then_refused` (three connections: none → `FirstUse` with pin P; pins `[P]` → `Pinned`; pins `[sha256:00…00]` → `UntrustedCertificate { presented: P }`), budgeted like the others | — | — |
+| T10 helpers | the existing ping-stats tests (`publish_crypt` equals the field-by-field values); `the_handshake_crypt_setup_is_wiped_after_the_voice_session_starts`; `a_forwarded_crypt_setup_is_wiped_after_it_is_applied` (voice-task test rig, `voice/task.rs:1213` pattern) | — | each wipe removed (one mutant per site that has a test) |
+| T11 M2 | `tests/connect_loopback.rs`: the existing tests kept; `a_tls_failure_spends_one_slot` (a TLS listener whose handshake fails; exactly one dated attempt in the budget, dated at the TCP completion). The multi-address rule is librumble's and is tested there (`addresses_stop_after_a_tls_error`); revision 1's `localhost` test is dropped (X15) | covered by librumble's tests | hook not run (slot dated at drop instead of at TCP: `every_connection_reserves_an_attempt_in_the_budget` checks the date) |
+| T12 types | `pin_text_round_trips`, `pin_parse_errors` (missing prefix, bare hex, unknown algorithm, wrong length, upper case and `:` between bytes accepted, a stray `:` refused as librumble `89d2202` does); `server_trust_debug_shows_no_root_content`; `validate_refuses_empty_roots`; `validate_accepts_refuse_without_pins_or_roots`; `a_pin_of_an_unmapped_algorithm_is_refused_by_from_str` (X9, through a test-only librumble value if one exists, otherwise by inspection: the wildcard arm is documented) | n/a | `FromStr` accepting a bare digest |
+| T13 trust | `tests/server_trust.rs` (TLS loopback as in `connect_loopback.rs`): `without_trust_every_certificate_is_accepted_and_reported_not_checked`; `first_use_accept_reports_first_use_with_the_presented_pin`; **`a_reconnect_after_first_use_refuses_another_certificate`** (X1: the server swaps its certificate, the bot is disconnected, the reconnect is refused with `Changed` and the bot stops); `a_configured_pin_is_reported_pinned`; `a_wrong_pin_refuses_before_any_mumble_byte` (the server side reads no `Version` frame; the error's `presented` equals the pin of the server's leaf); `first_use_refuse_refuses_and_reports_without_pins_or_roots` (the `NO_MATCH` path); `a_valid_chain_is_pkix_without_pins`; `a_valid_chain_that_is_also_pinned_reports_pkix` (X8); `a_valid_chain_wins_over_a_wrong_pin`; **`a_pkix_server_that_presents_an_invalid_chain_after_a_latch_is_refused`** (X2); `a_renewed_valid_chain_replaces_the_remembered_pin` (B05-12); **`a_refused_certificate_makes_exactly_one_attempt`** (X3: paused clock, `ReconnectPolicy` default, no second `Connecting` event after an hour, status `Stopped`); `connection_info_carries_the_certificate` (via `Event::Connected`); **`a_custom_connector_reports_its_certificate`** (X7: a connector outside the crate overrides `connect_checked` with `ServerCertificate::new`; near's case); `the_fake_reports_no_certificate` (`None`) | n/a (new capability) | classification skipped (always `FirstUse`); PKIX checked after the pin (X8); refusal mapped to plain `Tls` (pin lost); open configuration used when a pin is known; latch not written; latch written on a refused attempt; retry after a refusal; fallback to open on a verifier build error |
+| T14 conformance | `tests/conformance.rs`: `server_certificate_first_use_then_pinned_then_refused`, each step with `Bot::connect` (first attempt, never a retry, X15): no `ServerTrust` → `NotChecked` with pin P; `ServerTrust` with pins `[P]` → `Pinned`; pins `[sha256:00…00]` → `UntrustedCertificate { presented: P, reason: Changed }`. Three Murmur-counted connections, through the suite's budget, counted in the suite's ban budget | — | — |
 
 **Fixtures (T13).** The PKIX tests need a leaf valid for `127.0.0.1` (the loopback tests connect to the IP literal,
-`tests/connect_loopback.rs:81-85`): a test CA and a leaf with `subjectAltName = IP:127.0.0.1`, made with the `openssl`
-command line (a tool, not a dependency) by the recipe of `L06:WP-L06.md` "Test fixtures" with the SAN changed, valid for
-100 years, committed as DER under `crates/mumble-bot/tests/fixtures/` with the recipe in its `README.md`. Non-secret,
-throw-away.
+`tests/connect_loopback.rs:81-85`): a test CA and a leaf with `subjectAltName = IP:127.0.0.1`, plus a second self-signed
+leaf for the swap tests, made with the `openssl` command line (a tool, not a dependency) by the recipe of
+`L06:WP-L06.md` "Test fixtures" with the SAN changed, valid for 100 years, committed as DER under
+`crates/mumble-bot/tests/fixtures/` with the recipe in its `README.md`. Non-secret, throw-away.
 
 ### 5.3 Gates (every task)
 
@@ -714,30 +831,47 @@ one after the other, with `CARGO_BUILD_JOBS=2`.
 Required: M2 and the certificate check change the connection path (`CLAUDE.md`, "Commands": "only when a package
 touches the connection, the keep-alive, voice or the connection budget"). The reviewer runs the whole conformance suite
 against a disposable local Murmur container, with the new T14 test, following the command block of `CLAUDE.md`. Never
-against a live server.
+against a live server. T14 adds three connections; the reviewer checks that the suite stays inside Murmur's ban rule
+(the budget of the suite, `--test-threads=1`).
 
 ---
 
-## 6. near (its own package, after this package's pull request is merged)
+## 6. Package for near (WP-N31, after this package's pull request is merged)
 
-near changes nothing to keep compiling or to keep its behaviour: every addition is additive, `from_config` reads the
-default trust, and the fake connectors keep `Connector::connect`. near's package then:
+near keeps compiling and keeps its behaviour without any change: every addition is additive, `from_config` reads
+`trust: None` by default, and the fake connectors keep `Connector::connect`. The owner registered near's package as
+**WP-N31**. What it has to do (its own plan, decisions and ADRs; listed here so the owner sees the whole chain):
 
-1. moves its `mumble-bot` and `mumble-bot-fake` pin and runs `near-mumble` and `near-mps` tests (LESSONS L15);
-2. **announces the text change of M3** (the `PermissionDenied` text of MPS statuses and of the platform's `Denied`) in
-   its changelog or ADR, as a change of protocol content towards the plugins;
-3. **stores a pin per Mumble instance** (TOFU in its database): a column, read into `ServerTrust::pins` when the bot is
-   spawned; written from `ConnectionInfo::server_certificate` when `trust` is `FirstUse` (and optionally `Pkix`);
-4. handles `Event::ConnectFailed` with `ConnectError::UntrustedCertificate`: an instance status "certificate changed"
-   carrying the presented pin, and an API (and frontend) action "accept this certificate" that stores it and restarts
-   the client. That is a change of near's API and its own owner decision;
-5. optionally supplies PKIX roots (B05-3 A): its own dependency decision (`webpki-roots` or the system store), with an
-   ADR in near.
+1. **Move the `mumble-bot` and `mumble-bot-fake` pin** to the merge of this package and run the `near-mumble` and
+   `near-mps` tests (LESSONS L15).
+2. **Schema: a pin per instance.** A column of the Mumble instance (or a small table keyed by instance, with the date
+   and the basis of the last report) holding the accepted pin in text form (`sha256:<hex>`, validated with
+   `CertificatePin::from_str`). A Postgres schema change: the owner approves it in WP-N31.
+3. **First-use policy:** near passes `ServerTrust { pins: [stored pin], first_use: Refuse, .. }` for every instance
+   (owner, 2026-12-12), and optionally roots (item 8). No password leaves for a server a person has not accepted.
+4. **Status "certificate to accept" / "certificate changed".** On `Event::ConnectFailed` with
+   `ConnectError::UntrustedCertificate { presented, reason }` the bot has stopped (§3.3.4). near shows the instance as
+   "certificate to accept" (`NotValid`, no pin yet) or "certificate changed" (`Changed`), with the presented
+   fingerprint, in the client API and the frontend.
+5. **Acceptance API for the frontend.** An action "accept this certificate" that stores the presented pin for the
+   instance (replacing the old one after a change) and restarts the bot with it. Only an authenticated administrator
+   may call it; the request carries the pin the person saw, and near accepts it only if it equals the last presented
+   pin it recorded (no blind acceptance).
+6. **Store on success.** On `Event::Connected`, read `state.connection().server_certificate`: on `FirstUse` or `Pkix`
+   store the pin (X2: mandatory, so that the next spawn is protected); on `Pinned` nothing; on `NotChecked` nothing
+   (no `ServerTrust`).
+7. **Alarm.** A `FirstUse` report for an instance that already has a stored pin cannot happen under this design (near
+   passed the pin, so the bot would have refused): near logs an alarm and **never** overwrites the stored pin from it
+   (X1).
+8. **Optional PKIX roots** (`webpki-roots` or the system store): near's own dependency decision with an ADR (B05-3).
+9. **The M3 text change.** The `PermissionDenied` text of MPS statuses and of the platform's `Denied` becomes human
+   text; near announces it to plugin authors (changelog or ADR). What the Python backend sent for a denial was not
+   checked here (no checkout); WP-N31 compares.
+10. **Restart and memory.** The bot's in-memory latch is lost when near restarts or respawns a bot: from then on the
+    protection rests only on the pins near stored (items 2, 6). near therefore stores before it relies on the latch.
 
-librumble's register already carries the near row (F-R1-10e, `L06:WP-L06.md` "Open items"); this package adds the
-matching row in the bot's register (§12).
-
----
+librumble's register carries the near row F-R1-10e (`L06:WP-L06.md` "Open items"); the bot's register gets the matching
+row (§12).
 
 ## 7. Cryptographic primitives (RFC 7696, near `WORKFLOW.md` "Crypto-agility")
 
@@ -756,31 +890,32 @@ SHA-1 is deliberately absent (ADR-0058).
 ## 8. Tasks
 
 One implementer session each; `feat` for new public API (LESSONS L5); explicit `git add <path>`; push after every
-commit. T0 waits for the owner's answers. **Parallel** marks tasks whose files are disjoint from the tasks marked with
-the same letter; at most two agents compile at a time (machine budget).
+commit. **Parallel** marks tasks whose files are disjoint from the other tasks marked with the same letter; at most two
+agents compile at a time (machine budget).
 
 | Task | Commit | Files | Tests | Needs | Parallel |
 | --- | --- | --- | --- | --- | --- |
-| **T0** | `docs(decisions): record the WP-B05 decisions in ADR-0014` | `docs/decisions/ADR-0014-librumble-bot.md` (dated amendment "2026-12-xx, WP-B05": the owner's answers to §10, the certificate policy, the select order); `docs/FOLLOW-UPS.md` (rows of §12, status *open, WP-B05*) | none (docs) | owner | — |
+| **T0** | `docs(decisions): record the WP-B05 decisions in ADR-0014` | `docs/decisions/ADR-0014-librumble-bot.md` (dated amendment "2026-12-12, WP-B05": the owner's decisions of 2026-12-11 and 2026-12-12 as in "Decisions", the answers to B05-11 and B05-12, the certificate policy of §3.3.1, the latch and its limit, the stop on a refused certificate, the arm order of §3.8, the bandwidth `watch`, the disk bound of §3.10); `docs/FOLLOW-UPS.md` (rows of §12) | none (docs) | owner's answers to §10.2 | — |
 | **T1** M3 | `feat(command): describe denials, no-effect reasons and rejects in plain words` | `src/command.rs`, `src/ids.rs` (`Display for Permissions`), `src/connect.rs` (only the `Rejected` attribute and `Display for RejectKind`) | T1 row | T0 | a |
 | **T2** M1 | `fix(state): ignore unknown channel ids in user states and links` | `src/state/apply.rs` | T2 row | T0 | a |
 | **T3** B3 | `fix(actor): abort the connect task when the actor ends` | `src/task.rs` (new), `src/lib.rs` (`mod task`), `src/voice/source.rs`, `src/actor/mod.rs` | T3 row | T0 | b |
-| **T4** B2 | `fix(actor): order the actor's select arms, inbound before the keep-alive` | `src/actor/live.rs`, `src/actor/mod.rs` | T4 row | T3 | — |
-| **T5** B1 | `fix(voice): send the bandwidth on the control reserve` | `src/voice/mod.rs`, `src/actor/live.rs` (one line), `src/bot.rs` (doc) | T5 row | T4 | — |
+| **T4** B2 | `fix(actor): order the select arms, keep-alive before inbound, and drain inbound on a dead tick` | `src/actor/live.rs`, `src/actor/mod.rs` | T4 row | T3 | — |
+| **T5** B1 | `fix(voice): deliver the bandwidth through a watch channel` | `src/actor/mod.rs`, `src/actor/live.rs`, `src/voice/mod.rs`, `src/voice/task.rs`, `src/bot.rs` (doc) | T5 row | T4 | — |
 | **T6** B5 | `fix(budget): prune addresses with no attempt in the window` | `src/budget.rs` | T6 row | T0 | a |
-| **T7** B5 | `feat(blob-store): cap the on-disk blob cache per server` | `src/blob_store.rs`, `src/config.rs` (`ResourceLimits::blob_disk_bytes`, `validate`) | T7 row | T0 | b |
-| **T8** M6 | `feat(fake): offer a bounded inbound queue` then `test(bot): show writer back-pressure against a stalled server` (two commits) | `crates/mumble-bot-fake/src/conn.rs`, `src/world.rs` (comments, builder option), its tests; `crates/mumble-bot/tests/backpressure.rs` | T8 row | T0 | c (only the fake commit; the bot test after T5) |
-| **T9** pin | `build(deps): move librumble to <merge> (WP-L06)` | root `Cargo.toml`, `Cargo.lock` | whole suites, `cargo deny check` | WP-L06 merged; T1-T8 pushed | — |
-| **T10** helpers | `refactor(voice): build the ping counters with PingStats::from and wipe CryptSetup copies` | `src/voice/task.rs`, `src/actor/mod.rs`, `src/io/writer.rs` | T10 row | T9 | — |
-| **T11** M2 | `fix(connect): use librumble's address loop and budget hook` | `src/connect.rs`, `tests/connect_loopback.rs` | T11 row | T9 | — |
-| **T12** types | `feat(trust): add certificate pins and the server trust configuration` | `src/trust.rs` (new), `src/lib.rs`, `src/config.rs` (`trust`, `with_trust`, `ConfigError::Trust`, `validate`) | T12 row | T9 | d |
-| **T13** check | `feat(connect): verify and report the server certificate` | `src/connect.rs` (`Connected`, `connect_checked`, `TcpTlsConnector`), `src/actor/mod.rs` (`establish` via `connect_checked`, `retry_delay`), `src/state/mod.rs`, `src/state/apply.rs` (`from_handshake` takes the certificate), `src/config.rs` (`RejectPolicy` doc), `tests/server_trust.rs` (new), `tests/fixtures/` (CA, leaf, key, `README.md`) | T13 row | T11, T12 | — |
+| **T7** B5 | `feat(blob-store): cap each server's blob directory and sweep unused ones` | `src/blob_store.rs`, `src/config.rs` (`ResourceLimits::blob_disk_bytes`, `validate`), `src/actor/mod.rs` (the `BlobStore::spawn` call, `:164-167`, X12) | T7 row | T5 (shares `actor/mod.rs` with T3-T5) | with T1, T2, T6 only |
+| **T8** M6 | `feat(fake): offer a bounded inbound queue` then `test(bot): show writer back-pressure against a stalled server` (two commits) | `crates/mumble-bot-fake/src/conn.rs`, `src/world.rs` (comments, builder option), its tests; `crates/mumble-bot/tests/backpressure.rs` | T8 row | T0; the bot test after T5 | c (the fake commit) |
+| **T9** pin | `build(deps): move librumble to 27e057e (WP-L06)` | root `Cargo.toml`, `Cargo.lock` | whole suites, `cargo deny check` | T1-T8 merged into the branch | — |
+| **T10** helpers | `refactor(voice): build the ping counters with PingStats::from and wipe CryptSetup copies` | `src/voice/task.rs`, `src/actor/mod.rs`, `src/actor/live.rs`, `src/io/writer.rs` | T10 row | T9 | — |
+| **T11** M2 | `fix(connect): use librumble's address loop and budget hook` | `src/connect.rs`, `tests/connect_loopback.rs` | T11 row | T9 | d (with T12) |
+| **T12** types | `feat(trust): add certificate pins and the server trust configuration` | `src/trust.rs` (new), `src/lib.rs`, `src/config.rs` (`trust`, `with_trust`, `ConfigError::Trust`, `validate`) | T12 row | T9 | d (with T11) |
+| **T13** check | `feat(connect): verify, remember and report the server certificate` | `src/connect.rs` (`CheckedTransport`, `connect_checked`, `TcpTlsConnector`, latch), `src/actor/mod.rs` (`establish` via `connect_checked`, `retry_delay`), `src/state/mod.rs`, `src/state/apply.rs` (`from_handshake` takes the certificate), `src/config.rs` (`ReconnectPolicy` doc), `tests/server_trust.rs` (new), `tests/fixtures/` (CA, leaves, keys, `README.md`) | T13 row | T10, T11, T12 | — |
 | **T14** conformance | `test(conformance): check the server certificate against Murmur` | `tests/conformance.rs` | compiles (`--no-run`); run by the reviewer | T13 | — |
-| **T15** docs | `docs: record WP-B05` | `README.md` (trust section; snippets compile as doc tests), `src/lib.rs` doc (B11 is wave 1 only where this section is touched), `docs/WP-B05.md` (work log), `docs/FOLLOW-UPS.md` (close rows) | doc tests | T14 | — |
+| **T15** docs | `docs: record WP-B05` | `README.md` (trust section; snippets compile as doc tests), `src/lib.rs` doc where touched, `docs/WP-B05.md` (work log), `docs/FOLLOW-UPS.md` (close rows) | doc tests | T14 | — |
 
-Order: T0; then T1, T2, T6 (group a) and T3, T7 (group b) and the fake commit of T8 (c) may run in parallel two at a
-time; T4 after T3; T5 after T4; the bot test of T8 after T5; T9 when WP-L06 is merged; T10-T15 in order. T12 may be
-prepared under the local `[patch]` in parallel with T10/T11 (d) but is committed after T9.
+Order: T0; then T1, T2, T6 (group a) in parallel with T3 (b) and with the fake commit of T8 (c), two at a time; T4
+after T3; T5 after T4; T7 after T5 (it may run in parallel with any of T1, T2, T6 still open); the bot test of T8 after
+T5; T9 (WP-L06 is merged, so it can come as soon as T1-T8 are in); T10; T11 and T12 in parallel (d: disjoint files);
+T13; T14; T15.
 
 ---
 
@@ -788,134 +923,84 @@ prepared under the local `[patch]` in parallel with T10/T11 (d) but is committed
 
 | Risk | Mitigation |
 | --- | --- |
-| WP-L06 changes in review (a renamed function, a moved error) | T10-T14 are developed against the patch and adjusted at T9; the plan cites the API as of `3030f9e`; the work log records any difference |
-| WP-L06 merges late | T1-T8 do not depend on it and can be merged as a first pull request if the owner wants (a split, §10 does not ask: the default is one pull request) |
-| `biased;` starves an arm | Order argued in §3.8; the two T4 tests; the reviewer looks at the order |
-| A bot refuses a server whose certificate changed and stops talking until a human acts (B05-1 A) | That is the intended outcome; the error carries the presented pin; slow retry keeps checking; near's package shows the status |
-| A public certificate expires or renews with a new key while near has no roots | Without roots there is no PKIX path, so a renewal is a change: refused under B05-1 A. near supplies roots (B05-3) or pins both certificates during a planned change |
-| Post-hoc PKIX classification differs from the in-handshake decision | It never decides acceptance (§3.3.2); a difference only mislabels `Pkix` vs `FirstUse` on the open path; test `a_valid_chain_is_pkix_without_pins` |
-| Disk cap evicts blobs other bots read | A miss is fetched again (existing rule); the cap is a configuration value |
-| The M3 text change surprises MPS plugins | near announces it (§6); the Debug form was never a contract |
+| A refused certificate stops a bot until a person acts (B05-1) | Intended; the error carries the fingerprint; WP-N31 shows the status and offers the acceptance |
+| `FirstUse::Accept` sends the password to an unverified server on the first connection of a connector | Stated in the rustdoc (§3.3.1); near uses `FirstUse::Refuse` (§6 item 3) |
+| The latch is lost when near restarts | Stated (§3.3.2); near stores the pin on `FirstUse`/`Pkix` before relying on it (§6 items 6, 10) |
+| A public certificate renews with a new key while near has no roots | Without roots a renewal is a change: refused. near supplies roots (§6 item 8) or pins both certificates during a planned change |
+| Post-hoc PKIX classification differs from the in-handshake decision | It never decides acceptance (§3.3.2); a difference only mislabels the basis; tests `a_valid_chain_is_pkix_without_pins`, `a_valid_chain_that_is_also_pinned_reports_pkix` |
+| The `NO_MATCH` pin | A SHA-256 preimage of 32 zero bytes is infeasible; the constant is named and documented; an upstream helper is registered (§12) |
+| `biased;` starves an arm | Order of §3.8 (rare arms first); the flood test; `Tick::Dead` drains inbound |
+| Disk sweep removes a directory a bot is starting on | Writes recreate directories; misses are fetched again; the marker is touched hourly by every running store |
+| The M3 text change surprises MPS plugins | near announces it (§6 item 9) |
 | Conformance needs Docker | Reviewer only, as for WP-B04 |
 
 ---
 
 ## 10. Decisions for the owner
 
-### B05-1 — A changed certificate: neither a valid chain nor a configured pin (the owner's open question)
+### 10.1 Answered on 2026-12-12
 
-The server presented a certificate that the configured roots do not validate and that matches none of the pins near
-gave the bot (it changed since near recorded it).
+The options of revision 1 and the owner's answers ("Decisions" at the top):
 
-- **(A) Refuse and report. Recommended.** The TLS handshake is aborted before any Mumble byte: no password leaves. The
-  error `ConnectError::UntrustedCertificate { presented, reason: Changed }` reaches near in `Event::ConnectFailed`;
-  near shows "certificate changed" with the new fingerprint, and an administrator accepts it (near stores it and
-  restarts the bot). The bot retries slowly (every `max_delay`, 60 s) in case the old certificate comes back. This is
-  what the official client does: it never accepts a changed, invalid certificate without asking the person (§2.3); in
-  near the administrator is that person.
-  - Cost: a server that regenerates its self-signed certificate (a reinstall) stops the bot until someone clicks.
-- **(B) Accept and report.** The bot connects anyway, reports `TrustBasis::Changed` (a fourth value) and near updates
-  the pin or warns. Every connection is then exposed to an attacker in the network path who presents any certificate:
-  the bot would send its password and access tokens to them. Pinning would only detect, never prevent.
-- **(C) Configurable per bot, default A.** A `ServerTrust::on_change` switch. Not recommended: the switch can only
-  weaken the check, and near's administrator already decides per instance by accepting the new pin.
+| Id | Options of revision 1 | Recommendation (rev. 1) | Owner's answer |
+| --- | --- | --- | --- |
+| B05-1 changed certificate | (A) refuse and report; (B) accept and report; (C) a per-bot switch | A with slow retry | **A, and the bot stops: no retry, no restart by itself** (X3) |
+| B05-2 first use | (A) accept (TOFU); (B) refuse until a pin is entered; both via `FirstUse` | A | **Both values per instance; without configuration as today; near will choose `Refuse`**; with `Accept` the pin is remembered in memory (X1) |
+| B05-3 roots | (A) from the configuration; (B) `webpki-roots`; (C) `rustls-native-certs` | A | **A** |
+| B05-4 report | (A) `ConnectionInfo` field; (B) also an event | A | **A**, plus `ServerCertificate::new` and the forwarding rule for wrappers (X7) |
+| B05-5 M1 | (A) the rule of channels; (B) always the root; (C) drop the user | A | **A** |
+| B05-6 select order | (A) biased, requests first, keep-alive last; (B) drain on `Tick::Dead`; (C) document only | A | **biased in the reviewer's order, plus the drain of B** (X4) |
+| B05-7 disk | (A) per-server cap; (B) age limit; (C) unbounded, accepted | A | **a per-server cap plus a sweep, or a process-wide cap: the planner chooses** → per-server cap plus a 30-day sweep of unused server directories (§3.10) |
+| B05-8 bandwidth | (A) control reserve; (B) a new outcome | A | **a `watch` channel** (X5) |
+| B05-9 fake | (A) comments, opt-in bounded queue, test; (B) comments only | A | **A** |
+| B05-10 WP-L06 helpers | (A) adopt; (B) later | A | **A**, with the full list of copies (X14) |
 
-### B05-2 — First connection: no pin and no valid chain
+### 10.2 Still open: two confirmations
 
-- **(A) Accept (TOFU) and report it as first use. Recommended**, as the owner indicated. The first connection has
-  nothing to compare with; near records the fingerprint and from then on the bot is protected. The weakness is the
-  first connection only (the SSH model).
-- **(B) Refuse until an administrator enters a pin.** Safer for the first connection, but every self-signed server
-  needs a manual step before the bot can connect.
-- The bot offers both: `FirstUse::Accept` by default, `FirstUse::Refuse` for an instance near marks as strict. Unlike
-  B05-1 (C), this switch only makes the check stronger, so it costs nothing in safety; near may never expose it.
+#### B05-11 — Is the in-memory latch part of "without configuration, as today"?
 
-### B05-3 — Where the PKIX trust anchors come from
+The owner asked for two things that meet at the default: "without configuration the library behaves exactly as today"
+and "the connector remembers the accepted pin in memory" (X1). If the latch also applied without configuration, a bot
+whose server regenerates its certificate while the bot runs would be refused on its next reconnect, which it is not
+today.
 
-PKIX needs a list of trusted certificate authorities.
+- **(A) The latch applies only when a `ServerTrust` is set. Recommended.** Without configuration nothing is checked or
+  remembered; the pin is only reported (`TrustBasis::NotChecked`). near sets a `ServerTrust` for every instance in
+  WP-N31, so near gets the latch.
+- (B) The latch applies always: safer for other users of the library, but a behaviour change of the default.
 
-- **(A) From the configuration (`ServerTrust::roots`), supplied by near. Recommended.** The bot adds no dependency;
-  near chooses its root source with its own ADR. Without roots, everything goes through pins and TOFU, which suits
-  self-signed Murmur servers (most of them).
-- **(B) The bot depends on `webpki-roots`** (Mozilla's list compiled in; licence CDLA-Permissive-2.0; pure Rust data,
-  musl-safe; maintained by the rustls team, a release follows Mozilla's list). Simple, but roots update only when the
-  bot is rebuilt, and a new licence enters the tree.
-- **(C) The bot depends on `rustls-native-certs`** (reads the system store; Apache-2.0 OR ISC OR MIT; musl-safe). The
-  Alpine image then needs the `ca-certificates` package, and the result depends on the machine.
-- Either B or C is a new dependency and needs an ADR; A defers the choice to near, where the image is built.
+#### B05-12 — A valid chain with a different pin, after a pin was remembered
 
-### B05-4 — How a successful connection reports the certificate
+A server with a public certificate (valid chain) renews it; the new certificate has a different fingerprint.
 
-- **(A) A field `ConnectionInfo::server_certificate`, read from the state of `Event::Connected`. Recommended.** near
-  already handles `Connected`; the value is also readable later through `Bot::state()`. Additive.
-- **(B) Also a new event `Event::ServerCertificate { certificate }` before `Connected`**, or only on first use. One more
-  event to handle; the information is the same.
-
-### B05-5 — M1: a user state that names an unknown channel
-
-- **(A) The rule of channels. Recommended.** A known user keeps its channel (the change is ignored and logged, as a
-  channel's change to an unknown parent is); a new user goes to the root (as a new channel under an unknown parent
-  does). Unknown link ids are dropped.
-- **(B) Always the root**, as the review sketched: a known user jumps to the root, which near shows as a move nobody
-  made.
-- **(C) Drop the user.** The user disappears from the state although the server says it is connected.
-
-### B05-6 — B2: the order of the actor's `select!`
-
-- **(A) `biased;`, requests first, keep-alive last. Recommended.** Fixes F-B03-2 by construction, follows near's
-  convention, and the untrusted server cannot delay a shutdown (§3.8).
-- **(B) Stay unbiased; on `Tick::Dead`, first drain the inbound queue and re-check** (`KeepAlive::in_flight`,
-  `lib:ping.rs:184`). Narrow fix, keeps random fairness, but adds a special path and leaves the convention unmet.
-- **(C) Document the deviation only.** The window is one poll at the 25th second of silence.
-
-### B05-7 — B5: the on-disk blob cache
-
-- **(A) A size cap per server directory, default 256 MiB, oldest files removed first; `None` restores no limit.
-  Recommended.** A near instance runs for months; the cap keeps the data directory bounded.
-- **(B) An age limit** (remove files unused for N days at start). Bounded only in time, not in size.
-- **(C) Keep it unbounded and register it as accepted** (as Python's SQLite file). No work; disk grows with every
-  avatar ever seen.
-
-### B05-8 — B1: `set_bandwidth`
-
-- **(A) Send it on the control reserve and correct the doc. Recommended.** The command reaches a live voice task in
-  every case except a stuck one, where the connection is ending anyway; the value is stored for the next connection.
-- **(B) A new error or outcome "stored, not applied".** More precise, but a variant only reachable when the voice task
-  is already broken, for a method near does not call.
-
-### B05-9 — M6: the fake's unbounded channels
-
-- **(A) A justification comment at both sites, an opt-in bounded inbound queue, and one back-pressure test.
-  Recommended.** Closes the gap the review names (no test can show write back-pressure) at a small cost.
-- **(B) Comments and the register only (`accepted`).**
-
-### B05-10 — The small WP-L06 helpers
-
-- **(A) Adopt them in T10. Recommended:** `PingStats::from` replaces a hand-built copy; wiping the `CryptSetup` copies
-  the bot owns is what ADR-0058 D-9 asks of consumers.
-- **(B) Leave them for a later package.**
+- **(A) Accept it (the chain is valid, PKIX first) and remember the new pin in place of the old one; near stores it.
+  Recommended.** This is the official client's rule: a valid chain is accepted silently.
+- (B) Accept it but keep the old remembered pin. A later invalid chain with the new fingerprint would then be refused,
+  although near already stores the new one.
 
 ### Dependencies
 
 **None added.** `rustls` (`WebPkiServerVerifier`, `RootCertStore`) is already a direct dependency (root
-`Cargo.toml:15`); `aws-lc-rs` and `zeroize` arrive only as edges of librumble's crates (ADR-0058). The `openssl` command
-line is used once to make test fixtures, as librumble did; it is not a build or test dependency. B05-3 (B) or (C)
-would add one, with an ADR.
+`Cargo.toml:15`); `tokio::sync::watch` is in `tokio`'s `sync` feature, already enabled (`crates/mumble-bot/Cargo.toml:15`);
+`aws-lc-rs` and `zeroize` arrive only as edges of librumble's crates (ADR-0058). The `openssl` command line is used once
+to make test fixtures; it is not a build or test dependency.
 
 ---
 
 ## 11. Choices made without asking
 
-- **The bot wraps `CertificatePin` and `PinParseError`** instead of re-exporting librumble's: one more conversion, but
-  no new `mumble-client` type in the API (review M4). Alternative: re-export (cheaper now, one more item for wave 2).
-- **`Connected` and a provided `Connector::connect_checked`** instead of a field of `Transport` (breaking, §3.3.3).
-- **A refused certificate follows `on_reject`** like a configuration reject, rather than a new policy field.
-- **No new task or channel** in the bot for the trust check (§3.11).
-- **The arm order of B05-6 (A)** as argued; the adversary may propose another order.
+- **The bot wraps `CertificatePin` and `PinParseError`** instead of re-exporting librumble's (review M4).
+- **`CheckedTransport` and a provided `Connector::connect_checked`** instead of a field of `Transport` (breaking,
+  §3.3.3); named `CheckedTransport`, not `Connected` (X16).
+- **`NO_MATCH`**, a pin no certificate has, for `FirstUse::Refuse` without pins or roots (§3.3.2), until librumble
+  offers a "refuse and report" verifier.
+- **The latch is keyed by server** (`host`, `port`), so a connector shared by several bots of different servers stays
+  correct.
+- **B05-7:** per-server cap plus a 30-day sweep rather than a process-wide cap (§3.10).
+- **A dead tick after a drained pong is a missed tick** (no ping for it), §3.8.
 - **`beautiful-rust` versus this repository:** the skill's advice on `expect` with a reason does not apply (repository
   rule: no `expect` outside tests); its advice to keep third-party types out of public APIs is followed for the pin
-  type, but `rustls::RootCertStore` stays in `ServerTrust` because rustls is already in the API and a wrapper of a root
-  store would copy rustls's API.
+  type, but `rustls::RootCertStore` stays in `ServerTrust` because rustls is already in the API.
 
 ---
 
@@ -923,14 +1008,14 @@ would add one, with an ADR.
 
 - Close with this package: F-R1-M1 (T2), F-R1-M2 and F-R1-W2 (T11), F-R1-M3 (T1), F-R1-M6 (T8), F-R1-B1 (T5),
   F-R1-B3 (T3), F-R1-B5 (T6, T7), F-B03-2 (T4).
-- New, *upstream* (librumble): a helper that reports which path of `pin_or_pkix_server_certificate` accepted (pin or
-  PKIX), to remove the bot's post-hoc PKIX run (§3.3.2).
-- New, *upstream* (near): store a pin per instance, handle `UntrustedCertificate`, announce the M3 text change, choose
-  PKIX roots (§6). Mirrors librumble's F-R1-10e.
-- New, *open* (wave 2): fold `Connected` into `Transport` (`#[non_exhaustive]`) when wave 2 breaks the API anyway.
+- New, *accepted*: the blob disk bound is per server directory, times the servers used in the last 30 days (§3.10).
+- New, *accepted*: `FirstUse::Accept` trusts the first certificate a connector sees; the latch is memory only
+  (§3.3.1, §3.3.2).
+- New, *upstream* (librumble): a verifier helper that reports which path accepted (pin or PKIX), to remove the bot's
+  post-hoc PKIX run; a "refuse every certificate and report it" verifier, to remove `NO_MATCH` (§3.3.2).
+- New, *upstream* (near, WP-N31): the items of §6. Mirrors librumble's F-R1-10e.
+- New, *open* (wave 2): fold `CheckedTransport` into `Transport` (`#[non_exhaustive]`) when wave 2 breaks the API.
 - Unchanged: F-R1-M4, -M5, -B4, -B6, -B7, -B8, -B9, -CR2, -A1..A5, -W1, -W3..W5, F-B03-4, F-B03-7, F-B04-1, F-B04-2.
-
----
 
 ## 13. Verification done while planning
 
@@ -943,4 +1028,36 @@ would add one, with an ADR.
 - Murmur's synchronisation order (channels, links, users) was read from `Server::msgAuthenticate` on 2026-12-11.
 - The official client's denial and reject texts were read from `mumble:src/mumble/Messages.cpp` (`msgPermissionDenied`,
   `msgReject`) on 2026-12-11.
+- WP-L06's merge `27e057e` was fetched on 2026-12-12: three commits after `3030f9e` (`89d2202` pin parser, two of
+  documentation); no cited signature changed.
+- The code sites of revision 2 (bandwidth field, `CryptSetup` copies, `select!` of the voice task, blob directory
+  creation, batch limits) were re-read at `7dbde07`.
 - Nothing was compiled: another agent was building, and the plan needs no experiment.
+
+---
+
+## 14. Response to the review (`fa6163b`)
+
+Every finding is adopted; none is rebutted.
+
+| Finding | Severity | Response | Where |
+| --- | --- | --- | --- |
+| X1 TOFU protects nothing across reconnects | blocker | **Adopted (owner).** The connector remembers the accepted pin in memory, keyed by server, and uses the checked configuration from then on; the limit after a restart is documented; near never overwrites a stored pin from a `FirstUse` and treats it as an alarm. Test `a_reconnect_after_first_use_refuses_another_certificate` | §3.3.1, §3.3.2, §6 items 7, 10 |
+| X2 roots without pins only label | major | **Adopted (owner).** The pin is reported and remembered on `Pkix` too, and storing it is mandatory for near; the residual of `FirstUse::Accept` (downgrade on the first connection) is stated; near uses `Refuse`. Test `a_pkix_server_that_presents_an_invalid_chain_after_a_latch_is_refused` | §3.3.1, §3.3.2, §6 item 6 |
+| X3 slow retry exhausts the budget | major | **Adopted (owner).** A refused certificate stops the bot, whatever the reconnect policy; "without spending the budget" removed. Test `a_refused_certificate_makes_exactly_one_attempt` | §3.3.4 |
+| X4 keep-alive last risks the server's timeout | major | **Adopted (owner).** Rare arms first (requests, tasks, keep-alive, timers), then inbound, voice, blob reads; F-B03-2 by draining inbound on `Tick::Dead` and re-checking `in_flight`. Test `a_flooding_server_does_not_stop_the_keep_alive` | §3.8, §5.2 T4 |
+| X5 bandwidth spends the control reserve | major | **Adopted (owner): `watch`.** `VoiceCommand::Bandwidth` removed; the reserve keeps its documented use. Test `two_bandwidth_changes_on_a_full_queue_do_not_take_the_crypt_setup_slot` | §3.7 |
+| X6 per-server cap leaves the directory unbounded | major | **Adopted.** The bound is stated honestly; a 30-day sweep of unused server directories added; the process-wide cap considered and not chosen, with reasons; the residual registered | §3.10, §12 |
+| X7 no public constructor for `ServerCertificate` | major | **Adopted (owner).** `ServerCertificate::new`; the forwarding rule on `Connector`; test `a_custom_connector_reports_its_certificate` | §3.3.3 |
+| X8 report order vs "PKIX first" | minor | **Adopted.** PKIX first in the classification, the table and the docs; test `a_valid_chain_that_is_also_pinned_reports_pkix` | §3.3.1, §3.3.2 |
+| X9 non-exhaustive librumble algorithm | minor | **Adopted.** `FromStr` refuses an algorithm that does not map; the wildcard arm is unreachable and commented | §3.3.3 |
+| X10 `Verifier(String)` and retried config errors | minor | **Adopted.** `validate` builds the checked configuration so errors surface at `Bot::spawn`; the run-time path stays fail-closed and stops; the string is kept with its reason (`VerifierBuilderError` is neither `Clone` nor `PartialEq`); `EmptyRoots` is mapped from `NoRootAnchors` | §3.3.3, §3.3.4 |
+| X11 "never prints user content" | minor | **Adopted.** Reworded: the bot adds no name; the server's reason is printed as sent. The Python claim is withdrawn: not checkable here, WP-N31 compares | §3.5, §6 item 9 |
+| X12 T3 and T7 both touch `actor/mod.rs` | minor | **Adopted.** T7 lists the file and runs after T5 | §8 |
+| X13 eviction details | minor | **Adopted.** `.tmp-` files neither counted nor evicted; replaced size subtracted; `set_modified` failure ignored; the 90 % hysteresis is contract, with its mutant | §3.10, §5.2 T7 |
+| X14 every `CryptSetup` copy | minor | **Adopted.** The five sites are listed with where each is wiped; residual named | §3.1 |
+| X15 tests | minor | **Adopted.** T3 waits for the flag inside the runtime; the `localhost` test is dropped; T14 uses `Bot::connect` and counts its connections; the four missing tests added | §5.2, §5.4 |
+| X16 naming | minor | **Adopted.** `CheckedTransport` | §3.3.3 |
+
+The adversary's positions on the decisions (review, "Owner decisions") are those the owner took on 2026-12-12, with one
+choice left to the planner (B05-7, §3.10) and two confirmations asked (§10.2).
