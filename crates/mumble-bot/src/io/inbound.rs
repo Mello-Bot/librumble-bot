@@ -6,11 +6,12 @@
 use std::fmt;
 use std::sync::Arc;
 
-use mumble_client::limits::{LimitExceeded, OutgoingMessage};
+use mumble_client::limits::OutgoingMessage;
 use mumble_client::message::Message;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{ReaderEnd, WriterEnd};
+use crate::command::LimitRejection;
 
 /// An item for the actor, from the reader or the writer of the current connection.
 ///
@@ -24,7 +25,7 @@ pub(crate) enum Inbound {
     /// The writer put the command whose barrier ping carries `id` on the connection.
     Written { id: u64 },
     /// The writer refused the command whose barrier ping carries `id`; the barrier was sent all the same.
-    Rejected { id: u64, error: LimitExceeded },
+    Rejected { id: u64, error: LimitRejection },
     /// The reader ended; nothing follows from it.
     ReaderEnded(ReaderEnd),
     /// The writer ended; nothing follows from it.

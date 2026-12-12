@@ -10,13 +10,13 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use mumble_client::limits::LimitExceeded;
 use mumble_client::message::Message;
 use tokio::time::Instant;
 use tracing::{debug, error, warn};
 
 use crate::command::{
-    Answer, CommandError, CommandKind, Denial, Matcher, NoEffectReason, Outcome, Payload, Recipient, Reply, TextOutcome,
+    Answer, CommandError, CommandKind, Denial, LimitRejection, Matcher, NoEffectReason, Outcome, Payload, Recipient,
+    Reply, TextOutcome,
 };
 use crate::ids::{ChannelId, SessionId};
 use crate::state::{Change, StateMut};
@@ -37,7 +37,7 @@ pub(crate) struct InFlight {
     queued_at: Instant,
     limited: bool,
     written: bool,
-    rejected: Option<LimitExceeded>,
+    rejected: Option<LimitRejection>,
     command: Option<Pending>,
 }
 
@@ -77,7 +77,7 @@ pub(crate) struct Closed {
     pub(crate) rtt: Duration,
     /// Whether the entry was a command of the limited lane.
     pub(crate) limited: bool,
-    rejected: Option<LimitExceeded>,
+    rejected: Option<LimitRejection>,
     command: Option<Pending>,
 }
 
@@ -160,7 +160,7 @@ impl PingFifo {
 
     /// Notes that the writer refused the command of `ts` against a lowered limit. Its barrier was sent all the
     /// same, so the entry stays and its window ends in [`CommandError::Rejected`].
-    pub(crate) fn mark_rejected(&mut self, ts: u64, limit: LimitExceeded) {
+    pub(crate) fn mark_rejected(&mut self, ts: u64, limit: LimitRejection) {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.ts == ts) {
             entry.rejected = Some(limit);
         }
@@ -1179,7 +1179,7 @@ mod tests {
     fn rejected_command_ends_in_rejected_at_its_barrier() {
         let mut rig = rig();
         let (ts, mut rx) = rig.send(CommandKind::SetOwnComment("c".into()));
-        let limit = LimitExceeded::TextTooLong { length: 9, limit: 3 };
+        let limit = LimitRejection::TextTooLong { length: 9, limit: 3 };
         rig.fifo.mark_rejected(ts, limit);
         rig.pong(ts);
         assert_eq!(rx.try_recv().unwrap(), Err(CommandError::Rejected(limit)));

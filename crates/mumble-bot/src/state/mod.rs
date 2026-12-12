@@ -4,15 +4,77 @@ mod apply;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
-pub use mumble_client::limits::{LimitExceeded, ServerTextLimits};
+use mumble_client::limits::ServerTextLimits;
+use mumble_client::mumble_proto::tcp::ServerConfig;
 
 use crate::ids::{BlobHash, ChannelId, ConnectionSeq, Permissions, SessionId};
 use crate::redact::opt_len;
 use crate::trust::ServerCertificate;
 
 pub(crate) use apply::{Change, Kicked, StateError, StateLimits, StateMut};
+
+/// The text and image limits the server announced in its `ServerConfig`, or the client defaults until then.
+///
+/// A length of zero in the announcement means "unlimited" and reads as `None`.
+///
+/// ```
+/// use mumble_bot::command::{CommandError, LimitRejection};
+/// use mumble_bot::state::TextLimits;
+///
+/// let limits = TextLimits::CLIENT_DEFAULT;
+/// assert!(limits.allow_html());
+/// assert_eq!(limits.message_length().map(u32::from), Some(5000));
+///
+/// // A command over a limit fails before anything is sent.
+/// let error = CommandError::Rejected(LimitRejection::TextTooLong { length: 6000, limit: 5000 });
+/// assert!(matches!(error, CommandError::Rejected(LimitRejection::TextTooLong { limit: 5000, .. })));
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TextLimits(ServerTextLimits);
+
+impl TextLimits {
+    /// The limits of an official client before the server announces its own: HTML allowed, 5000 UTF-16 units per
+    /// message, 131 072 per message with images.
+    pub const CLIENT_DEFAULT: Self = Self(ServerTextLimits::CLIENT_DEFAULT);
+
+    /// Whether the server allows HTML markup in texts.
+    pub fn allow_html(&self) -> bool {
+        self.0.allow_html()
+    }
+
+    /// The longest text the server accepts, in UTF-16 units; `None` when unlimited.
+    pub fn message_length(&self) -> Option<NonZeroU32> {
+        self.0.message_length()
+    }
+
+    /// The longest text with images (and the largest texture) the server accepts; `None` when unlimited.
+    pub fn image_message_length(&self) -> Option<NonZeroU32> {
+        self.0.image_message_length()
+    }
+
+    /// Applies a `ServerConfig` over the limits held.
+    pub(crate) fn apply_server_config(&mut self, config: &ServerConfig) {
+        self.0.apply_server_config(config);
+    }
+
+    /// The library's limits, for the checks the library performs.
+    pub(crate) fn library(&self) -> &ServerTextLimits {
+        &self.0
+    }
+}
+
+impl fmt::Debug for TextLimits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TextLimits")
+            .field("allow_html", &self.allow_html())
+            .field("message_length", &self.message_length())
+            .field("image_message_length", &self.image_message_length())
+            .finish()
+    }
+}
 
 /// A comment, texture or channel description as the server announced it.
 ///
@@ -218,7 +280,7 @@ pub struct ConnectionInfo {
     /// The version the server reported.
     pub server_version: Option<ServerVersion>,
     /// The text and image limits in force.
-    pub text_limits: ServerTextLimits,
+    pub text_limits: TextLimits,
     /// The server's user limit.
     pub max_users: Option<u32>,
     /// Whether the server allows recording.
@@ -319,5 +381,46 @@ impl ServerState {
     /// The direct sub-channels of `id`, ordered by channel id.
     pub fn children(&self, id: ChannelId) -> impl Iterator<Item = &Arc<Channel>> {
         self.channels.values().filter(move |channel| channel.parent == Some(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(allow_html: Option<bool>, message: Option<u32>, image: Option<u32>) -> ServerConfig {
+        ServerConfig {
+            allow_html,
+            message_length: message,
+            image_message_length: image,
+            ..ServerConfig::default()
+        }
+    }
+
+    #[test]
+    fn text_limits_mirror_the_library() {
+        let mut limits = TextLimits::CLIENT_DEFAULT;
+        assert!(limits.allow_html());
+        assert_eq!(limits.message_length().map(u32::from), Some(5000));
+        assert_eq!(limits.image_message_length().map(u32::from), Some(131_072));
+
+        limits.apply_server_config(&config(Some(false), Some(500), Some(2000)));
+        assert!(!limits.allow_html());
+        assert_eq!(limits.message_length().map(u32::from), Some(500));
+        assert_eq!(limits.image_message_length().map(u32::from), Some(2000));
+
+        // A partial announcement keeps what it does not name; zero means unlimited.
+        limits.apply_server_config(&config(None, Some(0), None));
+        assert!(!limits.allow_html());
+        assert_eq!(limits.message_length(), None);
+        assert_eq!(limits.image_message_length().map(u32::from), Some(2000));
+    }
+
+    #[test]
+    fn text_limits_debug_names_the_three_limits() {
+        let text = format!("{:?}", TextLimits::CLIENT_DEFAULT);
+        assert!(text.starts_with("TextLimits {"), "{text}");
+        assert!(text.contains("allow_html: true"), "{text}");
+        assert!(text.contains("message_length: Some(5000)"), "{text}");
     }
 }

@@ -11,7 +11,9 @@ use std::time::Duration;
 use mumble_bot::bot::{Bot, ConnectionStatus};
 use mumble_bot::budget::ConnectionBudget;
 use mumble_bot::command::CommandError;
-use mumble_bot::config::{BotConfig, ConfigError, FrameLimit, ReconnectPolicy, RejectPolicy, ResourceLimits, Timeouts};
+use mumble_bot::config::{
+    BotConfig, ConfigError, FRAME_LIMIT_MIN, ReconnectPolicy, RejectPolicy, ResourceLimits, Timeouts,
+};
 use mumble_bot::connect::{ConnectError, RejectKind};
 use mumble_bot::event::{DisconnectReason, Event, Events, EventsError};
 use mumble_bot::ids::{ChannelId, SessionId};
@@ -1520,7 +1522,7 @@ async fn frame_limit_floor_before_server_config() {
     // below its size ends the handshake, a floor above it does not.
     let server = FakeServer::builder().welcome_text("w".repeat(100 * 1024)).build();
     let mut small = ResourceLimits::default();
-    small.frame_limit = FrameLimit::MIN;
+    small.frame_limit_bytes = FRAME_LIMIT_MIN;
     let connector = FakeConnector::new(server.clone());
     let error = Bot::connect_with(config().with_limits(small), connector)
         .await

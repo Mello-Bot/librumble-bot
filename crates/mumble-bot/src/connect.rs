@@ -614,7 +614,7 @@ async fn establish_with(
         ..ClientInfo::default()
     };
     let options = ConnectionOptions::default()
-        .with_frame_limit(config.limits.frame_limit)
+        .with_frame_limit(config.limits.frame_limit())
         .with_client_type(ClientType::Bot);
     let (mut connection, outcome) = Connection::establish(stream, &client_info, &guard.credentials, options, &timeouts)
         .await
@@ -648,7 +648,7 @@ async fn establish_with(
     }
     if seen {
         let limit = adaptive_frame_limit(
-            config.limits.frame_limit,
+            config.limits.frame_limit(),
             connection.server_limits().image_message_length(),
         );
         connection.set_frame_limit(limit);
@@ -675,6 +675,7 @@ mod tests {
     use mumble_client::mumble_proto::tcp::ServerSync;
 
     use super::*;
+    use crate::config::FRAME_LIMIT_MIN;
     use crate::secret::Secret;
 
     /// Connects every bot to one fake server over in-memory pipes.
@@ -895,7 +896,7 @@ mod tests {
         let server = FakeServer::builder().welcome_text("w".repeat(100 * 1024)).build();
         let connector = FakeConnector::new(server);
         let mut cfg = config();
-        cfg.limits.frame_limit = FrameLimit::MIN;
+        cfg.limits.frame_limit_bytes = FRAME_LIMIT_MIN;
         let error = establish(&connector, &cfg).await.unwrap_err();
         assert!(matches!(error, ConnectError::Handshake(_)), "{error:?}");
     }
@@ -989,7 +990,7 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_secs(25));
         assert_eq!(
             established.connection.frame_limit(),
-            crate::config::ResourceLimits::default().frame_limit
+            crate::config::ResourceLimits::default().frame_limit()
         );
     }
 

@@ -15,7 +15,7 @@ use mumble_client::mumble_proto::tcp::{ChannelRemove, ChannelState, ServerConfig
 use thiserror::Error;
 use tracing::{debug, warn};
 
-use super::{BlobField, Channel, ConnectionInfo, ServerState, ServerTextLimits, ServerVersion, User};
+use super::{BlobField, Channel, ConnectionInfo, ServerState, ServerVersion, TextLimits, User};
 use crate::config::ResourceLimits;
 use crate::event::{ChannelChanges, ChannelField, IncomingText, UserChanges, UserField};
 use crate::ids::{BlobHash, ChannelId, ConnectionSeq, Permissions, SessionId};
@@ -230,7 +230,7 @@ impl StateMut {
                 .and_then(|bits| u32::try_from(bits).ok())
                 .map(Permissions::from_bits),
             server_version: outcome.server_version.as_ref().and_then(ServerVersion::from_proto),
-            text_limits: ServerTextLimits::CLIENT_DEFAULT,
+            text_limits: TextLimits::CLIENT_DEFAULT,
             max_users: None,
             recording_allowed: None,
             server_certificate: None,
@@ -1787,7 +1787,7 @@ mod tests {
         assert_eq!(info.own_session, SessionId(7));
         assert_eq!(info.welcome_text.as_deref(), Some("welcome"));
         assert_eq!(info.root_permissions, Some(Permissions::from_bits(0x1f)));
-        assert_eq!(info.text_limits, ServerTextLimits::CLIENT_DEFAULT);
+        assert_eq!(info.text_limits, TextLimits::CLIENT_DEFAULT);
         let version = info.server_version.as_ref().unwrap();
         assert_eq!((version.major, version.minor, version.patch), (1, 5, 735));
         assert_eq!(version.release.as_deref(), Some("Mumble"));

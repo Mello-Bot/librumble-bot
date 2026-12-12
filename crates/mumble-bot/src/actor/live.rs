@@ -110,7 +110,7 @@ impl Live {
         let span = info_span!("connection", seq = connection.get());
         let mut tasks = JoinSet::new();
         let reader_inbound = inbound_tx.clone();
-        let floor = config.limits.frame_limit;
+        let floor = config.limits.frame_limit();
         let crypt = Arc::new(CryptCounters::default());
         let pings = PingSource::new(Arc::clone(&crypt), Arc::clone(&stats));
         let (voice, voice_task) = voice::start(

@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use zeroize::Zeroize;
 
 use super::inbound::Inbound;
-use crate::command::Wire;
+use crate::command::{LimitRejection, Wire};
 use crate::stats::PingSource;
 
 /// A job on the control lane. Only the actor sends to this lane.
@@ -116,7 +116,10 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                     WriterJob::Command { message, barrier } => {
                         let report = match send_wire(writer, &message).await {
                             Ok(()) => Inbound::Written { id: barrier },
-                            Err(SendError::Rejected(error)) => Inbound::Rejected { id: barrier, error },
+                            Err(SendError::Rejected(error)) => Inbound::Rejected {
+                                id: barrier,
+                                error: LimitRejection::from_library(error),
+                            },
                             Err(SendError::Failed(error)) => return error.into(),
                         };
                         if inbound.send(report).await.is_err() {
@@ -188,7 +191,6 @@ mod tests {
     use std::time::Duration;
 
     use mumble_bot_fake::FakeServer;
-    use mumble_client::limits::LimitExceeded;
     use mumble_client::message::Message;
     use mumble_client::mumble_proto::tcp::TextMessage;
     use mumble_client::tcp::FrameLimit;
@@ -313,7 +315,7 @@ mod tests {
             .unwrap();
         match rig.inbound.recv().await {
             Some(Inbound::Rejected { id: 9, error }) => {
-                assert!(matches!(error, LimitExceeded::TextTooLong { .. }), "{error:?}");
+                assert!(matches!(error, LimitRejection::TextTooLong { .. }), "{error:?}");
             }
             other => panic!("{other:?}"),
         }
