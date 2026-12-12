@@ -287,13 +287,14 @@ impl Actor {
         let flow = match event {
             LiveEvent::Request(request) => self.live_request(&mut live, request),
             LiveEvent::Inbound(Some(item)) => self.handle_inbound(&mut live, item),
-            LiveEvent::Inbound(None) => Flow::Teardown(DisconnectReason::Protocol(
-                "the connection tasks ended without a report".to_owned(),
-            )),
+            LiveEvent::Inbound(None) => {
+                warn!("the connection tasks ended without a report");
+                Flow::Teardown(DisconnectReason::Internal)
+            }
             LiveEvent::Keepalive(tick) => self.keepalive_event(&mut live, tick),
             LiveEvent::Task(Err(error)) if error.is_panic() => {
                 warn!(%error, "a connection task panicked");
-                Flow::Teardown(DisconnectReason::Protocol("a connection task panicked".to_owned()))
+                Flow::Teardown(DisconnectReason::Internal)
             }
             // The limiter's wake-up only needs the dispatch that follows every event.
             LiveEvent::Task(_) | LiveEvent::LimiterDue => Flow::Continue,
@@ -443,7 +444,7 @@ impl Actor {
                             events.extend(changes.into_iter().filter_map(event_of));
                         }
                         Err(state_error) => {
-                            error = Some(DisconnectReason::Protocol(state_error.to_string()));
+                            error = Some(DisconnectReason::Protocol(state_error.protocol_error()));
                             break;
                         }
                     }
@@ -659,8 +660,8 @@ fn reader_reason(end: ReaderEnd) -> DisconnectReason {
     match end {
         ReaderEnd::Closed => DisconnectReason::ServerClosed,
         ReaderEnd::Io(error) => DisconnectReason::Io(error),
-        ReaderEnd::Protocol(text) => DisconnectReason::Protocol(text),
-        ReaderEnd::Detached => DisconnectReason::Protocol("the reader lost the actor".to_owned()),
+        ReaderEnd::Protocol(error) => DisconnectReason::Protocol(error),
+        ReaderEnd::Detached => DisconnectReason::Internal,
     }
 }
 
@@ -669,13 +670,33 @@ fn writer_reason(end: WriterEnd) -> DisconnectReason {
         // The writer only closes on the actor's request, which is a shutdown.
         WriterEnd::Closed => DisconnectReason::Shutdown,
         WriterEnd::Io(error) => DisconnectReason::Io(error),
-        WriterEnd::Protocol(text) => DisconnectReason::Protocol(text),
-        WriterEnd::Detached => DisconnectReason::Protocol("the writer lost the actor".to_owned()),
+        WriterEnd::Internal | WriterEnd::Detached => DisconnectReason::Internal,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::error::ProtocolError;
+
+    #[test]
+    fn a_lost_task_is_a_defect_of_the_bot_not_of_the_server() {
+        assert!(matches!(reader_reason(ReaderEnd::Detached), DisconnectReason::Internal));
+        assert!(matches!(writer_reason(WriterEnd::Detached), DisconnectReason::Internal));
+        assert!(matches!(writer_reason(WriterEnd::Internal), DisconnectReason::Internal));
+    }
+
+    #[test]
+    fn what_the_server_sent_is_a_protocol_error_and_a_transport_error_is_io() {
+        let broken = ProtocolError::FrameTooLarge { length: 9 };
+        assert!(matches!(
+            reader_reason(ReaderEnd::Protocol(broken)),
+            DisconnectReason::Protocol(ProtocolError::FrameTooLarge { length: 9 })
+        ));
+        assert!(matches!(
+            reader_reason(ReaderEnd::Io(Arc::new(std::io::Error::other("reset")))),
+            DisconnectReason::Io(_)
+        ));
+    }
     use std::future::Future;
     use std::pin::Pin;
     use std::time::Duration;

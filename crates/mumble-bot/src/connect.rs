@@ -15,7 +15,7 @@ use std::time::Duration;
 use mumble_client::connect::{self as link};
 use mumble_client::connection::{ClientType, Connection, ConnectionOptions, EstablishError, Event};
 use mumble_client::handshake::{ClientInfo, Credentials, HandshakeError, HandshakeOutcome};
-use mumble_client::message::Message;
+use mumble_client::message::{Message, MessageError};
 use mumble_client::mumble_proto::tcp::reject::RejectType;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -26,6 +26,7 @@ use zeroize::Zeroize;
 use crate::budget::ConnectionBudget;
 use crate::clock;
 use crate::config::{BotConfig, ConfigError, ServerAddress};
+use crate::error::ProtocolError;
 use crate::identity::Identity;
 use crate::io::{adaptive_frame_limit, weight};
 use crate::trust::{
@@ -185,9 +186,16 @@ pub enum ConnectError {
         /// The server's text.
         reason: Option<String>,
     },
-    /// The Mumble handshake failed: a framing or decoding error, or the server ended the connection.
+    /// The Mumble handshake failed on the server's traffic: a frame over the limit, a message that does not decode, a
+    /// state over a cap, or a connection that ended before the configuration.
     #[error("the Mumble handshake failed: {0}")]
-    Handshake(String),
+    Handshake(ProtocolError),
+    /// The transport failed during the Mumble handshake.
+    #[error("the connection failed during the Mumble handshake: {0}")]
+    Io(Arc<io::Error>),
+    /// The connection attempt failed inside the bot (a panicked or cancelled task), not on the server's traffic.
+    #[error("the connection attempt failed inside the bot")]
+    Internal,
     /// The bot was shut down while connecting.
     #[error("the bot was shut down")]
     Shutdown,
@@ -424,10 +432,21 @@ impl ConnectError {
                 kind: RejectKind::from_raw(reject.r#type),
                 reason: reject.reason,
             },
-            // The inner error's own text; `EstablishError`'s `Display` would add a second "Mumble handshake".
-            EstablishError::Handshake(HandshakeError::Message(error)) => Self::Handshake(error.to_string()),
-            // `#[non_exhaustive]`: only a variant librumble adds later lands here, with the library's whole text.
-            other => Self::Handshake(other.to_string()),
+            EstablishError::Handshake(HandshakeError::Message(error)) => Self::from_message(error),
+            // `#[non_exhaustive]`: only a variant librumble adds later lands here, kept as the source of a decode
+            // failure with the library's whole text.
+            other => Self::Handshake(ProtocolError::Decode {
+                source: Arc::new(other),
+            }),
+        }
+    }
+
+    /// The bot's error for an error of the library while it read a message of the handshake: a transport failure is
+    /// [`ConnectError::Io`], anything else a fault of the server's traffic.
+    fn from_message(error: MessageError) -> Self {
+        match ProtocolError::from_message(error) {
+            Ok(protocol) => Self::Handshake(protocol),
+            Err(error) => Self::Io(Arc::new(error)),
         }
     }
 
@@ -470,8 +489,9 @@ impl ConnectError {
             error @ link::ConnectError::InvalidServerName(_) => {
                 Self::Tls(Arc::new(io::Error::new(io::ErrorKind::InvalidInput, error)))
             }
-            // The Mumble handshake does not run in this call.
-            link::ConnectError::Handshake(error) => Self::Handshake(error.to_string()),
+            // The Mumble handshake does not run in this call (`link::connect` stops before it), so the arm cannot be
+            // reached; a wrong mapping would blame the server for a defect of the bot.
+            link::ConnectError::Handshake(_) => Self::Internal,
             // `#[non_exhaustive]`: only a variant librumble adds later lands here, with the library's whole text.
             other => Self::Tcp(Arc::new(io::Error::other(other))),
         }
@@ -639,11 +659,9 @@ async fn establish_with(
                 early.push(*message);
             }
             Ok(Ok(Event::Closed)) => {
-                return Err(ConnectError::Handshake(
-                    "the server closed the connection before it sent its configuration".to_owned(),
-                ));
+                return Err(ConnectError::Handshake(ProtocolError::ClosedBeforeConfiguration));
             }
-            Ok(Err(error)) => return Err(ConnectError::Handshake(error.to_string())),
+            Ok(Err(error)) => return Err(ConnectError::from_message(error)),
         }
     }
     if seen {
@@ -682,6 +700,49 @@ mod tests {
     struct FakeConnector {
         server: FakeServer,
         last: Mutex<Option<ConnId>>,
+        /// Turns the end of the stream into a connection reset, as a transport error.
+        reset_at_eof: Arc<AtomicBool>,
+    }
+
+    /// A stream whose end, when `reset_at_eof` is set, reads as a connection reset.
+    struct ResetAtEof {
+        inner: tokio::io::DuplexStream,
+        reset_at_eof: Arc<AtomicBool>,
+    }
+
+    impl AsyncRead for ResetAtEof {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            let before = buf.filled().len();
+            let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+            if matches!(poll, std::task::Poll::Ready(Ok(()))
+                if buf.filled().len() == before && self.reset_at_eof.load(Ordering::SeqCst))
+            {
+                return std::task::Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)));
+            }
+            poll
+        }
+    }
+
+    impl AsyncWrite for ResetAtEof {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
     }
 
     impl FakeConnector {
@@ -689,6 +750,7 @@ mod tests {
             Self {
                 server,
                 last: Mutex::new(None),
+                reset_at_eof: Arc::new(AtomicBool::new(false)),
             }
         }
 
@@ -707,7 +769,10 @@ mod tests {
                 let (id, stream) = self.server.connect();
                 *self.last.lock().unwrap() = Some(id);
                 Ok(Transport {
-                    stream: Box::new(stream),
+                    stream: Box::new(ResetAtEof {
+                        inner: stream,
+                        reset_at_eof: Arc::clone(&self.reset_at_eof),
+                    }),
                     udp_peer: None,
                 })
             })
@@ -791,14 +856,26 @@ mod tests {
         }
 
         let inner = MessageError::from(mumble_client::tcp::FramingError::PayloadTooLarge(70_000));
-        let text = inner.to_string();
         match ConnectError::from_establish(EstablishError::Handshake(HandshakeError::Message(inner))) {
-            ConnectError::Handshake(message) => {
-                assert_eq!(message, text);
-                assert!(!message.contains("Mumble handshake"), "{message}");
-            }
+            ConnectError::Handshake(ProtocolError::FrameTooLarge { length: 70_000 }) => {}
             other => panic!("{other:?}"),
         }
+
+        let reset = MessageError::from(mumble_client::tcp::FramingError::Io(io::Error::from(
+            io::ErrorKind::ConnectionReset,
+        )));
+        match ConnectError::from_establish(EstablishError::Handshake(HandshakeError::Message(reset))) {
+            ConnectError::Io(error) => assert_eq!(error.kind(), io::ErrorKind::ConnectionReset),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_link_handshake_error_is_a_defect_of_the_bot() {
+        let error = link::ConnectError::Handshake(HandshakeError::Message(MessageError::from(
+            mumble_client::tcp::FramingError::PayloadTooLarge(1),
+        )));
+        assert!(matches!(from_link_plain(error), ConnectError::Internal));
     }
 
     #[test]
@@ -1068,7 +1145,60 @@ mod tests {
         settle().await;
         connector.server.drop_connection(id).unwrap();
         let error = task.await.unwrap().unwrap_err();
-        assert!(matches!(error, ConnectError::Handshake(_)), "{error:?}");
+        assert!(
+            matches!(error, ConnectError::Handshake(ProtocolError::ClosedBeforeConfiguration)),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reset_before_the_configuration_is_io() {
+        let server = FakeServer::new();
+        server.hang_next();
+        let connector = Arc::new(FakeConnector::new(server));
+        connector.reset_at_eof.store(true, Ordering::SeqCst);
+        let task = {
+            let connector = Arc::clone(&connector);
+            tokio::spawn(async move { establish(connector.as_ref(), &config()).await })
+        };
+        settle().await;
+        let id = connector.conn();
+        connector
+            .server
+            .push(id, Message::ServerSync(ServerSync::default()))
+            .unwrap();
+        settle().await;
+        connector.server.drop_connection(id).unwrap();
+        let error = task.await.unwrap().unwrap_err();
+        match error {
+            ConnectError::Io(error) => assert_eq!(error.kind(), io::ErrorKind::ConnectionReset),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_undecodable_message_before_the_configuration_is_a_decode_error() {
+        let server = FakeServer::new();
+        server.hang_next();
+        let connector = Arc::new(FakeConnector::new(server));
+        let task = {
+            let connector = Arc::clone(&connector);
+            tokio::spawn(async move { establish(connector.as_ref(), &config()).await })
+        };
+        settle().await;
+        let id = connector.conn();
+        connector
+            .server
+            .push(id, Message::ServerSync(ServerSync::default()))
+            .unwrap();
+        // A `Ping` frame (type 3) whose payload is not a valid field key.
+        connector.server.push_raw(id, 3, vec![0xff]).unwrap();
+        let error = task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, ConnectError::Handshake(ProtocolError::Decode { .. })),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("could not be decoded"), "{error}");
     }
 
     // ---- credentials ----------------------------------------------------------------------------------------
@@ -1166,7 +1296,7 @@ mod tests {
         let cfg = secret_config();
         assert!(!format!("{cfg:?}").contains("hunter2"));
         let errors = [
-            ConnectError::Handshake("framing".to_owned()),
+            ConnectError::Handshake(ProtocolError::FrameTooLarge { length: 1 }),
             ConnectError::Rejected {
                 kind: RejectKind::WrongServerPassword,
                 reason: None,

@@ -278,10 +278,7 @@ impl Actor {
             Ok(Ok(Err(error))) => self.connect_failed(attempt, error),
             Ok(Err(join_error)) => {
                 warn!(%join_error, "the connection task did not finish");
-                self.connect_failed(
-                    attempt,
-                    ConnectError::Handshake("the connection task failed".to_owned()),
-                );
+                self.connect_failed(attempt, ConnectError::Internal);
             }
             Err(Some(Request::Shutdown) | None) => {
                 // The credentials guard inside the task wipes the secrets when the task is aborted. The task is
@@ -546,7 +543,7 @@ fn log_connect_failure(error: &ConnectError, attempt: Option<u32>, retry_in: Opt
 }
 
 fn handshake_state_error(error: &StateError) -> ConnectError {
-    ConnectError::Handshake(error.to_string())
+    ConnectError::Handshake(error.protocol_error())
 }
 
 #[cfg(test)]

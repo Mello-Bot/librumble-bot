@@ -10,6 +10,7 @@ use tokio::sync::broadcast;
 
 use crate::command::Denial;
 use crate::connect::ConnectError;
+use crate::error::ProtocolError;
 use crate::ids::{ChannelId, ConnectionSeq, SessionId};
 use crate::redact::opt_len;
 use crate::state::{Channel, ConnectionInfo, ServerState, User};
@@ -230,8 +231,12 @@ pub enum DisconnectReason {
     },
     /// A transport error.
     Io(Arc<io::Error>),
-    /// The server sent a frame or a message the bot cannot accept; the text names the problem.
-    Protocol(String),
+    /// The server sent traffic the bot cannot accept: a frame over the limit, a message that does not decode, a state
+    /// over a cap.
+    Protocol(ProtocolError),
+    /// A task of the bot failed (a panic, a lost channel, an outgoing message the bot should not have built): a defect
+    /// of the bot, not of the server.
+    Internal,
     /// The server stopped answering the keep-alive pings.
     LivenessTimeout,
     /// The server's replies could not be matched to the commands (it does not answer pings in order).
@@ -347,7 +352,8 @@ impl fmt::Debug for DisconnectReason {
                 .field("ban", ban)
                 .finish(),
             Self::Io(error) => f.debug_tuple("Io").field(error).finish(),
-            Self::Protocol(text) => f.debug_tuple("Protocol").field(text).finish(),
+            Self::Protocol(error) => f.debug_tuple("Protocol").field(error).finish(),
+            Self::Internal => f.write_str("Internal"),
             Self::LivenessTimeout => f.write_str("LivenessTimeout"),
             Self::CorrelationLost => f.write_str("CorrelationLost"),
             Self::Shutdown => f.write_str("Shutdown"),

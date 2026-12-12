@@ -15,6 +15,7 @@ use mumble_bot::config::{
     BotConfig, ConfigError, FRAME_LIMIT_MIN, ReconnectPolicy, RejectPolicy, ResourceLimits, Timeouts,
 };
 use mumble_bot::connect::{ConnectError, RejectKind};
+use mumble_bot::error::ProtocolError;
 use mumble_bot::event::{DisconnectReason, Event, Events, EventsError};
 use mumble_bot::ids::{ChannelId, SessionId};
 use mumble_bot_fake::{ConnId, FakeServer, Script};
@@ -789,7 +790,7 @@ async fn malformed_frame_tears_down_within_budget() {
         matches!(
             gone.event,
             Event::Disconnected {
-                reason: DisconnectReason::Protocol(_),
+                reason: DisconnectReason::Protocol(ProtocolError::FrameTooLarge { length: u32::MAX }),
                 ..
             }
         ),
@@ -805,16 +806,70 @@ async fn a_structurally_broken_message_tears_the_connection_down() {
     // UserState (9) with a truncated varint.
     server.push_raw(conn, 9, vec![0x08, 0xff]).unwrap();
     let gone = disconnected(&mut events).await;
+    let Event::Disconnected {
+        reason: DisconnectReason::Protocol(error),
+        ..
+    } = &gone.event
+    else {
+        panic!("{gone:?}");
+    };
+    assert!(matches!(error, ProtocolError::Decode { .. }), "{error:?}");
+    // The library's error is reachable as the source, and its text is part of the message.
+    let source = std::error::Error::source(error).expect("a decode error has a source");
+    assert!(error.to_string().contains(&source.to_string()), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn too_many_users_after_the_sync_is_typed() {
+    let (events, server, connector, _bot) = over_the_user_cap(RejectPolicy::Stop).await;
+    let mut events = events;
+    let gone = disconnected(&mut events).await;
     assert!(
         matches!(
             gone.event,
             Event::Disconnected {
-                reason: DisconnectReason::Protocol(_),
+                reason: DisconnectReason::Protocol(ProtocolError::TooManyUsers { limit: 2 }),
                 ..
             }
         ),
         "{gone:?}"
     );
+    drop(server);
+    assert_eq!(connector.attempts(), 1);
+}
+
+/// A bot with a cap of two users whose server announces more after the sync.
+async fn over_the_user_cap(on_reject: RejectPolicy) -> (Events, FakeServer, Arc<FakeConnector>, Bot) {
+    let server = FakeServer::new();
+    let connector = FakeConnector::new(server.clone());
+    let mut config = config().with_reconnect(policy(on_reject));
+    config.limits.max_users = 2;
+    let (bot, mut events) = Bot::connect_with(config, connector.clone()).await.unwrap();
+    connected(&mut events).await;
+    let conn = connector.last().unwrap();
+    for session in 50..54 {
+        server
+            .push(conn, user_state(session, &format!("user{session}"), 0))
+            .unwrap();
+    }
+    (events, server, connector, bot)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panicked_connection_attempt_is_internal() {
+    struct Panicking;
+    impl mumble_bot::connect::Connector for Panicking {
+        fn connect<'a>(
+            &'a self,
+            _server: &'a mumble_bot::config::ServerAddress,
+            _budget: &'a ConnectionBudget,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<mumble_bot::connect::Transport, ConnectError>> + Send + 'a>>
+        {
+            Box::pin(async { panic!("the connector failed") })
+        }
+    }
+    let error = Bot::connect_with(config(), Arc::new(Panicking)).await.unwrap_err();
+    assert!(matches!(error, ConnectError::Internal), "{error:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1551,7 +1606,7 @@ async fn frame_limit_raised_from_image_message_length() {
         matches!(
             gone.event,
             Event::Disconnected {
-                reason: DisconnectReason::Protocol(_),
+                reason: DisconnectReason::Protocol(ProtocolError::FrameTooLarge { .. }),
                 ..
             }
         ),

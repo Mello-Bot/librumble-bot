@@ -17,6 +17,7 @@ use tracing::{debug, warn};
 
 use super::{BlobField, Channel, ConnectionInfo, ServerState, ServerVersion, TextLimits, User};
 use crate::config::ResourceLimits;
+use crate::error::ProtocolError;
 use crate::event::{ChannelChanges, ChannelField, IncomingText, UserChanges, UserField};
 use crate::ids::{BlobHash, ChannelId, ConnectionSeq, Permissions, SessionId};
 use crate::redact::{Len, opt_len};
@@ -65,6 +66,16 @@ pub(crate) enum StateError {
         /// The cap.
         limit: usize,
     },
+}
+
+impl StateError {
+    /// The error as the public API reports it.
+    pub(crate) fn protocol_error(&self) -> ProtocolError {
+        match *self {
+            Self::TooManyUsers { limit } => ProtocolError::TooManyUsers { limit },
+            Self::TooManyChannels { limit } => ProtocolError::TooManyChannels { limit },
+        }
+    }
 }
 
 /// Why the bot's own session was removed.

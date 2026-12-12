@@ -42,8 +42,9 @@ pub(crate) enum WriterEnd {
     Closed,
     /// A transport error.
     Io(Arc<std::io::Error>),
-    /// The message could not be encoded or sent for another reason.
-    Protocol(String),
+    /// The bot built an outgoing message the library refused for a reason other than the transport: a defect of the
+    /// bot. [`LimitRejection`] refuses an oversize command before it is queued, so the case is unreachable.
+    Internal,
     /// The actor dropped its end of the control lane.
     Detached,
 }
@@ -52,7 +53,7 @@ impl From<MessageError> for WriterEnd {
     fn from(error: MessageError) -> Self {
         match error {
             MessageError::Framing(FramingError::Io(error)) => Self::Io(Arc::new(error)),
-            other => Self::Protocol(other.to_string()),
+            _ => Self::Internal,
         }
     }
 }
@@ -182,7 +183,7 @@ fn send_failure(error: SendError) -> WriterEnd {
     match error {
         SendError::Failed(error) => error.into(),
         // A ping is never refused by a limit; keep the match total without a panic.
-        SendError::Rejected(error) => WriterEnd::Protocol(error.to_string()),
+        SendError::Rejected(_) => WriterEnd::Internal,
     }
 }
 
