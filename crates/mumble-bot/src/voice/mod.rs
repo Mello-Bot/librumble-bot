@@ -2,7 +2,8 @@
 //!
 //! One voice task per connection owns the `VoiceSession` (crypto, Opus encoder), paces the frames of the playback
 //! in progress and sends them. A source task per playback reads the caller's PCM. The actor talks to the voice task
-//! through `VoiceLink`: it forwards play requests, bandwidth changes and `CryptSetup` messages, and the voice task
+//! through `VoiceLink`: it forwards play requests and `CryptSetup` messages, the bandwidth the bot asks for reaches
+//! the task through a `watch` channel (the latest value, never queued), and the voice task
 //! asks the actor, through `VoiceToActor`, to send a `CryptSetup` on the control lane (the actor is the lane's only
 //! producer).
 //!
@@ -38,7 +39,7 @@ use mumble_client::codec::{Encoder, Preset, SAMPLE_RATE};
 use mumble_client::mumble_proto::tcp::{CryptSetup, Version};
 use mumble_client::voice::{VoiceSession, WireFormat};
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, warn};
 
@@ -61,7 +62,7 @@ use task::{RawParts, UdpParts};
 const CHANNEL_CAPACITY: usize = 16;
 
 /// Slots of the command channel that only [`VoiceCommand::CryptSetup`] and [`VoiceCommand::Close`] may take, so that
-/// a channel filled by the hot-path commands (play requests, ping ticks, bandwidth changes) cannot lose them.
+/// a channel filled by the hot-path commands (play requests, ping ticks) cannot lose them.
 const CONTROL_RESERVE: usize = 2;
 
 /// Why the bot cannot play audio on a connection.
@@ -125,8 +126,6 @@ pub(crate) enum VoiceCommand {
     Play(Box<PlayRequest>),
     /// The bandwidth the server allows changed (`None`: unknown).
     ServerBandwidth(Option<u32>),
-    /// The bandwidth the bot asks for changed.
-    Bandwidth(u32),
     /// A `CryptSetup` the server sent after the handshake.
     CryptSetup(Box<CryptSetup>),
     /// The keep-alive clock of the actor ticked: the voice task sends a UDP ping.
@@ -173,8 +172,9 @@ pub(crate) struct ConnectionVoice<'a> {
     pub(crate) known_broken: &'a Arc<AtomicBool>,
     /// Where received audio goes; `None` unless the bot receives raw voice.
     pub(crate) raw: Option<&'a RawSink>,
-    /// The bandwidth the bot asks for, in bits per second.
-    pub(crate) requested_bandwidth: u32,
+    /// The bandwidth the bot asks for, in bits per second. The voice task subscribes to it: a change reaches it as the
+    /// latest value, never queued behind other commands and never dropped.
+    pub(crate) bandwidth: &'a watch::Sender<u32>,
     /// The bandwidth the server allows.
     pub(crate) server_bandwidth: Option<u32>,
     pub(crate) crypt_setup: Option<&'a CryptSetup>,
@@ -216,7 +216,7 @@ fn start_with_path(
     crypt: Arc<CryptCounters>,
 ) -> (VoiceLink, Option<VoiceTask>) {
     let ConnectionVoice {
-        requested_bandwidth,
+        bandwidth,
         server_bandwidth,
         crypt_setup,
         server_version,
@@ -260,7 +260,7 @@ fn start_with_path(
                 }),
                 raw,
                 channels: channel_count(channels),
-                requested_bandwidth,
+                bandwidth: bandwidth.subscribe(),
                 server_bandwidth,
             });
             (

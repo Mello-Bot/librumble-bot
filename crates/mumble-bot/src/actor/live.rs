@@ -341,8 +341,7 @@ impl Actor {
                     }
                 }
                 Some(Request::SetBandwidth { bits_per_second, reply }) => {
-                    self.bandwidth = bits_per_second;
-                    live.voice.notify(VoiceCommand::Bandwidth(bits_per_second));
+                    self.bandwidth.send_replace(bits_per_second);
                     let _ = reply.send(());
                 }
                 Some(Request::Shutdown) => return self.begin_shutdown(live),
@@ -733,7 +732,7 @@ mod tests {
         let (voice, _stuck) = voice::start(
             crate::config::AudioChannels::Mono,
             ConnectionVoice {
-                requested_bandwidth: 72_000,
+                bandwidth: &watch::channel(72_000).0,
                 server_bandwidth: None,
                 crypt_setup: Some(&setup),
                 server_version: None,
@@ -1016,5 +1015,63 @@ mod tests {
                 "round {round}: the shutdown waited behind the inbound messages"
             );
         }
+    }
+
+    /// Two bandwidth changes on a voice queue that is full down to the reserve leave the reserve for the `CryptSetup`
+    /// of the server: a change takes no slot of the queue.
+    #[tokio::test(start_paused = true)]
+    async fn two_bandwidth_changes_on_a_full_queue_do_not_take_the_crypt_setup_slot() {
+        let (mut actor, mut live, mut voice, _writer, _requests) = rig_with_requests();
+        for _ in 0..40 {
+            live.voice.notify(VoiceCommand::PingTick);
+        }
+        let mut receiver = actor.bandwidth.subscribe();
+        for bits_per_second in [50_000, 30_000] {
+            let (reply, mut answered) = tokio::sync::oneshot::channel();
+            let flow = actor.live_request(&mut live, Some(Request::SetBandwidth { bits_per_second, reply }));
+            assert!(matches!(flow, Flow::Continue));
+            assert_eq!(answered.try_recv(), Ok(()));
+        }
+        assert_eq!(
+            *receiver.borrow_and_update(),
+            30_000,
+            "the voice task sees the last value"
+        );
+        forward_to_voice(
+            &live,
+            &Message::CryptSetup(CryptSetup {
+                key: Some(vec![1; 16]),
+                client_nonce: Some(vec![2; 16]),
+                server_nonce: Some(vec![3; 16]),
+            }),
+            &actor.stats,
+        );
+        let mut kinds = Vec::new();
+        while let Ok(command) = voice.try_recv() {
+            kinds.push(match command {
+                VoiceCommand::PingTick => "tick",
+                VoiceCommand::CryptSetup(_) => "crypt",
+                other => panic!("{other:?}"),
+            });
+        }
+        assert_eq!(kinds.iter().filter(|kind| **kind == "crypt").count(), 1, "{kinds:?}");
+        assert_eq!(
+            kinds.len(),
+            15,
+            "the 14 ticks the hot path may take and the CryptSetup: {kinds:?}"
+        );
+    }
+
+    /// A value set while no connection is up is the one the next connection starts with.
+    #[tokio::test(start_paused = true)]
+    async fn a_bandwidth_set_while_disconnected_is_kept_for_the_next_connection() {
+        let (mut actor, _live, _voice, _writer, _requests) = rig_with_requests();
+        let (reply, mut answered) = tokio::sync::oneshot::channel();
+        actor.idle_request(Some(Request::SetBandwidth {
+            bits_per_second: 41_000,
+            reply,
+        }));
+        assert_eq!(answered.try_recv(), Ok(()));
+        assert_eq!(*actor.bandwidth.subscribe().borrow(), 41_000);
     }
 }

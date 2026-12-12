@@ -184,7 +184,7 @@ fn build_rig(known_broken: Arc<AtomicBool>, requested: u32, raw: bool) -> Rig {
     let (link, task) = start_with_path(
         AudioChannels::Mono,
         ConnectionVoice {
-            requested_bandwidth: requested,
+            bandwidth: &watch::channel(requested).0,
             server_bandwidth: None,
             crypt_setup: Some(&setup),
             server_version: None,

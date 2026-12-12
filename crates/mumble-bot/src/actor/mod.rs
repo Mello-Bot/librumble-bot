@@ -135,8 +135,9 @@ struct Actor {
     requests_open: bool,
     /// Set once a shutdown has begun, so that the end of the connection does not schedule a retry.
     stopping: bool,
-    /// The bandwidth voice asks for, in bits per second.
-    bandwidth: u32,
+    /// The bandwidth voice asks for, in bits per second, across connections. Every voice task subscribes: a change
+    /// reaches it as the latest value and is never queued or dropped.
+    bandwidth: watch::Sender<u32>,
     /// Whether UDP was found broken on an earlier connection: the next one starts on the tunnel. In memory for the
     /// bot's runtime only, never persisted.
     udp_broken: Arc<AtomicBool>,
@@ -167,7 +168,7 @@ impl Actor {
             .map(|dir| BlobStore::spawn(dir, &config.server, Arc::clone(&stats)));
         Self {
             blobs: BlobCache::new(config.limits.blob_cache_bytes),
-            bandwidth: config.voice.bandwidth,
+            bandwidth: watch::channel(config.voice.bandwidth).0,
             udp_broken: Arc::default(),
             store,
             backoff: Backoff::new(&config.reconnect),
@@ -292,7 +293,7 @@ impl Actor {
                 let _ = request.reply.send(Err(PlayError::NotConnected));
             }
             Some(Request::SetBandwidth { bits_per_second, reply }) => {
-                self.bandwidth = bits_per_second;
+                self.bandwidth.send_replace(bits_per_second);
                 let _ = reply.send(());
             }
             Some(Request::Shutdown) | None => {
@@ -374,7 +375,7 @@ impl Actor {
             udp_peer,
             known_broken: &self.udp_broken,
             raw: raw.as_ref(),
-            requested_bandwidth: self.bandwidth,
+            bandwidth: &self.bandwidth,
             server_bandwidth,
             crypt_setup: outcome.crypt_setup.as_ref(),
             server_version: outcome.server_version.as_ref(),

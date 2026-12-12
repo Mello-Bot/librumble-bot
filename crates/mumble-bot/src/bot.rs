@@ -565,6 +565,10 @@ impl Bot {
     /// [`Bot::play`] fail with [`VoiceUnavailable::BandwidthTooLow`](crate::voice::VoiceUnavailable::BandwidthTooLow)
     /// until it is raised.
     ///
+    /// The value reaches the voice task as the latest one, never queued behind other commands and never dropped:
+    /// several calls in a row coalesce to the last, and a value set while a frame is being planned applies from the
+    /// next frame.
+    ///
     /// # Errors
     ///
     /// [`CommandError::Terminated`] when the bot has stopped. The setting is stored while the bot is not connected.
