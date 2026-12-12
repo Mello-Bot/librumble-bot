@@ -33,7 +33,7 @@
 //! - `MUMBLE_BOT_ADMIN_USER`: a registered account in the admin group (the bot refuses to log in as `SuperUser`,
 //!   so the privileged role cannot be `SuperUser` itself). The account is recognised by the fixture identity of
 //!   the tests; `MUMBLE_BOT_ADMIN_PASSWORD` is sent as well when set;
-//! - the server has two channels below the root named `Lobby` and `Music`.
+//! - the server has two channels below the root named `Lobby` and `Music`, linked to each other.
 //!
 //! `cargo run -p mumble-bot --example conformance_setup` prepares a fresh server this way.
 //!
@@ -303,6 +303,68 @@ on_murmur_unrecorded!(
     raw_receive_over_the_tunnel,
     raw_receive_over_udp
 );
+
+/// The handshake caps count distinct channels, not messages: Murmur sends a second `ChannelState` for each linked
+/// channel, and the fixture links `Lobby` and `Music`. A bot whose `max_channels` is the server's exact channel count
+/// connects; one below it is refused during the handshake, and that refusal waits for the longest delay of the reject
+/// policy instead of the normal backoff. Four connections through the budget of the suite: one that counts the
+/// channels and three attempts.
+#[tokio::test]
+#[ignore = "needs a Murmur server, see the module documentation"]
+async fn handshake_caps_accept_linked_channels_at_the_exact_count() {
+    use mumble_bot::connect::ConnectError;
+    use mumble_bot::error::ProtocolError;
+
+    let backend = MurmurBackend::from_env().await;
+    let probe = backend.bot(Role::Unprivileged).await;
+    let count = probe.bot.state().channels().count();
+    probe.bot.shutdown().await;
+    assert!(count >= 3, "the root and the two fixture channels at least: {count}");
+
+    let config = |max_channels: usize| {
+        let number = backend.counter.fetch_add(1, Ordering::Relaxed);
+        let mut config = BotConfig::new(
+            backend.host.clone(),
+            backend.port,
+            format!("caps-{}-{number}", std::process::id()),
+        );
+        config.limits.max_channels = max_channels;
+        config
+    };
+
+    let (bot, _events) = Bot::connect(config(count))
+        .await
+        .expect("a server at the exact channel cap connects");
+    assert_eq!(bot.state().channels().count(), count);
+    bot.shutdown().await;
+
+    let below = config(count - 1);
+    let delay = below.reconnect.max_delay;
+    let Err(error) = Bot::connect(below.clone()).await else {
+        panic!("one channel over the cap must be refused");
+    };
+    match error {
+        ConnectError::Handshake(ProtocolError::TooManyChannels { limit }) => assert_eq!(limit, count - 1),
+        other => panic!("{other:?}"),
+    }
+
+    let (bot, mut events) = Bot::spawn(config(count - 1)).expect("spawn");
+    let retry_in = loop {
+        let envelope = tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
+            .await
+            .expect("no event in time")
+            .expect("the event stream ended");
+        if let mumble_bot::event::Event::ConnectFailed { retry_in, .. } = &envelope.event {
+            break *retry_in;
+        }
+    };
+    assert_eq!(
+        retry_in,
+        Some(delay),
+        "a limit refusal follows the reject policy, not the backoff"
+    );
+    bot.shutdown().await;
+}
 
 /// The bots of every scenario connect from one address, so a ban removes the whole test host from the server. A raw
 /// `SuperUser` connection made before the scenario lifts it afterwards (an existing connection is not affected by a ban).
