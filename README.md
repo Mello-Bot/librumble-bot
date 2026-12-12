@@ -31,7 +31,7 @@ restore a mute, the caller decides.
 
 ```rust,no_run
 use mumble_bot::bot::Bot;
-use mumble_bot::command::{Outcome, TextOutcome, TextTarget};
+use mumble_bot::command::{ChannelLifetime, Outcome, TextOutcome, TextTarget};
 use mumble_bot::config::BotConfig;
 use mumble_bot::ids::ChannelId;
 
@@ -47,7 +47,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Callers that only accept success can turn the other two outcomes into an error.
-    let channel = bot.create_channel(ChannelId(0), "Music".to_owned(), false).await?.applied()?;
+    let channel = bot.create_channel(ChannelId(0), "Music".to_owned(), ChannelLifetime::Permanent).await?.applied()?;
     println!("created channel {}", channel.id.0);
 
     // Delivery of a text is not observable, so the outcome never claims it.

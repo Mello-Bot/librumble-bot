@@ -109,6 +109,24 @@ pub enum TextOutcome {
     TargetGone,
 }
 
+/// How long a channel created by [`Bot::create_channel`](crate::bot::Bot::create_channel) lives.
+///
+/// Exhaustive: the protocol has one boolean for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChannelLifetime {
+    /// The channel stays until it is removed.
+    Permanent,
+    /// The channel disappears when it is empty; the server moves its creator in.
+    Temporary,
+}
+
+impl ChannelLifetime {
+    /// The protocol's `temporary` flag.
+    pub(crate) const fn is_temporary(self) -> bool {
+        matches!(self, Self::Temporary)
+    }
+}
+
 /// A refusal reported by the server in a `PermissionDenied` message.
 ///
 /// Built by the bot from the server's message; [`Denial::new`] builds one for tests and adapters.
@@ -1090,6 +1108,12 @@ mod tests {
 
     fn denial(kind: DenialKind) -> Denial {
         Denial { kind, reason: None }
+    }
+
+    #[test]
+    fn channel_lifetime_maps_to_the_protocol_flag() {
+        assert!(ChannelLifetime::Temporary.is_temporary());
+        assert!(!ChannelLifetime::Permanent.is_temporary());
     }
 
     #[test]
