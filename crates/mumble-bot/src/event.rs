@@ -49,7 +49,7 @@ pub enum UserField {
 
 impl UserField {
     /// Every field, in declaration order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: &'static [Self] = &[
         Self::Name,
         Self::RegisteredId,
         Self::CertHash,
@@ -87,7 +87,10 @@ impl UserChanges {
 
     /// The changed fields, in declaration order.
     pub fn iter(self) -> impl Iterator<Item = UserField> {
-        UserField::ALL.into_iter().filter(move |field| self.contains(*field))
+        UserField::ALL
+            .iter()
+            .copied()
+            .filter(move |field| self.contains(*field))
     }
 
     pub(crate) fn insert(&mut self, field: UserField) {
@@ -128,7 +131,7 @@ pub enum ChannelField {
 
 impl ChannelField {
     /// Every field, in declaration order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: &'static [Self] = &[
         Self::Parent,
         Self::Name,
         Self::Description,
@@ -162,7 +165,10 @@ impl ChannelChanges {
 
     /// The changed fields, in declaration order.
     pub fn iter(self) -> impl Iterator<Item = ChannelField> {
-        ChannelField::ALL.into_iter().filter(move |field| self.contains(*field))
+        ChannelField::ALL
+            .iter()
+            .copied()
+            .filter(move |field| self.contains(*field))
     }
 
     pub(crate) fn insert(&mut self, field: ChannelField) {
@@ -478,5 +484,79 @@ impl Events {
             }
             Err(broadcast::error::RecvError::Closed) => Err(EventsError::Closed),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The position of each user field, written as an exhaustive `match` so that a new variant fails to compile here.
+    const fn user_position(field: UserField) -> usize {
+        match field {
+            UserField::Name => 0,
+            UserField::RegisteredId => 1,
+            UserField::CertHash => 2,
+            UserField::Channel => 3,
+            UserField::Mute => 4,
+            UserField::Deaf => 5,
+            UserField::Suppress => 6,
+            UserField::SelfMute => 7,
+            UserField::SelfDeaf => 8,
+            UserField::PrioritySpeaker => 9,
+            UserField::Recording => 10,
+            UserField::Comment => 11,
+            UserField::Texture => 12,
+        }
+    }
+
+    const USER_FIELD_COUNT: usize = 13;
+
+    const fn channel_position(field: ChannelField) -> usize {
+        match field {
+            ChannelField::Parent => 0,
+            ChannelField::Name => 1,
+            ChannelField::Description => 2,
+            ChannelField::Temporary => 3,
+            ChannelField::Position => 4,
+            ChannelField::MaxUsers => 5,
+            ChannelField::Links => 6,
+            ChannelField::IsEnterRestricted => 7,
+            ChannelField::CanEnter => 8,
+        }
+    }
+
+    const CHANNEL_FIELD_COUNT: usize = 9;
+
+    #[test]
+    fn all_lists_every_user_field_once_in_declaration_order() {
+        assert_eq!(UserField::ALL.len(), USER_FIELD_COUNT);
+        for (index, field) in UserField::ALL.iter().enumerate() {
+            assert_eq!(user_position(*field), index, "{field:?} is out of place");
+        }
+    }
+
+    #[test]
+    fn all_lists_every_channel_field_once_in_declaration_order() {
+        assert_eq!(ChannelField::ALL.len(), CHANNEL_FIELD_COUNT);
+        for (index, field) in ChannelField::ALL.iter().enumerate() {
+            assert_eq!(channel_position(*field), index, "{field:?} is out of place");
+        }
+    }
+
+    #[test]
+    fn changes_iterate_exactly_the_inserted_fields() {
+        let mut user = UserChanges::default();
+        user.insert(UserField::Mute);
+        user.insert(UserField::Texture);
+        assert_eq!(user.iter().collect::<Vec<_>>(), [UserField::Mute, UserField::Texture]);
+
+        let mut channel = ChannelChanges::default();
+        channel.insert(ChannelField::Name);
+        channel.insert(ChannelField::CanEnter);
+        assert_eq!(
+            channel.iter().collect::<Vec<_>>(),
+            [ChannelField::Name, ChannelField::CanEnter]
+        );
     }
 }
