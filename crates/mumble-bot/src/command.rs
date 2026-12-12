@@ -25,6 +25,9 @@ use crate::state::{BlobField, Change, Channel, StateMut, User};
 pub type CommandResult<T> = Result<Outcome<T>, CommandError>;
 
 /// What the server did with a command.
+///
+/// The contract has exactly these three results: a fourth would be a breaking change on purpose, so a `match` on this
+/// enum stays exhaustive.
 #[must_use]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome<T> {
@@ -91,6 +94,9 @@ impl<T> Outcome<T> {
 ///
 /// A delivered text has no echo (the server does not send a message back to its sender), so delivery is never
 /// claimed.
+///
+/// The contract has exactly these three results: a fourth would be a breaking change on purpose, so a `match` on this
+/// enum stays exhaustive.
 #[must_use]
 #[derive(Debug, Clone, PartialEq)]
 pub enum TextOutcome {
@@ -104,7 +110,10 @@ pub enum TextOutcome {
 }
 
 /// A refusal reported by the server in a `PermissionDenied` message.
+///
+/// Built by the bot from the server's message; [`Denial::new`] builds one for tests and adapters.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Denial {
     /// What was refused.
     pub kind: DenialKind,
@@ -165,6 +174,11 @@ pub enum DenialKind {
 }
 
 impl Denial {
+    /// A denial of `kind` with the server's textual `reason`, if it gave one.
+    pub fn new(kind: DenialKind, reason: Option<String>) -> Self {
+        Self { kind, reason }
+    }
+
     /// Reads a denial from the server's message.
     pub(crate) fn from_proto(message: &PermissionDenied) -> Self {
         let session = message.session.map(SessionId);
@@ -1065,10 +1079,7 @@ mod tests {
         let no_effect: Outcome<u8> = Outcome::NoEffect(NoEffectReason::Empty);
         assert!(!no_effect.is_applied());
         assert_eq!(no_effect.applied(), Err(NotApplied::NoEffect(NoEffectReason::Empty)));
-        let denial = Denial {
-            kind: DenialKind::SuperUser,
-            reason: None,
-        };
+        let denial = Denial::new(DenialKind::SuperUser, None);
         let denied: Outcome<u8> = Outcome::Denied(denial.clone());
         assert_eq!(denied.map(|v| v + 1), Outcome::Denied(denial.clone()));
         assert_eq!(
@@ -1079,6 +1090,15 @@ mod tests {
 
     fn denial(kind: DenialKind) -> Denial {
         Denial { kind, reason: None }
+    }
+
+    #[test]
+    fn denial_new_keeps_its_kind_and_reason() {
+        let denial = Denial::new(DenialKind::ChannelFull, Some("full".to_owned()));
+        assert_eq!(denial.kind, DenialKind::ChannelFull);
+        assert_eq!(denial.reason.as_deref(), Some("full"));
+        assert_eq!(Denial::new(DenialKind::SuperUser, None).reason, None);
+        assert_ne!(denial, Denial::new(DenialKind::ChannelFull, None));
     }
 
     #[test]
