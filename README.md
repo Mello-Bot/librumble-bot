@@ -322,7 +322,9 @@ docker run -d --rm --name mumble-bot-conformance -p 127.0.0.1:64738:64738/tcp -p
     -e MUMBLE_SUPERUSER_PASSWORD="$PW" -e MUMBLE_CONFIG_REMEMBERCHANNEL=false \
     docker.io/mumblevoip/mumble-server@sha256:2373aaf071dfcea95b0d45bc2ddf6c10318674a313a7e4816e826e9ba4bca942
 export MUMBLE_BOT_MURMUR_ADDR=127.0.0.1:64738 MUMBLE_BOT_SUPERUSER_PASSWORD="$PW" MUMBLE_BOT_ADMIN_USER=conf-admin
-cargo run -p mumble-bot --example conformance_setup        # channels, the admin account; once per fresh server
+cargo run -p mumble-bot --example conformance_setup        # channels, the admin account; once per fresh server;
+                                                           # it prints MUMBLE_BOT_MURMUR_PIN=sha256:<hex>, the server's pin
+export MUMBLE_BOT_MURMUR_PIN=sha256:...                    # that value, for the suites that compare certificates
 CARGO_BUILD_JOBS=2 cargo test -p mumble-bot --test conformance -- --ignored --test-threads=1 \
     --skip reconnect_storm_without_a_budget_is_banned       # compare with the committed transcripts
 MUMBLE_BOT_RECORD=1 CARGO_BUILD_JOBS=2 cargo test -p mumble-bot --test conformance -- --ignored --test-threads=1 \
