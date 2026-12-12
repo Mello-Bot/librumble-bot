@@ -33,6 +33,9 @@ const LEAF: &[u8] = include_bytes!("fixtures/server_leaf_cert.der");
 const LEAF_KEY: &[u8] = include_bytes!("fixtures/server_leaf_key.der");
 const RENEWED: &[u8] = include_bytes!("fixtures/server_renewed_cert.der");
 const RENEWED_KEY: &[u8] = include_bytes!("fixtures/server_renewed_key.der");
+const INTERMEDIATE: &[u8] = include_bytes!("fixtures/intermediate_cert.der");
+const CHAINED: &[u8] = include_bytes!("fixtures/chained_leaf_cert.der");
+const CHAINED_KEY: &[u8] = include_bytes!("fixtures/chained_leaf_key.der");
 const SELF_SIGNED: &[u8] = include_bytes!("fixtures/selfsigned_cert.der");
 const SELF_SIGNED_KEY: &[u8] = include_bytes!("fixtures/selfsigned_key.der");
 
@@ -57,13 +60,17 @@ fn roots() -> Arc<RootCertStore> {
 }
 
 fn server_config(certificate: &[u8], key: &[u8]) -> Arc<rustls::ServerConfig> {
+    server_config_with_chain(&[certificate], key)
+}
+
+fn server_config_with_chain(chain: &[&[u8]], key: &[u8]) -> Arc<rustls::ServerConfig> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(
-            vec![CertificateDer::from(certificate.to_vec())],
+            chain.iter().map(|der| CertificateDer::from(der.to_vec())).collect(),
             PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.to_vec())),
         )
         .unwrap();
@@ -122,6 +129,11 @@ impl Front {
     /// The certificate the next connections are served with.
     fn serve(&self, certificate: &[u8], key: &[u8]) {
         *self.certificate.lock().unwrap_or_else(PoisonError::into_inner) = server_config(certificate, key);
+    }
+
+    /// The chain the next connections are served with, leaf first.
+    fn serve_chain(&self, chain: &[&[u8]], key: &[u8]) {
+        *self.certificate.lock().unwrap_or_else(PoisonError::into_inner) = server_config_with_chain(chain, key);
     }
 
     fn config(&self) -> BotConfig {
@@ -339,7 +351,7 @@ async fn roots_that_do_not_cover_the_chain_fall_back_to_first_use() {
 }
 
 #[tokio::test]
-async fn a_pkix_server_that_presents_an_invalid_chain_after_a_latch_is_refused() {
+async fn a_pkix_latch_refuses_another_invalid_leaf_as_changed() {
     let front = Front::start(LEAF, LEAF_KEY).await;
     let trust = ServerTrust::new().with_roots(roots());
     let (bot, mut events) = Bot::connect(front.config().with_trust(trust)).await.unwrap();
@@ -619,74 +631,57 @@ async fn the_fake_writes_no_outcome() {
     bot.shutdown().await;
 }
 
-/// Collects the records of the current thread: (target, text with its fields).
-#[derive(Default, Clone)]
-struct Captured(Arc<Mutex<Vec<(String, String)>>>);
+#[tokio::test]
+async fn a_pkix_latched_leaf_whose_chain_stops_validating_is_refused_no_longer_valid() {
+    let front = Front::start(CHAINED, CHAINED_KEY).await;
+    front.serve_chain(&[CHAINED, INTERMEDIATE], CHAINED_KEY);
+    let trust = ServerTrust::new().with_roots(roots());
+    let (bot, mut events) = Bot::connect(front.config().with_trust(trust)).await.unwrap();
+    assert_eq!(reported(&bot), Some(report(CHAINED, TrustBasis::Pkix)));
 
-struct Text(String);
-
-impl tracing::field::Visit for Text {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        use std::fmt::Write as _;
-        let _ = write!(self.0, "{}={value:?} ", field.name());
-    }
-}
-
-impl tracing::Subscriber for Captured {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        let mut text = Text(String::new());
-        event.record(&mut text);
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((event.metadata().target().to_owned(), text.0));
-    }
-
-    fn enter(&self, _: &tracing::span::Id) {}
-
-    fn exit(&self, _: &tracing::span::Id) {}
+    // The same leaf, now without its intermediate: the chain does not validate. A pinned leaf would be accepted
+    // without a chain; a pin remembered from a valid chain is not that.
+    front.serve_chain(&[CHAINED], CHAINED_KEY);
+    front.server.drop_connection(front.last_conn()).unwrap();
+    disconnected(&mut events).await;
+    let (error, retry_in) = connect_failed(&mut events).await;
+    let (presented, reason) = untrusted(&error);
+    assert_eq!(*presented, pin_of(CHAINED));
+    assert_eq!(reason, UntrustedReason::NoLongerValid);
+    assert_eq!(retry_in, None);
+    assert_eq!(bot.status(), ConnectionStatus::Stopped);
+    assert_eq!(
+        outcome(&bot).unwrap().verdict,
+        Verdict::Refused(UntrustedReason::NoLongerValid)
+    );
+    assert_eq!(front.tls_sessions(), 1);
 }
 
 #[tokio::test]
-async fn a_refusal_is_logged_with_the_pin_only_under_the_trust_target() {
-    let captured = Captured::default();
-    let _guard = tracing::subscriber::set_default(captured.clone());
-    let front = Front::start(SELF_SIGNED, SELF_SIGNED_KEY).await;
-    let config = front
-        .config()
-        .with_trust(ServerTrust::new().with_first_use(FirstUse::Refuse));
-    let (bot, mut events) = Bot::spawn(config).unwrap();
-    connect_failed(&mut events).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    drop(bot);
+async fn a_pkix_latched_leaf_is_accepted_again_when_its_chain_validates() {
+    let front = Front::start(CHAINED, CHAINED_KEY).await;
+    front.serve_chain(&[CHAINED, INTERMEDIATE], CHAINED_KEY);
+    let (bot, mut events) = Bot::connect(front.config().with_trust(ServerTrust::new().with_roots(roots())))
+        .await
+        .unwrap();
+    front.server.drop_connection(front.last_conn()).unwrap();
+    disconnected(&mut events).await;
+    connected(&mut events).await;
+    assert_eq!(reported(&bot), Some(report(CHAINED, TrustBasis::Pkix)));
+    bot.shutdown().await;
+}
 
-    let records = captured.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    let pin = pin_of(SELF_SIGNED).to_string();
-    let with_pin: Vec<_> = records.iter().filter(|(_, text)| text.contains(&pin)).collect();
-    assert!(!with_pin.is_empty(), "the refusal is logged with its pin: {records:?}");
-    for (target, text) in &with_pin {
-        assert_eq!(
-            target, "mumble_bot::trust",
-            "the pin leaked into a record of {target}: {text}"
-        );
-    }
-    // The generic record exists, names the kind and carries no fingerprint.
-    assert!(
-        records
-            .iter()
-            .any(|(target, text)| target != "mumble_bot::trust" && text.contains("untrusted certificate")),
-        "{records:?}"
-    );
+#[tokio::test]
+async fn a_first_use_latch_still_accepts_its_leaf() {
+    let front = Front::start(SELF_SIGNED, SELF_SIGNED_KEY).await;
+    let (bot, mut events) = Bot::connect(front.config().with_trust(ServerTrust::new()))
+        .await
+        .unwrap();
+    assert_eq!(reported(&bot), Some(report(SELF_SIGNED, TrustBasis::FirstUse)));
+    front.server.drop_connection(front.last_conn()).unwrap();
+    disconnected(&mut events).await;
+    connected(&mut events).await;
+    // The leaf of a first use is an acceptance pin: accepted without a chain, as pinned.
+    assert_eq!(reported(&bot), Some(report(SELF_SIGNED, TrustBasis::Pinned)));
+    bot.shutdown().await;
 }

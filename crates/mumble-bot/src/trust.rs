@@ -16,12 +16,18 @@
 //! # What the bot remembers
 //!
 //! A [`TcpTlsConnector`](crate::connect::TcpTlsConnector) with a [`ServerTrust`] remembers, in memory and for its
-//! own lifetime, the pin of the certificate it accepted for a server on first use or by PKIX. A later connection to
-//! the same server must show a valid chain or a known pin; another certificate is refused as
-//! [`UntrustedReason::Changed`]. A valid chain with another pin is accepted (a renewal) and replaces the remembered
-//! pin. The memory is lost when the connector is dropped: after a restart the protection rests on
-//! [`ServerTrust::pins`] alone, so the consumer stores every pin reported as [`TrustBasis::FirstUse`] or
-//! [`TrustBasis::Pkix`] and passes it again.
+//! own lifetime, the pin of the certificate it accepted for a server. What the pin does depends on how the certificate
+//! was accepted:
+//!
+//! - accepted on first use ([`TrustBasis::FirstUse`]): the pin accepts that leaf from then on, without a chain, like a
+//!   configured pin; another certificate without a valid chain is refused as [`UntrustedReason::Changed`];
+//! - accepted by its chain ([`TrustBasis::Pkix`]): the pin only classifies. The next attempt still needs a valid chain
+//!   (a pinned leaf would be accepted before and without any chain, validity period and name included). A refusal of
+//!   that same leaf is [`UntrustedReason::NoLongerValid`], a refusal of another leaf is `Changed`.
+//!
+//! A valid chain with another pin is accepted (a renewal) and replaces the remembered pin. The memory is lost when the
+//! connector is dropped: after a restart the protection rests on [`ServerTrust::pins`] alone, so the consumer stores
+//! every pin reported as [`TrustBasis::FirstUse`] or [`TrustBasis::Pkix`] and passes it again.
 //!
 //! # Logs
 //!
@@ -350,6 +356,10 @@ pub enum UntrustedReason {
     Changed,
     /// No pin is known, the chain is not valid, and [`FirstUse::Refuse`] is set.
     NotValid,
+    /// The leaf is the one the bot accepted earlier because its chain was valid, and its chain no longer validates (it
+    /// expired, the name or the issuer changed, or the chain is incomplete). Another leaf in the same case is
+    /// [`UntrustedReason::Changed`].
+    NoLongerValid,
 }
 
 impl fmt::Display for UntrustedReason {
@@ -357,6 +367,7 @@ impl fmt::Display for UntrustedReason {
         match self {
             Self::Changed => f.write_str("it differs from the known certificate and its chain is not valid"),
             Self::NotValid => f.write_str("it is not known and its chain is not valid"),
+            Self::NoLongerValid => f.write_str("it was valid before and its chain no longer validates"),
         }
     }
 }
@@ -430,14 +441,15 @@ fn no_match() -> Result<link::CertificatePin, TrustError> {
 }
 
 /// The TLS configuration that enforces `known` and `roots`, built on `base`; `None` when nothing can refuse (no known
-/// pin and `FirstUse::Accept`).
+/// pin and `FirstUse::Accept`), unless `force` asks for the configuration that requires a valid chain (roots needed).
 fn checked_config(
     base: &ClientConfig,
     known: &[CertificatePin],
     roots: Option<&Arc<RootCertStore>>,
     first_use: FirstUse,
+    force: bool,
 ) -> Result<Option<Arc<ClientConfig>>, TrustError> {
-    if known.is_empty() && first_use == FirstUse::Accept {
+    if known.is_empty() && first_use == FirstUse::Accept && !force {
         return Ok(None);
     }
     let mut config = base.clone();
@@ -454,9 +466,21 @@ fn checked_config(
     Ok(Some(Arc::new(config)))
 }
 
+/// What a remembered pin is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LatchKind {
+    /// Remembered from an acceptance by chain: it only classifies a later refusal. It is not a pin of the checked
+    /// configuration, because librumble accepts a pinned leaf before and without PKIX, so the next attempt needs a
+    /// valid chain again.
+    Classification,
+    /// Remembered from an acceptance on first use: it is a pin of the checked configuration.
+    Acceptance,
+}
+
 /// The pin a connector remembers for a server, and the configuration that enforces it.
 struct Latched {
     pin: CertificatePin,
+    kind: LatchKind,
     checked: Arc<ClientConfig>,
 }
 
@@ -464,15 +488,23 @@ struct Latched {
 pub(crate) struct Attempt {
     /// The TLS configuration of the attempt.
     pub(crate) config: Arc<ClientConfig>,
-    /// The pins known for the server: configured and remembered.
+    /// The pins that accept a leaf: configured, and remembered from a first use.
     known: Vec<CertificatePin>,
+    /// The leaf remembered from an acceptance by chain, which accepts nothing and only names a later refusal.
+    classified: Option<CertificatePin>,
 }
 
 impl Attempt {
     /// Whether a pin is known for the server, which decides between [`UntrustedReason::Changed`] and
     /// [`UntrustedReason::NotValid`] when the attempt is refused.
     pub(crate) fn pin_known(&self) -> bool {
-        !self.known.is_empty()
+        !self.known.is_empty() || self.classified.is_some()
+    }
+
+    /// The pin of the leaf that was accepted by chain earlier: a refusal of that leaf is
+    /// [`UntrustedReason::NoLongerValid`].
+    pub(crate) fn classified(&self) -> Option<&CertificatePin> {
+        self.classified.as_ref()
     }
 }
 
@@ -505,7 +537,7 @@ impl Policy {
             ),
             None => None,
         };
-        let initial = checked_config(&base, &trust.pins, trust.roots.as_ref(), trust.first_use)?;
+        let initial = checked_config(&base, &trust.pins, trust.roots.as_ref(), trust.first_use, false)?;
         Ok(Self {
             trust,
             base,
@@ -530,15 +562,23 @@ impl Policy {
         let mut known = self.trust.pins.clone();
         match latch.get(&Self::key(server)) {
             Some(latched) => {
-                known.push(latched.pin.clone());
+                let classified = match latched.kind {
+                    LatchKind::Acceptance => {
+                        known.push(latched.pin.clone());
+                        None
+                    }
+                    LatchKind::Classification => Some(latched.pin.clone()),
+                };
                 Attempt {
                     config: Arc::clone(&latched.checked),
                     known,
+                    classified,
                 }
             }
             None => Attempt {
                 config: self.initial.clone().unwrap_or_else(|| Arc::clone(&self.base)),
                 known,
+                classified: None,
             },
         }
     }
@@ -568,14 +608,26 @@ impl Policy {
             let mut latch = self.latch.lock().unwrap_or_else(PoisonError::into_inner);
             let key = Self::key(server);
             if latch.get(&key).is_none_or(|latched| latched.pin != pin) {
-                let mut known = self.trust.pins.clone();
-                known.push(pin.clone());
-                let checked = checked_config(&self.base, &known, self.trust.roots.as_ref(), self.trust.first_use)?
-                    .ok_or_else(|| TrustError::Verifier("a remembered pin builds no configuration".to_owned()))?;
+                let (kind, mut known) = match basis {
+                    TrustBasis::Pkix => (LatchKind::Classification, self.trust.pins.clone()),
+                    _ => (LatchKind::Acceptance, self.trust.pins.clone()),
+                };
+                if kind == LatchKind::Acceptance {
+                    known.push(pin.clone());
+                }
+                let checked = checked_config(
+                    &self.base,
+                    &known,
+                    self.trust.roots.as_ref(),
+                    self.trust.first_use,
+                    kind == LatchKind::Classification,
+                )?
+                .ok_or_else(|| TrustError::Verifier("a remembered pin builds no configuration".to_owned()))?;
                 let replaced = latch.insert(
                     key,
                     Latched {
                         pin: pin.clone(),
+                        kind,
                         checked,
                     },
                 );
@@ -785,11 +837,13 @@ mod tests {
         let policy = policy(ServerTrust::new().with_roots(roots()));
         let server = server("127.0.0.1", 64738);
         assert_eq!(accept(&policy, &server, LEAF).trust, TrustBasis::Pkix);
-        assert_eq!(policy.begin(&server).known, [pin_of(LEAF)]);
+        assert_eq!(policy.begin(&server).classified(), Some(&pin_of(LEAF)));
+        // A pin remembered from a valid chain accepts nothing.
+        assert!(policy.begin(&server).known.is_empty());
         // The renewal is accepted by its chain, and its pin takes the place of the old one.
         let renewed = accept(&policy, &server, RENEWED);
         assert_eq!(renewed, ServerCertificate::new(pin_of(RENEWED), TrustBasis::Pkix));
-        assert_eq!(policy.begin(&server).known, [pin_of(RENEWED)]);
+        assert_eq!(policy.begin(&server).classified(), Some(&pin_of(RENEWED)));
     }
 
     #[test]

@@ -11,7 +11,9 @@ Throw-away key material for tests only; none of it identifies a real server or u
   `server_renewed_key.der`, `selfsigned_cert.der`, `selfsigned_key.der`: the certificates of the server trust tests
   (`tests/server_trust.rs`). A test CA signs two leaves for `127.0.0.1` (`subjectAltName = IP:127.0.0.1`): the
   leaf and a renewal of it with another key (same name, another certificate, so another pin). The self-signed leaf
-  has the same name and no CA behind it. Certificates are DER, keys are PKCS#8 DER, all P-256, valid from
+  has the same name and no CA behind it. `intermediate_cert.der` is an intermediate CA signed by the test CA, and
+  `chained_leaf_cert.der` / `chained_leaf_key.der` a leaf for `127.0.0.1` signed by that intermediate: presented with
+  the intermediate its chain is valid, presented alone it is not, with the same pin. Certificates are DER, keys are PKCS#8 DER, all P-256, valid from
   2025-01-01 to 2125-01-01. Throw-away and non-secret.
 
   Made with the `openssl` command line (a tool, not a dependency), with this `ca.cnf`, an empty `index.txt` and a
@@ -71,4 +73,13 @@ Throw-away key material for tests only; none of it identifies a real server or u
   openssl req -new -key ss.ec.key -subj "/CN=127.0.0.1" -out ss.csr
   openssl ca -config ca.cnf -selfsign -keyfile ss.ec.key -in ss.csr -extensions ss_ext $D -out ss.pem
   openssl x509 -in ss.pem -outform DER -out selfsigned_cert.der
+  openssl ecparam -name prime256v1 -genkey -noout -out ica.ec.key
+  openssl req -new -key ica.ec.key -subj "/CN=mumble-bot-test-intermediate" -out ica.csr
+  openssl ca -config ca.cnf -cert ca.pem -keyfile ca.key -in ica.csr -extensions ca_ext $D -out ica.pem
+  openssl x509 -in ica.pem -outform DER -out intermediate_cert.der
+  openssl ecparam -name prime256v1 -genkey -noout -out il.ec.key
+  openssl pkcs8 -topk8 -nocrypt -in il.ec.key -outform DER -out chained_leaf_key.der
+  openssl req -new -key il.ec.key -subj "/CN=127.0.0.1" -out il.csr
+  openssl ca -config ca.cnf -cert ica.pem -keyfile ica.ec.key -in il.csr -extensions leaf_ext $D -out il.pem
+  openssl x509 -in il.pem -outform DER -out chained_leaf_cert.der
   ```

@@ -353,7 +353,12 @@ impl TcpTlsConnector {
         .map_err(|error| {
             let algorithm = policy.map_or(PinAlgorithm::default(), |policy| policy.pin_algorithm());
             let pin_known = attempt.as_ref().is_some_and(Attempt::pin_known);
-            let error = ConnectError::from_link(error, algorithm, pin_known);
+            let error = ConnectError::from_link(
+                error,
+                algorithm,
+                pin_known,
+                attempt.as_ref().and_then(Attempt::classified),
+            );
             match &error {
                 ConnectError::UntrustedCertificate { presented, reason, .. } => {
                     Policy::log_refusal(presented, *reason);
@@ -430,10 +435,17 @@ impl ConnectError {
     ///
     /// A pinned configuration that refused the server becomes [`ConnectError::UntrustedCertificate`], with the pin
     /// of the presented certificate in `algorithm`; `pin_known` tells whether a pin was known for the attempt.
-    fn from_link(error: link::ConnectError, algorithm: PinAlgorithm, pin_known: bool) -> Self {
+    fn from_link(
+        error: link::ConnectError,
+        algorithm: PinAlgorithm,
+        pin_known: bool,
+        classified: Option<&CertificatePin>,
+    ) -> Self {
         if let Some(mismatch) = error.pin_mismatch() {
             let presented = CertificatePin::from_link(mismatch.presented_pin(algorithm.to_link()));
-            let reason = if pin_known {
+            let reason = if classified == Some(&presented) {
+                UntrustedReason::NoLongerValid
+            } else if pin_known {
                 UntrustedReason::Changed
             } else {
                 UntrustedReason::NotValid
@@ -710,7 +722,7 @@ mod tests {
     }
 
     fn from_link_plain(error: link::ConnectError) -> ConnectError {
-        ConnectError::from_link(error, PinAlgorithm::default(), false)
+        ConnectError::from_link(error, PinAlgorithm::default(), false, None)
     }
 
     // ---- library errors --------------------------------------------------------------------------------------
