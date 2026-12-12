@@ -64,8 +64,8 @@ pub enum ConfigError {
 /// The smallest accepted [`ResourceLimits::frame_limit_bytes`]: the floor of the Mumble client library (64 KiB).
 pub const FRAME_LIMIT_MIN: u32 = FrameLimit::MIN.max_payload_len();
 
-/// The largest accepted [`ResourceLimits::frame_limit_bytes`]: the largest payload of the Mumble protocol (0x7fffff bytes), the
-/// size at which every frame a server can send fits.
+/// The largest accepted [`ResourceLimits::frame_limit_bytes`]: the largest payload of the Mumble protocol (0x7fffff
+/// bytes), the size at which every frame a server can send fits.
 pub const FRAME_LIMIT_MAX: u32 = FrameLimit::PROTOCOL_MAX.max_payload_len();
 
 /// The host and port of a Mumble server.

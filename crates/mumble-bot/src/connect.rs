@@ -525,10 +525,10 @@ pub(crate) struct Established {
 
 /// Connects through `connector`, runs the Mumble handshake as a bot and waits for the first `ServerConfig`.
 ///
-/// The password and tokens live in librumble's self-wiping `Credentials`, dropped right after the handshake (and with the future, when it is aborted). The
-/// handshake and the wait share the bound of `Timeouts::handshake_bound` of librumble (`ping_interval ×
-/// (max_in_flight_pings + 1)`, the time in which the official client would drop the connection for unanswered
-/// pings); a server that completed the handshake but sends no `ServerConfig` in time is accepted with a warning.
+/// The password and tokens live in librumble's self-wiping `Credentials`, dropped right after the handshake (and with
+/// the future, when it is aborted). The handshake and the wait share the bound of `Timeouts::handshake_bound` of
+/// librumble (`ping_interval × (max_in_flight_pings + 1)`, the time in which the official client would drop the
+/// connection for unanswered pings); a server that completed the handshake but sends no `ServerConfig` in time is accepted with a warning.
 ///
 /// # Errors
 ///

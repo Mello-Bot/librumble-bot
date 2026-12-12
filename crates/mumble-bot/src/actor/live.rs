@@ -555,7 +555,8 @@ impl Actor {
             self.phase = Phase::Stopped;
             return;
         }
-        // A cap hit after the sync is as deterministic as one hit during the handshake: the policy for rejections applies.
+        // A cap hit after the sync is as deterministic as one hit during the handshake: the policy for rejections
+        // applies.
         let delay = if limit_refusal {
             super::reject_delay(&self.config.reconnect, &mut self.backoff)
         } else {
@@ -681,7 +682,22 @@ fn writer_reason(end: WriterEnd) -> DisconnectReason {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::time::Duration;
+
+    use mumble_client::message::SecretCryptSetup;
+    use mumble_client::mumble_proto::tcp::CryptSetup;
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::bot::ConnectionStatus;
+    use crate::budget::ConnectionBudget;
+    use crate::command::CommandKind;
+    use crate::config::{BotConfig, ServerAddress};
+    use crate::connect::{ConnectError, Connector, Transport};
     use crate::error::ProtocolError;
+    use crate::state::ServerState;
 
     #[test]
     fn a_lost_task_is_a_defect_of_the_bot_not_of_the_server() {
@@ -702,21 +718,6 @@ mod tests {
             DisconnectReason::Io(_)
         ));
     }
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::time::Duration;
-
-    use mumble_client::message::SecretCryptSetup;
-    use mumble_client::mumble_proto::tcp::CryptSetup;
-    use tokio::sync::watch;
-
-    use super::*;
-    use crate::bot::ConnectionStatus;
-    use crate::budget::ConnectionBudget;
-    use crate::command::CommandKind;
-    use crate::config::{BotConfig, ServerAddress};
-    use crate::connect::{ConnectError, Connector, Transport};
-    use crate::state::ServerState;
 
     struct NeverConnects;
 
