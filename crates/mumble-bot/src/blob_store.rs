@@ -287,8 +287,22 @@ impl Disk {
     }
 }
 
+/// Whether `name` has the form of [`server_dir_name`]: lower-case letters, digits, `.`, `_` and `-`, ending in `_` and
+/// a port number.
+fn is_server_dir_name(name: &str) -> bool {
+    let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-');
+    name.chars().all(valid)
+        && name
+            .rsplit_once('_')
+            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
+}
+
 /// Removes the directories next to `own` (the server directories of the blob directory) that no store has used for
-/// [`SWEEP_AGE`]: their marker, or without one the directory itself, is older. Best effort, and never `own`.
+/// [`SWEEP_AGE`]: their marker is older. Best effort, and never `own`.
+///
+/// Only a directory that has a marker **and** a name of the form of [`server_dir_name`] is removed: the blob directory
+/// may hold other things (a consumer that points it at a shared directory), and a directory's own modification time
+/// says nothing about when its files were used. A server directory made before the marker existed is kept.
 async fn sweep_unused_directories(own: &Path) {
     let (Some(parent), Some(own_name)) = (own.parent(), own.file_name()) else {
         return;
@@ -307,11 +321,15 @@ async fn sweep_unused_directories(own: &Path) {
         if !meta.is_dir() {
             continue;
         }
-        let used = match tokio::fs::metadata(entry.path().join(MARKER)).await {
-            Ok(marker) => marker.modified().ok(),
-            Err(_) => meta.modified().ok(),
+        if !entry.file_name().to_str().is_some_and(is_server_dir_name) {
+            continue;
+        }
+        let Ok(marker) = tokio::fs::metadata(entry.path().join(MARKER)).await else {
+            continue;
         };
-        if used
+        if marker
+            .modified()
+            .ok()
             .and_then(|used| now.duration_since(used).ok())
             .is_some_and(|age| age > SWEEP_AGE)
         {
@@ -794,17 +812,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_server_directory_unused_for_30_days_is_swept() {
+    async fn only_a_marked_server_directory_unused_for_30_days_is_swept() {
         let dir = temp_dir("sweep");
         age_marker(&dir, "old.example.org_64738", Duration::from_hours(31 * 24));
         age_marker(&dir, "recent.example.org_64738", Duration::from_hours(24));
-        // A directory without a marker is dated by itself.
-        let unmarked = dir.join("unmarked.example.org_64738");
-        std::fs::create_dir_all(&unmarked).unwrap();
-        std::fs::File::open(&unmarked)
-            .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_hours(40 * 24))
-            .unwrap();
+        // Not the sweep's to remove: a directory without a marker, whatever its name and age (the blob directory may
+        // hold other things), and a marked directory whose name is not a server directory's.
+        let old = SystemTime::now() - Duration::from_hours(40 * 24);
+        let mut kept = Vec::new();
+        for name in ["backups", "unmarked.example.org_64738", "Foreign_Dir_1"] {
+            let path = dir.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("data"), b"x").unwrap();
+            std::fs::File::open(&path).unwrap().set_modified(old).unwrap();
+            kept.push(path);
+        }
+        age_marker(&dir, "Marked_Foreign", Duration::from_hours(40 * 24));
+        kept.push(dir.join("Marked_Foreign"));
         // The marker, not the directory, says when it was used.
         age_marker(&dir, "used.example.org_64738", Duration::from_hours(24));
         std::fs::File::open(dir.join("used.example.org_64738"))
@@ -814,7 +838,9 @@ mod tests {
         let store = bounded(&dir, 1000);
         drained(&store).await;
         assert!(!dir.join("old.example.org_64738").exists());
-        assert!(!unmarked.exists());
+        for path in &kept {
+            assert!(path.exists(), "{} is not a marked server directory", path.display());
+        }
         assert!(dir.join("recent.example.org_64738").exists());
         assert!(
             dir.join("used.example.org_64738").exists(),

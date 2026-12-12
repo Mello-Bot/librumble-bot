@@ -302,8 +302,8 @@ pub struct ResourceLimits {
     pub blob_cache_bytes: usize,
     /// Bytes the on-disk blob cache may take in the directory of this bot's server (default 256 MiB); `None` leaves
     /// it unbounded. When the blob files pass the cap the oldest are removed (the least recently read or written
-    /// first) until they take 90 % of it. Server directories next to it that no bot has used for 30 days are removed
-    /// too. The bound is therefore per server directory: the total on disk is the cap times the servers used in the
+    /// first) until they take 90 % of it. Server directories next to it (a marker and a name made by the bot) that no
+    /// bot has used for 30 days are removed too. The bound is therefore per server directory: the total on disk is the cap times the servers used in the
     /// last 30 days. Has no effect without [`BotConfig::blob_dir`].
     pub blob_disk_bytes: Option<u64>,
     /// Capacity of the event broadcast channel (default 1024).
@@ -381,9 +381,18 @@ pub struct BotConfig {
     /// with every other bot that uses it.
     pub connection_budget: Arc<ConnectionBudget>,
     /// Directory of the on-disk blob cache; `None` keeps blobs in memory only.
+    ///
+    /// The directory belongs to the bot: it holds one subdirectory per server, and a bot with a disk bound
+    /// ([`ResourceLimits::blob_disk_bytes`]) removes the subdirectories of servers that have a `.last-used` marker, a
+    /// name made by the bot and no use for 30 days. Anything else in it is left alone, but point it at a directory
+    /// of its own, never at a shared one.
     pub blob_dir: Option<PathBuf>,
     /// How the server certificate is checked; `None`: every certificate is accepted and reported as
     /// [`TrustBasis::NotChecked`](crate::trust::TrustBasis::NotChecked).
+    ///
+    /// Applied only by connectors built with [`TcpTlsConnector::from_config`](crate::connect::TcpTlsConnector::from_config)
+    /// (what `Bot::spawn` and `Bot::connect` use). A connector passed to `Bot::spawn_with` or `Bot::connect_with`
+    /// applies its own trust, and this field is ignored.
     pub trust: Option<ServerTrust>,
 }
 
