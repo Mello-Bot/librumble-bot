@@ -675,6 +675,57 @@ mod tests {
         assert_eq!(bot.wait_connected().await, Err(CommandError::Terminated));
     }
 
+    /// Sets a flag when it is dropped.
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A connector whose connect never completes and drops its flag when the future is dropped.
+    struct Hanging(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Connector for Hanging {
+        fn connect<'a>(
+            &'a self,
+            _server: &'a ServerAddress,
+            _budget: &'a ConnectionBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<Transport, ConnectError>> + Send + 'a>> {
+            let flag = DropFlag(Arc::clone(&self.0));
+            Box::pin(async move {
+                let _flag = flag;
+                std::future::pending().await
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panicking_actor_aborts_the_connect_task() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (bot, _events) = Bot::spawn_with(config(), Arc::new(Hanging(Arc::clone(&dropped)))).unwrap();
+        sleep(Duration::from_millis(10)).await;
+        assert!(
+            !dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "the attempt is still running"
+        );
+        bot.shared.requests.send(Request::Panic).await.unwrap();
+        // The wait stays inside the runtime: dropping the runtime would also drop an orphaned task and set the flag
+        // for the wrong reason.
+        for _ in 0..100 {
+            if dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "the connect task outlives the actor that spawned it"
+        );
+        assert_eq!(bot.wait_connected().await, Err(CommandError::Terminated));
+    }
+
     #[tokio::test]
     async fn status_and_debug_show_the_label() {
         let config = config().with_label("music");

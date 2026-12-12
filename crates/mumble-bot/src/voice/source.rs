@@ -8,9 +8,9 @@
 use std::io;
 use std::sync::Arc;
 
+use crate::task::AbortOnDrop;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 
 /// The reader of a playback: signed 16-bit little-endian PCM at 48 kHz, interleaved as the configuration's channels.
 pub(crate) type PcmSource = Box<dyn AsyncRead + Send + Unpin>;
@@ -38,17 +38,7 @@ pub(crate) struct Source {
     /// Returns a buffer to the pool.
     pub(crate) recycle: mpsc::Sender<Vec<i16>>,
     /// Aborts the task when the playback ends.
-    pub(crate) _task: AbortOnDrop,
-}
-
-/// Aborts the task it holds when dropped.
-#[derive(Debug)]
-pub(crate) struct AbortOnDrop(JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
+    pub(crate) _task: AbortOnDrop<()>,
 }
 
 /// Starts the source task for `reader`, with frames of `channels` interleaved channels.
@@ -60,7 +50,7 @@ pub(crate) fn spawn(reader: PcmSource, channels: usize) -> Source {
         // The channel has room for every buffer of the pool.
         let _ = recycle.try_send(vec![0; samples]);
     }
-    let task = AbortOnDrop(tokio::spawn(run(reader, samples, filled_tx, recycle_rx)));
+    let task = AbortOnDrop::new(tokio::spawn(run(reader, samples, filled_tx, recycle_rx)));
     Source {
         filled,
         recycle,

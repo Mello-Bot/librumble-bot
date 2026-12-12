@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use mumble_client::message::Message;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
 
@@ -31,6 +30,7 @@ use crate::event::{Event, EventEnvelope};
 use crate::ids::{ConnectionSeq, SessionId};
 use crate::state::{ServerState, StateError, StateLimits, StateMut};
 use crate::stats::{StatsAtomics, Welford};
+use crate::task::AbortOnDrop;
 use crate::voice::{ConnectionVoice, PlayError, PlayRequest, RawSink, VoicePacket};
 
 /// What a [`Bot`](crate::bot::Bot) handle asks of the actor.
@@ -60,7 +60,7 @@ enum Phase {
     /// The handshake of attempt `attempt` is running in `task`.
     Connecting {
         attempt: u32,
-        task: JoinHandle<Result<Established, ConnectError>>,
+        task: AbortOnDrop<Result<Established, ConnectError>>,
     },
     /// A connection is up.
     Connected(Box<Live>),
@@ -316,7 +316,9 @@ impl Actor {
         self.publish(None, vec![Event::Connecting { attempt }]);
         let connector = Arc::clone(&self.connector);
         let config = Arc::clone(&self.config);
-        let task = tokio::spawn(async move { establish(connector.as_ref(), &config).await });
+        let task = AbortOnDrop::new(tokio::spawn(
+            async move { establish(connector.as_ref(), &config).await },
+        ));
         self.phase = Phase::Connecting { attempt, task };
     }
 
