@@ -157,6 +157,11 @@ impl ConnectionBudget {
 
     /// Takes a pending slot at `now`, or returns when the oldest dated attempt leaves the window (`None`: every
     /// attempt is still pending).
+    ///
+    /// The keys whose attempts have all left the window and that have no pending slot are removed in the same
+    /// critical section, so the map holds only the addresses with an attempt in the last window or a pending one. A
+    /// key with a pending slot is never removed: [`ConnectionBudget::date`] would find no entry and the count would
+    /// be wrong.
     fn try_reserve(&self, key: &Key, max: usize, now: Instant) -> Result<(), Option<Instant>> {
         // The critical section only touches the map, so a poisoned lock holds consistent data.
         let mut keys = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
@@ -168,14 +173,31 @@ impl ConnectionBudget {
         {
             attempts.dated.pop_front();
         }
-        if attempts.dated.len() + attempts.pending < max {
+        let result = if attempts.dated.len() + attempts.pending < max {
             attempts.pending += 1;
-            return Ok(());
-        }
-        Err(attempts
-            .dated
-            .front()
-            .map(|&oldest| clock::deadline(oldest, self.window)))
+            Ok(())
+        } else {
+            Err(attempts
+                .dated
+                .front()
+                .map(|&oldest| clock::deadline(oldest, self.window)))
+        };
+        // `dated` is sorted, so the last date is the newest.
+        keys.retain(|other, attempts| {
+            other == key
+                || attempts.pending > 0
+                || attempts
+                    .dated
+                    .back()
+                    .is_some_and(|&last| now.saturating_duration_since(last) < self.window)
+        });
+        result
+    }
+
+    /// The number of addresses the budget holds attempts for.
+    #[cfg(test)]
+    fn key_count(&self) -> usize {
+        self.attempts.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
     /// Turns a pending slot into an attempt dated `at`.
@@ -253,6 +275,58 @@ mod tests {
             drop(budget.reserve("mumble.example.org").await);
         }
         assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_keys_are_pruned() {
+        let budget = ConnectionBudget::new(3, WINDOW);
+        for host in ["a.example.org", "b.example.org", "c.example.org"] {
+            drop(budget.reserve(host).await);
+        }
+        assert_eq!(budget.key_count(), 3);
+        tokio::time::advance(WINDOW + Duration::from_secs(1)).await;
+        drop(budget.reserve("d.example.org").await);
+        assert_eq!(budget.key_count(), 1, "only the key of the attempt just made is left");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_inside_the_window_is_kept() {
+        let budget = ConnectionBudget::new(3, WINDOW);
+        drop(budget.reserve("a.example.org").await);
+        tokio::time::advance(WINDOW - Duration::from_secs(1)).await;
+        drop(budget.reserve("b.example.org").await);
+        assert_eq!(budget.key_count(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_with_a_pending_slot_is_kept() {
+        let budget = ConnectionBudget::new(3, WINDOW);
+        let pending = budget.reserve("a.example.org").await;
+        tokio::time::advance(WINDOW * 2).await;
+        drop(budget.reserve("b.example.org").await);
+        assert_eq!(budget.key_count(), 2, "the pending slot of `a` keeps its key");
+        drop(pending);
+        // The slot is dated now, so a later attempt of the same host sees it and counts it.
+        let mut again = Vec::new();
+        for _ in 0..2 {
+            again.push(budget.reserve("a.example.org").await);
+        }
+        let start = Instant::now();
+        let third = tokio::time::timeout(Duration::from_secs(1), budget.reserve("a.example.org")).await;
+        assert!(third.is_err(), "three attempts in the window fill the budget of three");
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pruning_keeps_the_count_of_other_keys() {
+        let budget = ConnectionBudget::new(2, WINDOW);
+        drop(budget.reserve("a.example.org").await);
+        drop(budget.reserve("a.example.org").await);
+        drop(budget.reserve("b.example.org").await);
+        // `a` is full: a third attempt waits for the window although `b`'s reservations pruned nothing of `a`.
+        let third = tokio::time::timeout(Duration::from_secs(1), budget.reserve("a.example.org")).await;
+        assert!(third.is_err());
+        assert_eq!(budget.key_count(), 2);
     }
 
     #[tokio::test(start_paused = true)]
