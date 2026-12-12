@@ -48,16 +48,64 @@ enum Inbound {
     End,
 }
 
-async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, frames: UnboundedSender<Inbound>) {
+/// The sending end of the frames read from the client.
+///
+/// Unbounded by default, so that the fake never pushes back on a client unless a test asks for it: the frames of a
+/// scripted scenario are few and the reader must not stall a test that does not care about back-pressure. A test that
+/// does (`FakeServerBuilder::inbound_frames`) gets a bounded channel, so that while the connection task does not read
+/// (a script is sleeping) the reader waits, the duplex stream fills and the client's writes block, as on a socket
+/// whose peer does not read.
+enum FrameSender {
+    Unbounded(UnboundedSender<Inbound>),
+    Bounded(mpsc::Sender<Inbound>),
+}
+
+impl FrameSender {
+    /// Whether the receiver is still there.
+    async fn send(&self, item: Inbound) -> bool {
+        match self {
+            Self::Unbounded(sender) => sender.send(item).is_ok(),
+            Self::Bounded(sender) => sender.send(item).await.is_ok(),
+        }
+    }
+}
+
+/// The receiving end of the frames read from the client.
+enum FrameReceiver {
+    Unbounded(UnboundedReceiver<Inbound>),
+    Bounded(mpsc::Receiver<Inbound>),
+}
+
+impl FrameReceiver {
+    async fn recv(&mut self) -> Option<Inbound> {
+        match self {
+            Self::Unbounded(receiver) => receiver.recv().await,
+            Self::Bounded(receiver) => receiver.recv().await,
+        }
+    }
+}
+
+/// A channel for the frames read from the client: bounded to `capacity` frames when it is `Some`.
+fn frame_channel(capacity: Option<usize>) -> (FrameSender, FrameReceiver) {
+    if let Some(capacity) = capacity {
+        let (sender, receiver) = mpsc::channel(capacity.max(1));
+        (FrameSender::Bounded(sender), FrameReceiver::Bounded(receiver))
+    } else {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (FrameSender::Unbounded(sender), FrameReceiver::Unbounded(receiver))
+    }
+}
+
+async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, frames: FrameSender) {
     loop {
         match tcp::read_frame(&mut reader).await {
             Ok(frame) => {
-                if frames.send(Inbound::Frame(frame)).is_err() {
+                if !frames.send(Inbound::Frame(frame)).await {
                     return;
                 }
             }
             Err(FramingError::Io(_) | FramingError::PayloadTooLarge(_)) => {
-                let _ = frames.send(Inbound::End);
+                let _ = frames.send(Inbound::End).await;
                 return;
             }
         }
@@ -87,7 +135,7 @@ struct Conn {
     id: ConnId,
     writer: WriteHalf<DuplexStream>,
     inbox: UnboundedReceiver<Control>,
-    frames: UnboundedReceiver<Inbound>,
+    frames: FrameReceiver,
     stage: Stage,
     script: Option<Script>,
     wake: Option<Instant>,
@@ -100,7 +148,7 @@ pub(crate) fn spawn(shared: Arc<Shared>, id: ConnId, stream: DuplexStream, inbox
 
 async fn run(shared: Arc<Shared>, id: ConnId, stream: DuplexStream, inbox: UnboundedReceiver<Control>) {
     let (reader, writer) = tokio::io::split(stream);
-    let (frames_tx, frames) = mpsc::unbounded_channel();
+    let (frames_tx, frames) = frame_channel(shared.lock().config.inbound_frames);
     let reader = tokio::spawn(read_loop(reader, frames_tx));
     let mut conn = Conn {
         shared: Arc::clone(&shared),
