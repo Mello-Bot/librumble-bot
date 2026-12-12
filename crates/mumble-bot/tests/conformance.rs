@@ -361,12 +361,12 @@ async fn link_two_channels(
         ..Default::default()
     };
     raw.send_raw(MessageType::ChannelState, &link).await.expect("send");
-    // The server answers a link with a `ChannelState` of the linked channel that names the other one.
-    raw_until(raw, |message| match message {
-        Message::ChannelState(state) if state.channel_id == Some(ids[0]) && state.links.contains(&ids[1]) => Some(()),
-        _ => None,
-    })
-    .await;
+    // The server does not confirm a link with a message of a fixed shape; a ping round trip shows it was processed (a
+    // refusal arrives as `PermissionDenied`, which `raw_until` turns into a failure).
+    raw.send_ping(1, &mumble_client::ping::PingStats::default())
+        .await
+        .expect("ping");
+    raw_until(raw, |message| matches!(message, Message::Ping(_)).then_some(())).await;
     ids
 }
 
