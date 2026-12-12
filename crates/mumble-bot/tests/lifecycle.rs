@@ -838,6 +838,29 @@ async fn too_many_users_after_the_sync_is_typed() {
     assert_eq!(connector.attempts(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_cap_hit_after_the_sync_follows_the_reject_policy_stop() {
+    let (mut events, _server, connector, bot) = over_the_user_cap(RejectPolicy::Stop).await;
+    disconnected(&mut events).await;
+    assert_eq!(bot.wait_connected().await, Err(CommandError::Terminated));
+    assert_eq!(bot.status(), ConnectionStatus::Stopped);
+    sleep(Duration::from_mins(10)).await;
+    assert_eq!(connector.attempts(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cap_hit_after_the_sync_waits_the_slow_retry_not_the_backoff() {
+    let (mut events, _server, connector, _bot) = over_the_user_cap(RejectPolicy::SlowRetry).await;
+    let start = Instant::now();
+    disconnected(&mut events).await;
+    // The normal backoff would retry within a second; the slow retry waits the (jittered) maximum, 30 s at least.
+    sleep(Duration::from_secs(20)).await;
+    assert_eq!(connector.attempts(), 1, "no attempt within 20 s");
+    connected(&mut events).await;
+    assert!(start.elapsed() >= Duration::from_secs(30), "{:?}", start.elapsed());
+    assert_eq!(connector.attempts(), 2);
+}
+
 /// A bot with a cap of two users whose server announces more after the sync.
 async fn over_the_user_cap(on_reject: RejectPolicy) -> (Events, FakeServer, Arc<FakeConnector>, Bot) {
     let server = FakeServer::new();

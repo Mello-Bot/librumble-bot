@@ -26,7 +26,7 @@ use crate::blob_store::BlobStore;
 use crate::bot::ConnectionStatus;
 use crate::clock;
 use crate::command::{CommandError, Reply, Requested};
-use crate::config::{BotConfig, ConfigError, RejectPolicy};
+use crate::config::{BotConfig, ConfigError, ReconnectPolicy, RejectPolicy};
 use crate::connect::{ConnectError, Connector, Established, establish_reporting};
 use crate::event::{Event, EventEnvelope};
 use crate::ids::{ConnectionSeq, SessionId};
@@ -470,22 +470,7 @@ impl Actor {
 
     /// The delay before the next attempt after `error`, or `None` when the bot must not retry.
     fn retry_delay(&mut self, error: &ConnectError) -> Option<Duration> {
-        if !self.config.reconnect.enabled {
-            return None;
-        }
-        match error {
-            ConnectError::Rejected { kind, .. } if kind.is_configuration() => match self.config.reconnect.on_reject {
-                RejectPolicy::Stop => None,
-                RejectPolicy::SlowRetry => Some(self.backoff.max_delay()),
-                RejectPolicy::Retry => Some(self.backoff.next_delay()),
-            },
-            // A certificate a person must look at, or a trust configuration that cannot be used: another attempt
-            // would only spend a connection of the budget on the same refusal.
-            ConnectError::Shutdown
-            | ConnectError::UntrustedCertificate { .. }
-            | ConnectError::Config(ConfigError::Trust(_)) => None,
-            _ => Some(self.backoff.next_delay()),
-        }
+        retry_delay(&self.config.reconnect, &mut self.backoff, error)
     }
 
     /// Moves to the wait before the next attempt.
@@ -542,6 +527,36 @@ fn log_connect_failure(error: &ConnectError, attempt: Option<u32>, retry_in: Opt
     }
 }
 
+/// The delay before the next attempt after `error` under `policy`, or `None` when the bot must not retry.
+///
+/// A rejection for a configuration reason and a refusal for a limit are deterministic: the same server refuses again
+/// until a person changes something, and every attempt spends a slot of the connection budget. Both follow
+/// [`ReconnectPolicy::on_reject`] instead of the normal backoff.
+fn retry_delay(policy: &ReconnectPolicy, backoff: &mut Backoff, error: &ConnectError) -> Option<Duration> {
+    if !policy.enabled {
+        return None;
+    }
+    match error {
+        ConnectError::Rejected { kind, .. } if kind.is_configuration() => reject_delay(policy, backoff),
+        ConnectError::Handshake(protocol) if protocol.is_limit_refusal() => reject_delay(policy, backoff),
+        // A certificate a person must look at, or a trust configuration that cannot be used: another attempt
+        // would only spend a connection of the budget on the same refusal.
+        ConnectError::Shutdown
+        | ConnectError::UntrustedCertificate { .. }
+        | ConnectError::Config(ConfigError::Trust(_)) => None,
+        _ => Some(backoff.next_delay()),
+    }
+}
+
+/// The delay [`RejectPolicy`] gives to a deterministic refusal.
+fn reject_delay(policy: &ReconnectPolicy, backoff: &mut Backoff) -> Option<Duration> {
+    match policy.on_reject {
+        RejectPolicy::Stop => None,
+        RejectPolicy::SlowRetry => Some(backoff.max_delay()),
+        RejectPolicy::Retry => Some(backoff.next_delay()),
+    }
+}
+
 fn handshake_state_error(error: &StateError) -> ConnectError {
     ConnectError::Handshake(error.protocol_error())
 }
@@ -556,12 +571,78 @@ mod tests {
     use mumble_client::mumble_proto::tcp::{CryptSetup, ServerConfig};
 
     use super::*;
+    use crate::error::ProtocolError;
 
     fn setup() -> CryptSetup {
         CryptSetup {
             key: Some(vec![1; 16]),
             client_nonce: Some(vec![2; 16]),
             server_nonce: Some(vec![3; 16]),
+        }
+    }
+
+    fn limit_refusals() -> [ConnectError; 3] {
+        [
+            ConnectError::Handshake(ProtocolError::TooManyUsers { limit: 1 }),
+            ConnectError::Handshake(ProtocolError::TooManyChannels { limit: 1 }),
+            ConnectError::Handshake(ProtocolError::TooMuchState { limit: 1 }),
+        ]
+    }
+
+    fn policy_with(on_reject: RejectPolicy) -> ReconnectPolicy {
+        ReconnectPolicy {
+            on_reject,
+            ..ReconnectPolicy::default()
+        }
+    }
+
+    #[test]
+    fn a_limit_refusal_follows_the_reject_policy() {
+        for error in limit_refusals() {
+            let policy = policy_with(RejectPolicy::Stop);
+            assert_eq!(
+                retry_delay(&policy, &mut Backoff::new(&policy), &error),
+                None,
+                "{error:?}"
+            );
+
+            // The default policy waits the (jittered) maximum, at least half of it.
+            let policy = policy_with(RejectPolicy::SlowRetry);
+            let slow = retry_delay(&policy, &mut Backoff::new(&policy), &error).unwrap();
+            assert!(
+                slow >= policy.max_delay / 2 && slow <= policy.max_delay,
+                "{error:?}: {slow:?}"
+            );
+
+            // `Retry` is the normal backoff: the first delay is within the initial delay.
+            let policy = policy_with(RejectPolicy::Retry);
+            let normal = retry_delay(&policy, &mut Backoff::new(&policy), &error).unwrap();
+            assert!(normal <= policy.initial_delay, "{error:?}: {normal:?}");
+        }
+    }
+
+    #[test]
+    fn other_protocol_errors_keep_the_normal_backoff() {
+        let policy = policy_with(RejectPolicy::Stop);
+        for error in [
+            ConnectError::Handshake(ProtocolError::MissingSession),
+            ConnectError::Handshake(ProtocolError::ClosedBeforeConfiguration),
+            ConnectError::Handshake(ProtocolError::FrameTooLarge { length: 1 }),
+            ConnectError::Internal,
+        ] {
+            let delay = retry_delay(&policy, &mut Backoff::new(&policy), &error).unwrap();
+            assert!(delay <= policy.initial_delay, "{error:?}: {delay:?}");
+        }
+    }
+
+    #[test]
+    fn a_disabled_reconnect_never_retries() {
+        let policy = ReconnectPolicy {
+            enabled: false,
+            ..policy_with(RejectPolicy::Retry)
+        };
+        for error in limit_refusals() {
+            assert_eq!(retry_delay(&policy, &mut Backoff::new(&policy), &error), None);
         }
     }
 

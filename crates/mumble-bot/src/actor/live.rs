@@ -553,13 +553,22 @@ impl Actor {
         }
         self.state.clear();
         info!(connection = connection.get(), ?reason, ?uptime, "disconnected");
+        let limit_refusal = matches!(&reason, DisconnectReason::Protocol(error) if error.is_limit_refusal());
         self.publish(Some(connection), vec![Event::Disconnected { connection, reason }]);
         if self.stopping || !self.config.reconnect.enabled {
             self.phase = Phase::Stopped;
             return;
         }
-        let delay = self.backoff.next_delay();
-        self.wait(delay);
+        // A cap hit after the sync is as deterministic as one hit during the handshake: the policy for rejections applies.
+        let delay = if limit_refusal {
+            super::reject_delay(&self.config.reconnect, &mut self.backoff)
+        } else {
+            Some(self.backoff.next_delay())
+        };
+        match delay {
+            Some(delay) => self.wait(delay),
+            None => self.phase = Phase::Stopped,
+        }
     }
 
     /// Asks the writer to flush and close the stream (`close_notify` on TLS) and waits for it, for at most

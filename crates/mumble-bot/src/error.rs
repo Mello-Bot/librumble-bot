@@ -74,6 +74,15 @@ impl ProtocolError {
             }),
         }
     }
+
+    /// Whether the refusal is deterministic: the same server refuses again until its state or the bot's limits
+    /// change, so a retry follows the policy for rejections, not the normal backoff.
+    pub(crate) fn is_limit_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::TooManyUsers { .. } | Self::TooManyChannels { .. } | Self::TooMuchState { .. }
+        )
+    }
 }
 
 #[cfg(test)]
@@ -132,5 +141,15 @@ mod protocol_tests {
         assert!(matches!(error, ProtocolError::Decode { .. }), "{error:?}");
         assert!(Error::source(&error).is_some());
         assert!(error.to_string().contains(&text), "{error}");
+    }
+
+    #[test]
+    fn only_the_caps_are_limit_refusals() {
+        assert!(ProtocolError::TooManyUsers { limit: 1 }.is_limit_refusal());
+        assert!(ProtocolError::TooManyChannels { limit: 1 }.is_limit_refusal());
+        assert!(ProtocolError::TooMuchState { limit: 1 }.is_limit_refusal());
+        assert!(!ProtocolError::MissingSession.is_limit_refusal());
+        assert!(!ProtocolError::ClosedBeforeConfiguration.is_limit_refusal());
+        assert!(!ProtocolError::FrameTooLarge { length: 1 }.is_limit_refusal());
     }
 }
