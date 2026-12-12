@@ -1407,10 +1407,8 @@ mod tests {
     }
 
     fn state() -> StateMut {
-        let outcome = HandshakeOutcome {
-            session: OWN.0,
-            ..HandshakeOutcome::default()
-        };
+        let mut outcome = HandshakeOutcome::default();
+        outcome.session = OWN.0;
         let limits = StateLimits {
             max_users: 10,
             max_channels: 10,
@@ -1574,10 +1572,9 @@ mod tests {
         use mumble_client::message::Message;
         use mumble_client::mumble_proto::tcp::{ChannelState, UserState};
 
-        let outcome = HandshakeOutcome {
-            session: 5,
-            ..HandshakeOutcome::default()
-        };
+        let mut outcome = HandshakeOutcome::default();
+
+        outcome.session = 5;
         let limits = StateLimits {
             max_users: 10,
             max_channels: 10,

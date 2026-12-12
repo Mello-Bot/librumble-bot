@@ -64,10 +64,9 @@ async fn login(
         hide_os: true,
         ..ClientInfo::default()
     };
-    let credentials = Credentials {
-        username: name.to_owned(),
-        password,
-        tokens: Vec::new(),
+    let credentials = match password {
+        Some(password) => Credentials::new(name).with_password(zeroize::Zeroizing::new(password)),
+        None => Credentials::new(name),
     };
     let options = ConnectionOptions::default().with_client_type(ClientType::Bot);
     let (connection, outcome) = Connection::from_stream_with_options(transport.stream, &info, &credentials, options)

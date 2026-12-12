@@ -308,9 +308,12 @@ pub struct ResourceLimits {
     /// The floor of the incoming frame limit in bytes, used until the server announces its text limits (default
     /// 2 MiB). [`BotConfig::validate`] refuses a value outside [`FRAME_LIMIT_MIN`]..=[`FRAME_LIMIT_MAX`].
     pub frame_limit_bytes: u32,
-    /// Users kept in the state cache (default 65 536).
+    /// Users kept in the state cache (default 65 536). The handshake refuses a server that announces more distinct
+    /// users before its sync ([`ProtocolError::TooManyUsers`](crate::error::ProtocolError::TooManyUsers)).
     pub max_users: usize,
-    /// Channels kept in the state cache (default 65 536).
+    /// Channels kept in the state cache (default 65 536). The handshake refuses a server that announces more distinct
+    /// channels before its sync ([`ProtocolError::TooManyChannels`](crate::error::ProtocolError::TooManyChannels)); a
+    /// second `ChannelState` for a linked channel does not count again.
     pub max_channels: usize,
     /// Bytes of blobs kept in memory (default 8 MiB); 0 disables the in-memory cache.
     pub blob_cache_bytes: usize,
@@ -331,7 +334,8 @@ pub struct ResourceLimits {
     /// burst and at most all but one slot), so that blob requests cannot delay texts and the bot's own moves for
     /// longer than the answers of one window.
     pub max_in_flight: usize,
-    /// Bytes of incoming messages queued for the actor (default 16 MiB).
+    /// Bytes of incoming messages queued for the actor (default 16 MiB). It also bounds the estimated memory of the
+    /// state the server sends before its sync ([`ProtocolError::TooMuchState`](crate::error::ProtocolError::TooMuchState)).
     pub inbound_bytes: usize,
     /// Capacity of the queue of raw voice packets, and of the queue that carries tunnelled packets to the voice
     /// task, with [`VoiceReceive::Raw`] (default 256). A packet that finds a queue full is dropped and counted.

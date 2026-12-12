@@ -34,10 +34,9 @@ use mumble_client::codec::Bitrate;
 use mumble_client::ping::PingStats;
 use mumble_client::transport::{TransportChange, TransportMode, TransportPolicy, VoiceRoute};
 use mumble_client::voice::{
-    CryptSetupUpdate, MAX_UDP_PACKET_SIZE, RawVoiceEventRef, ResyncRule, VoiceSession, VoiceSessionError,
-    build_decrypt_iv_reply, build_resync_request,
+    CryptSetupUpdate, MAX_UDP_PACKET_SIZE, RawVoiceEventRef, ResyncRule, VoiceSession, build_decrypt_iv_reply,
+    build_resync_request,
 };
-use mumble_client::voice_crypto::DecryptError;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
@@ -424,7 +423,7 @@ impl VoiceTask {
     // ---- crypto ---------------------------------------------------------------------------------------------
 
     /// Applies a `CryptSetup` of the server and wipes `message`: it carries key material and is dropped by the caller.
-    fn crypt_setup(&mut self, message: &mut mumble_client::mumble_proto::tcp::CryptSetup) {
+    fn crypt_setup(&mut self, message: &mut mumble_client::message::SecretCryptSetup) {
         let applied = self.session.apply_crypt_setup_update(message);
         message.zeroize();
         match applied {
@@ -479,7 +478,7 @@ impl VoiceTask {
                     debug!(%error, "a UDP ping was not sent");
                 }
                 // An attempt counts, whatever the send result: a route that vanished is a loss to detect.
-                udp.policy.on_udp_ping_sent(now);
+                udp.policy.on_udp_ping_sent();
             }
             // The session is never legacy here, so this does not happen; a ping that was not sent is not counted.
             Err(error) => warn!(?error, "a UDP ping could not be encoded"),
@@ -551,27 +550,21 @@ impl VoiceTask {
             return;
         };
         let mut rtt = None;
-        // The event borrows the session's plaintext buffer; it ends with this match, before the counters are read.
-        match self.session.decode_packet_raw_ref(&udp.rx[..len]) {
-            Ok(event) => {
-                udp.resync.on_decrypted(now);
-                if let RawVoiceEventRef::Ping { timestamp } = event {
-                    rtt = udp.clock.pong(timestamp, now);
-                } else if let Some(raw) = &self.raw {
-                    raw.sink.deliver_ref(event);
-                }
+        // The event borrows the session's plaintext buffer; it ends with this block, before the counters are read.
+        // The resync rule reads the result first: a datagram that decrypted counts as good, a rejected one as a
+        // failure, and one dropped before decryption (too short, too long) as neither.
+        let result = self.session.decode_packet_raw_ref(&udp.rx[..len]);
+        let resync_due = udp.resync.observe_datagram(&result, now);
+        if let Ok(event) = result {
+            if let RawVoiceEventRef::Ping { timestamp } = event {
+                rtt = udp.clock.pong(timestamp, now);
+            } else if let Some(raw) = &self.raw {
+                raw.sink.deliver_ref(event);
             }
-            Err(VoiceSessionError::Decrypt(DecryptError::Rejected)) => {
-                if udp.resync.on_decrypt_failure(now) {
-                    debug!("datagrams do not decrypt: asking the server to resynchronise");
-                    self.send_crypt_setup(Box::new(build_resync_request()), "the resync request was not queued");
-                }
-            }
-            // Shorter than the wire header: dropped before decryption, as the official client does. It is neither a
-            // failure nor a good datagram.
-            Err(VoiceSessionError::Decrypt(DecryptError::TooShort)) => {}
-            // The datagram decrypted but is not a message the bot uses.
-            Err(_) => udp.resync.on_decrypted(now),
+        }
+        if resync_due {
+            debug!("datagrams do not decrypt: asking the server to resynchronise");
+            self.send_crypt_setup(Box::new(build_resync_request()), "the resync request was not queued");
         }
         self.publish_crypt();
         if let Some(rtt) = rtt
@@ -796,7 +789,8 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::Duration;
 
-    use mumble_client::codec::{Decoder, packet_channels};
+    use mumble_client::codec::{Channels, Decoder, packet_channels};
+    use mumble_client::message::SecretCryptSetup;
     use mumble_client::mumble_proto::tcp::CryptSetup;
     use mumble_client::mumble_proto::udp::Audio;
     use mumble_client::udp::{self, UdpMessage};
@@ -828,12 +822,13 @@ mod tests {
         channels: usize,
     }
 
-    fn crypt_setup() -> CryptSetup {
+    fn crypt_setup() -> SecretCryptSetup {
         CryptSetup {
             key: Some(vec![1; 16]),
             client_nonce: Some(vec![2; 16]),
             server_nonce: Some(vec![3; 16]),
         }
+        .into()
     }
 
     /// A voice task over an in-memory lane that a collector drains, unless `lane_capacity` says to leave it.
@@ -971,7 +966,12 @@ mod tests {
     }
 
     fn decode(channels: u8, packets: &[Audio]) -> Vec<Vec<i16>> {
-        let mut decoder = Decoder::new(channels, 48_000).unwrap();
+        let layout = if channels == 2 {
+            Channels::Stereo
+        } else {
+            Channels::Mono
+        };
+        let mut decoder = Decoder::new(layout, 48_000).unwrap();
         packets
             .iter()
             .map(|audio| {
@@ -1434,16 +1434,20 @@ mod tests {
         let (_link, mut task) = full_link();
         let before = task.session.crypt_state().encrypt_iv();
         // A server nonce update: the shape the session applies.
-        let mut update = CryptSetup {
+        let mut update = SecretCryptSetup::from(CryptSetup {
             server_nonce: Some(vec![9; 16]),
             ..CryptSetup::default()
-        };
+        });
         task.crypt_setup(&mut update);
-        assert_eq!(update, CryptSetup::default(), "nothing of the update is left");
+        assert_eq!(update, SecretCryptSetup::default(), "nothing of the update is left");
         // A full setup, with the key.
         let mut setup = crypt_setup();
         task.crypt_setup(&mut setup);
-        assert_eq!(setup, CryptSetup::default(), "nothing of the key material is left");
+        assert_eq!(
+            setup,
+            SecretCryptSetup::default(),
+            "nothing of the key material is left"
+        );
         assert_ne!(task.session.crypt_state().encrypt_iv(), [0; 16], "{before:?}");
     }
 
@@ -1618,7 +1622,7 @@ mod tests {
         let mut playback = rig.play(Cursor::new(tone(3, 1, 8000.0)), Gain::UNITY).await;
         ended(&mut playback).await;
         for audio in rig.audio() {
-            assert_eq!(packet_channels(&audio.opus_data).unwrap(), 1);
+            assert_eq!(packet_channels(&audio.opus_data).unwrap(), Channels::Mono);
         }
         rig.stop().await;
     }
@@ -1632,7 +1636,7 @@ mod tests {
         let audio = rig.audio();
         assert_eq!(audio.len(), 6);
         for packet in &audio[..5] {
-            assert_eq!(packet_channels(&packet.opus_data).unwrap(), 2);
+            assert_eq!(packet_channels(&packet.opus_data).unwrap(), Channels::Stereo);
         }
         // Two channels of 960 samples are one frame: the pacing is the same as for mono.
         assert_eq!(playback.position(), Duration::from_millis(100));
@@ -1815,18 +1819,24 @@ mod tests {
     async fn a_server_nonce_resync_needs_no_reply() {
         let mut rig = rig();
         rig.commands
-            .send(VoiceCommand::CryptSetup(Box::new(CryptSetup {
-                server_nonce: Some(vec![9; 16]),
-                ..CryptSetup::default()
-            })))
+            .send(VoiceCommand::CryptSetup(Box::new(
+                CryptSetup {
+                    server_nonce: Some(vec![9; 16]),
+                    ..CryptSetup::default()
+                }
+                .into(),
+            )))
             .await
             .unwrap();
         // A malformed one is refused without ending the task.
         rig.commands
-            .send(VoiceCommand::CryptSetup(Box::new(CryptSetup {
-                server_nonce: Some(vec![9; 3]),
-                ..CryptSetup::default()
-            })))
+            .send(VoiceCommand::CryptSetup(Box::new(
+                CryptSetup {
+                    server_nonce: Some(vec![9; 3]),
+                    ..CryptSetup::default()
+                }
+                .into(),
+            )))
             .await
             .unwrap();
         sleep(Duration::from_millis(50)).await;
@@ -1862,11 +1872,11 @@ mod tests {
 
     #[test]
     fn a_crypt_setup_of_the_wrong_shape_is_voice_unavailable() {
-        let wrong = CryptSetup {
+        let wrong = SecretCryptSetup::from(CryptSetup {
             key: Some(vec![1; 3]),
             client_nonce: Some(vec![2; 16]),
             server_nonce: Some(vec![3; 16]),
-        };
+        });
         let (link, _) = start(
             AudioChannels::Mono,
             ConnectionVoice {

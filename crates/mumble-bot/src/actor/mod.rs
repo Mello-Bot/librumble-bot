@@ -281,7 +281,7 @@ impl Actor {
                 self.connect_failed(attempt, ConnectError::Internal);
             }
             Err(Some(Request::Shutdown) | None) => {
-                // The credentials guard inside the task wipes the secrets when the task is aborted. The task is
+                // The credentials inside the task wipe themselves when the task is aborted. The task is
                 // awaited, so a poll that was running on another worker finishes (and may write the outcome of the
                 // certificate check) before the status becomes `Stopped`.
                 task.abort();
@@ -314,7 +314,7 @@ impl Actor {
             }
             Some(Request::Shutdown) | None => {
                 if let Phase::Connecting { task, .. } = &self.phase {
-                    // The credentials guard inside the task wipes the secrets when the task is aborted.
+                    // The credentials inside the task wipe themselves when the task is aborted.
                     task.abort();
                 }
                 self.stopping = true;
@@ -568,17 +568,19 @@ fn panic_for_test() -> ! {
 
 #[cfg(test)]
 mod tests {
+    use mumble_client::message::SecretCryptSetup;
     use mumble_client::mumble_proto::tcp::{CryptSetup, ServerConfig};
 
     use super::*;
     use crate::error::ProtocolError;
 
-    fn setup() -> CryptSetup {
+    fn setup() -> SecretCryptSetup {
         CryptSetup {
             key: Some(vec![1; 16]),
             client_nonce: Some(vec![2; 16]),
             server_nonce: Some(vec![3; 16]),
         }
+        .into()
     }
 
     fn limit_refusals() -> [ConnectError; 3] {
@@ -648,10 +650,8 @@ mod tests {
 
     #[test]
     fn the_handshake_crypt_setup_is_wiped_after_the_voice_session_starts() {
-        let mut outcome = HandshakeOutcome {
-            crypt_setup: Some(setup()),
-            ..HandshakeOutcome::default()
-        };
+        let mut outcome = HandshakeOutcome::default();
+        outcome.crypt_setup = Some(setup());
         let mut early = vec![
             Message::CryptSetup(setup()),
             Message::ServerConfig(ServerConfig {
@@ -664,13 +664,17 @@ mod tests {
             outcome
                 .crypt_setup
                 .as_ref()
-                .is_none_or(|setup| *setup == CryptSetup::default()),
+                .is_none_or(|setup| *setup == SecretCryptSetup::default()),
             "the outcome keeps no key material"
         );
         let Message::CryptSetup(wiped) = &early[0] else {
             panic!("the message kept its type");
         };
-        assert_eq!(*wiped, CryptSetup::default(), "the early message keeps no key material");
+        assert_eq!(
+            *wiped,
+            SecretCryptSetup::default(),
+            "the early message keeps no key material"
+        );
         assert!(
             matches!(&early[1], Message::ServerConfig(config) if config.max_bandwidth == Some(72_000)),
             "other messages are left alone"

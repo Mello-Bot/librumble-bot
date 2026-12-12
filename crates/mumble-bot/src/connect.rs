@@ -14,14 +14,15 @@ use std::time::Duration;
 
 use mumble_client::connect::{self as link};
 use mumble_client::connection::{ClientType, Connection, ConnectionOptions, EstablishError, Event};
-use mumble_client::handshake::{ClientInfo, Credentials, HandshakeError, HandshakeOutcome};
+use mumble_client::handshake::{
+    ClientInfo, Credentials, HandshakeError, HandshakeLimit, HandshakeLimits, HandshakeOutcome,
+};
 use mumble_client::message::{Message, MessageError};
-use mumble_client::mumble_proto::tcp::reject::RejectType;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, warn};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::budget::ConnectionBudget;
 use crate::clock;
@@ -142,24 +143,28 @@ impl fmt::Display for RejectKind {
     }
 }
 
-impl RejectKind {
-    fn from_raw(raw: Option<i32>) -> Self {
-        let Some(raw) = raw else { return Self::None };
-        match RejectType::try_from(raw) {
-            Ok(RejectType::None) => Self::None,
-            Ok(RejectType::WrongVersion) => Self::WrongVersion,
-            Ok(RejectType::InvalidUsername) => Self::InvalidUsername,
-            Ok(RejectType::WrongUserPw) => Self::WrongUserPassword,
-            Ok(RejectType::WrongServerPw) => Self::WrongServerPassword,
-            Ok(RejectType::UsernameInUse) => Self::UsernameInUse,
-            Ok(RejectType::ServerFull) => Self::ServerFull,
-            Ok(RejectType::NoCertificate) => Self::NoCertificate,
-            Ok(RejectType::AuthenticatorFail) => Self::AuthenticatorFail,
-            Ok(RejectType::NoNewConnections) => Self::NoNewConnections,
-            Err(_) => Self::Unknown(raw),
+impl From<mumble_client::handshake::RejectKind> for RejectKind {
+    fn from(kind: mumble_client::handshake::RejectKind) -> Self {
+        use mumble_client::handshake::RejectKind as L;
+        match kind {
+            L::None => Self::None,
+            L::WrongVersion => Self::WrongVersion,
+            L::InvalidUsername => Self::InvalidUsername,
+            L::WrongUserPassword => Self::WrongUserPassword,
+            L::WrongServerPassword => Self::WrongServerPassword,
+            L::UsernameInUse => Self::UsernameInUse,
+            L::ServerFull => Self::ServerFull,
+            L::NoCertificate => Self::NoCertificate,
+            L::AuthenticatorFail => Self::AuthenticatorFail,
+            L::NoNewConnections => Self::NoNewConnections,
+            L::Unknown(raw) => Self::Unknown(raw),
+            // `#[non_exhaustive]`: only a kind librumble adds later lands here.
+            _ => Self::Unknown(-1),
         }
     }
+}
 
+impl RejectKind {
     /// Whether retrying cannot succeed before the configuration or the server changes: a wrong password, an
     /// invalid user name, a missing certificate, an incompatible version, a refusing authenticator.
     pub fn is_configuration(self) -> bool {
@@ -408,10 +413,20 @@ impl ConnectError {
         match error {
             EstablishError::TimedOut { .. } => Self::Timeout,
             EstablishError::Handshake(HandshakeError::Rejected(reject)) => Self::Rejected {
-                kind: RejectKind::from_raw(reject.r#type),
+                kind: RejectKind::from(reject.kind),
                 reason: reject.reason,
             },
             EstablishError::Handshake(HandshakeError::Message(error)) => Self::from_message(error),
+            EstablishError::Handshake(HandshakeError::LimitExceeded(limit)) => Self::Handshake(match limit {
+                HandshakeLimit::Users { limit } => ProtocolError::TooManyUsers { limit },
+                HandshakeLimit::Channels { limit } => ProtocolError::TooManyChannels { limit },
+                HandshakeLimit::StateBytes { limit } => ProtocolError::TooMuchState { limit },
+                // `#[non_exhaustive]`: a bound librumble adds later, kept with the library's whole text.
+                other => ProtocolError::Decode {
+                    source: Arc::new(HandshakeError::LimitExceeded(other)),
+                },
+            }),
+            EstablishError::Handshake(HandshakeError::MissingSession) => Self::Handshake(ProtocolError::MissingSession),
             // `#[non_exhaustive]`: only a variant librumble adds later lands here, kept as the source of a decode
             // failure with the library's whole text.
             other => Self::Handshake(ProtocolError::Decode {
@@ -477,49 +492,17 @@ impl ConnectError {
     }
 }
 
-/// The credentials of one connection attempt, wiped when dropped: after the handshake, after an error and when
-/// the task running the attempt is aborted.
-struct CredentialsGuard {
-    credentials: Credentials,
-    /// Records, at drop time, whether every secret field had been emptied.
-    #[cfg(test)]
-    wiped: Option<Arc<std::sync::atomic::AtomicBool>>,
-}
-
-impl CredentialsGuard {
-    fn new(config: &BotConfig) -> Self {
-        Self {
-            credentials: Credentials {
-                username: config.username.clone(),
-                password: config.password.as_ref().map(|secret| secret.expose().to_owned()),
-                tokens: config
-                    .access_tokens
-                    .iter()
-                    .map(|token| token.expose().to_owned())
-                    .collect(),
-            },
-            #[cfg(test)]
-            wiped: None,
-        }
+/// The credentials of one connection attempt. librumble's `Credentials` wipes its secrets when dropped, and the
+/// attempt drops it as soon as the handshake ends, so they do not live through the wait for the `ServerConfig`.
+fn credentials(config: &BotConfig) -> Credentials {
+    let mut credentials = Credentials::new(config.username.clone());
+    if let Some(secret) = config.password.as_ref() {
+        credentials = credentials.with_password(Zeroizing::new(secret.expose().to_owned()));
     }
-
-    fn wipe(&mut self) {
-        self.credentials.password.zeroize();
-        self.credentials.tokens.zeroize();
-        self.credentials.username.zeroize();
+    for token in &config.access_tokens {
+        credentials = credentials.with_token(Zeroizing::new(token.expose().to_owned()));
     }
-}
-
-impl Drop for CredentialsGuard {
-    fn drop(&mut self) {
-        self.wipe();
-        #[cfg(test)]
-        if let Some(flag) = &self.wiped {
-            let c = &self.credentials;
-            let empty = c.password.is_none() && c.tokens.is_empty() && c.username.is_empty();
-            flag.store(empty, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
+    credentials
 }
 
 /// A connection past its handshake and its `ServerConfig`.
@@ -542,7 +525,7 @@ pub(crate) struct Established {
 
 /// Connects through `connector`, runs the Mumble handshake as a bot and waits for the first `ServerConfig`.
 ///
-/// The password and tokens are held in a guard that wipes them when this future finishes or is dropped. The
+/// The password and tokens live in librumble's self-wiping `Credentials`, dropped right after the handshake (and with the future, when it is aborted). The
 /// handshake and the wait share the bound of `Timeouts::handshake_bound` of librumble (`ping_interval ×
 /// (max_in_flight_pings + 1)`, the time in which the official client would drop the connection for unanswered
 /// pings); a server that completed the handshake but sends no `ServerConfig` in time is accepted with a warning.
@@ -554,7 +537,7 @@ pub(crate) struct Established {
 /// that ends before the `ServerConfig`.
 #[cfg(test)]
 pub(crate) async fn establish(connector: &dyn Connector, config: &BotConfig) -> Result<Established, ConnectError> {
-    establish_with(connector, config, CredentialsGuard::new(config), None).await
+    establish_with(connector, config, None).await
 }
 
 /// Where the outcome of the certificate check of attempt `.0` is written, before the attempt returns.
@@ -576,13 +559,12 @@ pub(crate) async fn establish_reporting(
     config: &BotConfig,
     sink: OutcomeSink<'_>,
 ) -> Result<Established, ConnectError> {
-    establish_with(connector, config, CredentialsGuard::new(config), Some(sink)).await
+    establish_with(connector, config, Some(sink)).await
 }
 
 async fn establish_with(
     connector: &dyn Connector,
     config: &BotConfig,
-    guard: CredentialsGuard,
     sink: Option<OutcomeSink<'_>>,
 ) -> Result<Established, ConnectError> {
     let transport = connector.connect(&config.server, &config.connection_budget).await;
@@ -614,15 +596,21 @@ async fn establish_with(
     };
     let options = ConnectionOptions::default()
         .with_frame_limit(config.limits.frame_limit())
-        .with_client_type(ClientType::Bot);
-    let (mut connection, outcome) = Connection::establish(stream, &client_info, &guard.credentials, options, &timeouts)
-        .await
-        .map_err(|error| {
-            // The library names the stage and whether its own bound ended it, the bot's error does not.
-            debug!(%error, "Mumble handshake failed");
-            ConnectError::from_establish(error)
-        })?;
-    drop(guard);
+        .with_client_type(ClientType::Bot)
+        .with_handshake_limits(
+            HandshakeLimits::default()
+                .with_max_users(config.limits.max_users)
+                .with_max_channels(config.limits.max_channels)
+                .with_max_state_bytes(config.limits.inbound_bytes),
+        );
+    let credentials = credentials(config);
+    let established = Connection::establish(stream, &client_info, &credentials, options, &timeouts).await;
+    drop(credentials);
+    let (mut connection, outcome) = established.map_err(|error| {
+        // The library names the stage and whether its own bound ended it, the bot's error does not.
+        debug!(%error, "Mumble handshake failed");
+        ConnectError::from_establish(error)
+    })?;
 
     // The messages between `ServerSync` and `ServerConfig` are bounded in count and in bytes (the same budget as
     // the queue of the running connection): a server that sends more is treated like one without a `ServerConfig`.
@@ -670,6 +658,7 @@ mod tests {
     use mumble_bot_fake::{ConnId, FakeServer};
     use mumble_client::message::MessageError;
     use mumble_client::mumble_proto::tcp::ServerSync;
+    use mumble_client::mumble_proto::tcp::reject::RejectType;
 
     use super::*;
     use crate::config::FRAME_LIMIT_MIN;
@@ -763,6 +752,14 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
+    /// A `ServerSync` that names a session, as the handshake requires.
+    fn synced() -> ServerSync {
+        ServerSync {
+            session: Some(5),
+            ..ServerSync::default()
+        }
+    }
+
     fn from_link_plain(error: link::ConnectError) -> ConnectError {
         ConnectError::from_link(error, PinAlgorithm::default(), false, None)
     }
@@ -819,10 +816,10 @@ mod tests {
         };
         assert!(matches!(ConnectError::from_establish(timed_out), ConnectError::Timeout));
 
-        let reject = mumble_client::mumble_proto::tcp::Reject {
-            r#type: Some(RejectType::ServerFull as i32),
-            reason: Some("Server is full".to_owned()),
-        };
+        let reject = mumble_client::handshake::Reject::new(
+            mumble_client::handshake::RejectKind::ServerFull,
+            Some("Server is full".to_owned()),
+        );
         match ConnectError::from_establish(EstablishError::Handshake(HandshakeError::Rejected(reject))) {
             ConnectError::Rejected { kind, reason } => {
                 assert_eq!(kind, RejectKind::ServerFull);
@@ -830,6 +827,32 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+
+        for (limit, expected) in [
+            (
+                HandshakeLimit::Users { limit: 3 },
+                ProtocolError::TooManyUsers { limit: 3 },
+            ),
+            (
+                HandshakeLimit::Channels { limit: 4 },
+                ProtocolError::TooManyChannels { limit: 4 },
+            ),
+            (
+                HandshakeLimit::StateBytes { limit: 5 },
+                ProtocolError::TooMuchState { limit: 5 },
+            ),
+        ] {
+            let error = EstablishError::Handshake(HandshakeError::LimitExceeded(limit));
+            match ConnectError::from_establish(error) {
+                ConnectError::Handshake(mapped) => assert_eq!(format!("{mapped:?}"), format!("{expected:?}")),
+                other => panic!("{other:?}"),
+            }
+        }
+        let missing = EstablishError::Handshake(HandshakeError::MissingSession);
+        assert!(matches!(
+            ConnectError::from_establish(missing),
+            ConnectError::Handshake(ProtocolError::MissingSession)
+        ));
 
         let inner = MessageError::from(mumble_client::tcp::FramingError::PayloadTooLarge(70_000));
         match ConnectError::from_establish(EstablishError::Handshake(HandshakeError::Message(inner))) {
@@ -856,11 +879,12 @@ mod tests {
 
     #[test]
     fn reject_kinds_are_mapped_and_classified() {
-        let wrong_password = RejectKind::from_raw(Some(RejectType::WrongServerPw as i32));
+        use mumble_client::handshake::RejectKind as Library;
+        let wrong_password = RejectKind::from(Library::WrongServerPassword);
         assert_eq!(wrong_password, RejectKind::WrongServerPassword);
         assert!(wrong_password.is_configuration());
-        assert_eq!(RejectKind::from_raw(None), RejectKind::None);
-        assert_eq!(RejectKind::from_raw(Some(99)), RejectKind::Unknown(99));
+        assert_eq!(RejectKind::from(Library::None), RejectKind::None);
+        assert_eq!(RejectKind::from(Library::Unknown(99)), RejectKind::Unknown(99));
         for transient in [
             RejectKind::UsernameInUse,
             RejectKind::ServerFull,
@@ -1114,10 +1138,7 @@ mod tests {
         };
         settle().await;
         let id = connector.conn();
-        connector
-            .server
-            .push(id, Message::ServerSync(ServerSync::default()))
-            .unwrap();
+        connector.server.push(id, Message::ServerSync(synced())).unwrap();
         settle().await;
         connector.server.drop_connection(id).unwrap();
         let error = task.await.unwrap().unwrap_err();
@@ -1139,10 +1160,7 @@ mod tests {
         };
         settle().await;
         let id = connector.conn();
-        connector
-            .server
-            .push(id, Message::ServerSync(ServerSync::default()))
-            .unwrap();
+        connector.server.push(id, Message::ServerSync(synced())).unwrap();
         settle().await;
         connector.server.drop_connection(id).unwrap();
         let error = task.await.unwrap().unwrap_err();
@@ -1163,10 +1181,7 @@ mod tests {
         };
         settle().await;
         let id = connector.conn();
-        connector
-            .server
-            .push(id, Message::ServerSync(ServerSync::default()))
-            .unwrap();
+        connector.server.push(id, Message::ServerSync(synced())).unwrap();
         // A `Ping` frame (type 3) whose payload is not a valid field key.
         connector.server.push_raw(id, 3, vec![0xff]).unwrap();
         let error = task.await.unwrap().unwrap_err();
@@ -1177,94 +1192,147 @@ mod tests {
         assert!(error.to_string().contains("could not be decoded"), "{error}");
     }
 
-    // ---- credentials ----------------------------------------------------------------------------------------
-
-    fn probed_guard(config: &BotConfig) -> (CredentialsGuard, Arc<AtomicBool>) {
-        let flag = Arc::new(AtomicBool::new(false));
-        let mut guard = CredentialsGuard::new(config);
-        guard.wiped = Some(Arc::clone(&flag));
-        (guard, flag)
-    }
-
-    fn secret_config() -> BotConfig {
-        config()
-            .with_password("hunter2")
-            .with_access_tokens(vec![Secret::from("token")])
-    }
-
-    #[test]
-    fn the_guard_holds_the_credentials_and_wipes_them() {
-        let mut guard = CredentialsGuard::new(&secret_config());
-        assert_eq!(guard.credentials.password.as_deref(), Some("hunter2"));
-        assert_eq!(guard.credentials.tokens, ["token"]);
-        guard.wipe();
-        assert!(guard.credentials.password.is_none());
-        assert!(guard.credentials.tokens.is_empty());
-        assert!(guard.credentials.username.is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn credentials_are_zeroized_after_handshake() {
-        let cfg = secret_config();
-        let (guard, wiped) = probed_guard(&cfg);
-        let server = FakeServer::builder().server_password("hunter2").build();
-        let connector = FakeConnector::new(server);
-        let established = establish_with(&connector, &cfg, guard, None).await.unwrap();
-        assert!(
-            wiped.load(Ordering::SeqCst),
-            "wiped before the established connection is returned"
-        );
-        drop(established);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn credentials_are_zeroized_after_an_error() {
-        let cfg = secret_config();
-        let (guard, wiped) = probed_guard(&cfg);
-        let server = FakeServer::new();
-        server.reject_next(RejectType::ServerFull, "full");
-        let connector = FakeConnector::new(server);
-        assert!(establish_with(&connector, &cfg, guard, None).await.is_err());
-        assert!(wiped.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn credentials_are_zeroized_on_abort() {
-        let cfg = secret_config();
-        let (guard, wiped) = probed_guard(&cfg);
+    /// Starts an attempt against a server that sends nothing by itself; the test pushes the handshake.
+    fn silent_attempt(
+        cfg: BotConfig,
+    ) -> (
+        Arc<FakeConnector>,
+        tokio::task::JoinHandle<Result<Established, ConnectError>>,
+    ) {
         let server = FakeServer::new();
         server.hang_next();
         let connector = Arc::new(FakeConnector::new(server));
         let task = {
             let connector = Arc::clone(&connector);
-            tokio::spawn(async move { establish_with(connector.as_ref(), &cfg, guard, None).await })
+            tokio::spawn(async move { establish(connector.as_ref(), &cfg).await })
         };
-        settle().await;
-        assert!(!wiped.load(Ordering::SeqCst), "the handshake is still running");
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-        assert!(wiped.load(Ordering::SeqCst), "the abort dropped the guard");
+        (connector, task)
+    }
+
+    fn user(session: u32, comment: &str) -> Message {
+        Message::UserState(mumble_client::mumble_proto::tcp::UserState {
+            session: Some(session),
+            name: Some(format!("user{session}")),
+            comment: Some(comment.to_owned()),
+            ..Default::default()
+        })
+    }
+
+    fn channel(channel_id: u32) -> Message {
+        Message::ChannelState(mumble_client::mumble_proto::tcp::ChannelState {
+            channel_id: Some(channel_id),
+            name: Some(format!("channel{channel_id}")),
+            ..Default::default()
+        })
     }
 
     #[tokio::test(start_paused = true)]
-    async fn credentials_are_zeroized_when_the_connector_fails() {
-        struct Failing;
-        impl Connector for Failing {
-            fn connect<'a>(
-                &'a self,
-                _: &'a ServerAddress,
-                _: &'a ConnectionBudget,
-            ) -> Pin<Box<dyn Future<Output = Result<Transport, ConnectError>> + Send + 'a>> {
-                Box::pin(async { Err(ConnectError::NoAddress) })
-            }
+    async fn the_handshake_refuses_more_users_than_the_cap_before_the_sync() {
+        let mut cfg = config();
+        cfg.limits.max_users = 2;
+        let (connector, task) = silent_attempt(cfg);
+        settle().await;
+        let id = connector.conn();
+        // One user over the cap, and no `ServerSync`: the stream stays open.
+        for session in 1..=3 {
+            connector.server.push(id, user(session, "")).unwrap();
         }
-        let cfg = secret_config();
-        let (guard, wiped) = probed_guard(&cfg);
-        assert!(matches!(
-            establish_with(&Failing, &cfg, guard, None).await,
-            Err(ConnectError::NoAddress)
-        ));
-        assert!(wiped.load(Ordering::SeqCst));
+        let start = Instant::now();
+        let error = task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, ConnectError::Handshake(ProtocolError::TooManyUsers { limit: 2 })),
+            "{error:?}"
+        );
+        assert_eq!(
+            start.elapsed(),
+            Duration::ZERO,
+            "refused at once, not at the handshake bound"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_handshake_refuses_more_state_bytes_than_inbound_bytes() {
+        let mut cfg = config();
+        cfg.limits.inbound_bytes = 4 * 1024;
+        let (connector, task) = silent_attempt(cfg);
+        settle().await;
+        let id = connector.conn();
+        // Few users, far under the user cap, whose comments weigh more than the byte bound together.
+        for session in 1..=4 {
+            connector.server.push(id, user(session, &"c".repeat(2 * 1024))).unwrap();
+        }
+        let error = task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ConnectError::Handshake(ProtocolError::TooMuchState { limit: 4096 })
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn linked_channels_at_the_exact_cap_connect() {
+        // Murmur sends a second `ChannelState` for a linked channel: three distinct channels, four messages.
+        let link = Message::ChannelState(mumble_client::mumble_proto::tcp::ChannelState {
+            channel_id: Some(1),
+            links: vec![2],
+            ..Default::default()
+        });
+        let messages = || vec![channel(0), channel(1), channel(2), link.clone()];
+
+        let mut cfg = config();
+        cfg.limits.max_channels = 3;
+        let (connector, task) = silent_attempt(cfg);
+        settle().await;
+        let id = connector.conn();
+        for message in messages() {
+            connector.server.push(id, message).unwrap();
+        }
+        connector.server.push(id, Message::ServerSync(synced())).unwrap();
+        let established = task.await.unwrap().unwrap();
+        assert_eq!(established.outcome.session, 5);
+
+        let mut cfg = config();
+        cfg.limits.max_channels = 2;
+        let (connector, task) = silent_attempt(cfg);
+        settle().await;
+        let id = connector.conn();
+        for message in messages() {
+            connector.server.push(id, message).unwrap();
+        }
+        let error = task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ConnectError::Handshake(ProtocolError::TooManyChannels { limit: 2 })
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sync_without_a_session_is_refused() {
+        let (connector, task) = silent_attempt(config());
+        settle().await;
+        let id = connector.conn();
+        connector
+            .server
+            .push(id, Message::ServerSync(ServerSync::default()))
+            .unwrap();
+        let error = task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, ConnectError::Handshake(ProtocolError::MissingSession)),
+            "{error:?}"
+        );
+    }
+
+    // ---- credentials ----------------------------------------------------------------------------------------
+
+    fn secret_config() -> BotConfig {
+        config()
+            .with_password("hunter2")
+            .with_access_tokens(vec![Secret::from("token")])
     }
 
     #[test]

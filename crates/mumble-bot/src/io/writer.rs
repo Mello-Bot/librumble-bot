@@ -122,6 +122,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                                 error: LimitRejection::from_library(error),
                             },
                             Err(SendError::Failed(error)) => return error.into(),
+                            Err(_) => return WriterEnd::Internal,
                         };
                         if inbound.send(report).await.is_err() {
                             return WriterEnd::Detached;
@@ -183,7 +184,7 @@ fn send_failure(error: SendError) -> WriterEnd {
     match error {
         SendError::Failed(error) => error.into(),
         // A ping is never refused by a limit; keep the match total without a panic.
-        SendError::Rejected(_) => WriterEnd::Internal,
+        _ => WriterEnd::Internal,
     }
 }
 
@@ -420,7 +421,7 @@ mod tests {
             .received_messages(rig.conn)
             .into_iter()
             .filter_map(|message| match message {
-                Message::CryptSetup(setup) => Some(setup),
+                Message::CryptSetup(setup) => Some(setup.as_proto().clone()),
                 _ => None,
             })
             .collect();

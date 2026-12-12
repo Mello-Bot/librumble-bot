@@ -138,10 +138,9 @@ impl MurmurBackend {
             hide_os: true,
             ..ClientInfo::default()
         };
-        let credentials = Credentials {
-            username,
-            password,
-            tokens: Vec::new(),
+        let credentials = match password {
+            Some(password) => Credentials::new(username).with_password(zeroize::Zeroizing::new(password)),
+            None => Credentials::new(username),
         };
         let (connection, _) = mumble_client::connection::Connection::from_stream(transport.stream, &info, &credentials)
             .await

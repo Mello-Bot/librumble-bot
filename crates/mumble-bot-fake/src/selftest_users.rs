@@ -10,11 +10,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mumble_client::connection::Event;
-use mumble_client::handshake::{Credentials, HandshakeError};
+use mumble_client::handshake::{Credentials, HandshakeError, RejectKind};
 use mumble_client::message::Message;
 use mumble_client::mumble_proto::tcp as proto;
 use mumble_client::mumble_proto::tcp::permission_denied::DenyType;
-use mumble_client::mumble_proto::tcp::reject::RejectType;
 use mumble_client::ping::PingStats;
 use mumble_client::tcp::MessageType;
 use tokio::time::sleep;
@@ -144,10 +143,9 @@ pub(crate) async fn login_as(
         Some(hash) => server.connect_with_certificate(hash),
         None => server.connect(),
     };
-    let credentials = Credentials {
-        username: name.into(),
-        password: password.map(Into::into),
-        tokens: vec![],
+    let credentials = match password {
+        Some(password) => Credentials::new(name).with_password(password.to_owned()),
+        None => Credentials::new(name),
     };
     let (mut client, outcome) =
         mumble_client::connection::Connection::from_stream(stream, &info(), &credentials).await?;
@@ -156,9 +154,11 @@ pub(crate) async fn login_as(
     Ok((id, client, outcome))
 }
 
-fn reject_type(result: &Result<(ConnId, Client, mumble_client::handshake::HandshakeOutcome), HandshakeError>) -> i32 {
+fn reject_type(
+    result: &Result<(ConnId, Client, mumble_client::handshake::HandshakeOutcome), HandshakeError>,
+) -> RejectKind {
     match result {
-        Err(HandshakeError::Rejected(reject)) => reject.r#type.unwrap(),
+        Err(HandshakeError::Rejected(reject)) => reject.kind,
         Err(other) => panic!("expected a rejection, got {other:?}"),
         Ok(_) => panic!("expected a rejection, the login succeeded"),
     }
@@ -188,20 +188,20 @@ async fn superuser_needs_its_password() {
     let without = FakeServer::new();
     assert_eq!(
         reject_type(&login_as(&without, None, "SuperUser", None).await),
-        RejectType::WrongUserPw as i32
+        RejectKind::WrongUserPassword
     );
     assert_eq!(
         reject_type(&login_as(&without, None, "SuperUser", Some("anything")).await),
-        RejectType::WrongUserPw as i32
+        RejectKind::WrongUserPassword
     );
     let with = FakeServer::builder().superuser_password("secret").build();
     assert_eq!(
         reject_type(&login_as(&with, None, "superuser", Some("wrong")).await),
-        RejectType::WrongUserPw as i32
+        RejectKind::WrongUserPassword
     );
     assert_eq!(
         reject_type(&login_as(&with, None, "SuperUser", None).await),
-        RejectType::WrongUserPw as i32
+        RejectKind::WrongUserPassword
     );
     // The name is matched ignoring case and the registered spelling is used.
     let (_, _client, outcome) = login_as(&with, None, "superuser", Some("secret")).await.unwrap();
@@ -222,14 +222,14 @@ async fn registered_user_logs_in_by_password_and_cannot_be_impersonated() {
     for password in [Some("nope"), None, Some("door")] {
         assert_eq!(
             reject_type(&login_as(&server, None, "carol", password).await),
-            RejectType::WrongUserPw as i32,
+            RejectKind::WrongUserPassword,
             "{password:?}"
         );
     }
     // The server password is only asked of unregistered names.
     assert_eq!(
         reject_type(&login_as(&server, None, "mallory", Some("wrong")).await),
-        RejectType::WrongServerPw as i32
+        RejectKind::WrongServerPassword
     );
     assert!(login_as(&server, None, "mallory", Some("door")).await.is_ok());
 }
@@ -258,11 +258,11 @@ async fn certificate_authentication_finds_the_registered_user() {
         .build();
     assert_eq!(
         reject_type(&login_as(&other, Some("ffff"), "Dave", None).await),
-        RejectType::WrongUserPw as i32
+        RejectKind::WrongUserPassword
     );
     assert_eq!(
         reject_type(&login_as(&other, None, "Dave", None).await),
-        RejectType::WrongUserPw as i32
+        RejectKind::WrongUserPassword
     );
     // ...while an unknown certificate under a free name is an unregistered user.
     let (_, _client, outcome) = login_as(&other, Some("ffff"), "erin", None).await.unwrap();
@@ -297,13 +297,11 @@ async fn an_unregistered_name_is_reused_only_from_the_same_address_or_certificat
         }
     };
     let (_, other_host) = attempt("host-b", None).await;
-    assert!(
-        matches!(other_host, Err(HandshakeError::Rejected(r)) if r.r#type == Some(RejectType::UsernameInUse as i32))
-    );
+    assert!(matches!(other_host, Err(HandshakeError::Rejected(r)) if r.kind == RejectKind::UsernameInUse));
     let (_, other_certificate) = attempt("host-b", Some("c2")).await;
     assert!(matches!(
         other_certificate,
-        Err(HandshakeError::Rejected(r)) if r.r#type == Some(RejectType::UsernameInUse as i32)
+        Err(HandshakeError::Rejected(r)) if r.kind == RejectKind::UsernameInUse
     ));
 
     // The same certificate from another host takes the name over: the old connection is the ghost.
@@ -325,11 +323,7 @@ async fn a_registered_user_logging_in_again_kicks_the_old_session_from_any_addre
         .build();
     let (_, mut old, _) = login_as(&server, None, "carol", Some("pw")).await.unwrap();
     let (id, stream) = server.connect_from("elsewhere");
-    let credentials = Credentials {
-        username: "carol".into(),
-        password: Some("pw".into()),
-        tokens: vec![],
-    };
+    let credentials = Credentials::new("carol").with_password("pw".to_owned());
     let result = mumble_client::connection::Connection::from_stream(stream, &info(), &credentials).await;
     assert!(result.is_ok());
     assert!(matches!(next(&mut old).await, Message::UserRemove(_)));
@@ -348,7 +342,7 @@ async fn the_reason_of_a_later_check_replaces_an_earlier_one() {
         .user(7, "taken", 0)
         .build();
     let result = login_as(&server, None, "alice", Some("wrong")).await;
-    assert_eq!(reject_type(&result), RejectType::ServerFull as i32);
+    assert_eq!(reject_type(&result), RejectKind::ServerFull);
 
     let strict = FakeServer::builder()
         .server_password("pw")
@@ -357,7 +351,7 @@ async fn the_reason_of_a_later_check_replaces_an_earlier_one() {
         .certificate_required(true)
         .build();
     let result = login_as(&strict, None, "alice", Some("wrong")).await;
-    assert_eq!(reject_type(&result), RejectType::NoCertificate as i32);
+    assert_eq!(reject_type(&result), RejectKind::NoCertificate);
 }
 
 #[tokio::test(start_paused = true)]
@@ -372,7 +366,7 @@ async fn superuser_is_exempt_from_a_full_server_and_from_the_certificate_rule() 
     assert!(login_as(&server, None, "SuperUser", Some("secret")).await.is_ok());
     assert_eq!(
         reject_type(&login_as(&server, None, "alice", None).await),
-        RejectType::NoCertificate as i32
+        RejectKind::NoCertificate
     );
 }
 
@@ -386,7 +380,7 @@ async fn a_user_who_may_not_enter_the_root_is_rejected_without_a_type() {
         .build();
     match login_as(&server, None, "mallory", None).await {
         Err(HandshakeError::Rejected(reject)) => {
-            assert_eq!(reject.r#type, Some(RejectType::None as i32));
+            assert_eq!(reject.kind, RejectKind::None);
             assert_eq!(
                 reject.reason.as_deref(),
                 Some("You do not have permission to enter this server")
@@ -436,7 +430,7 @@ async fn a_read_only_server_rejects_every_authenticate() {
     let server = FakeServer::builder().read_only(true).build();
     match login_as(&server, None, "alice", None).await {
         Err(HandshakeError::Rejected(reject)) => {
-            assert_eq!(reject.r#type, Some(RejectType::NoNewConnections as i32));
+            assert_eq!(reject.kind, RejectKind::NoNewConnections);
             assert_eq!(
                 reject.reason.as_deref(),
                 Some("The server is currently in read-only mode and doesn't accept new connections")

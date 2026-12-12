@@ -107,7 +107,7 @@ pub(crate) fn weight(message: &Message) -> usize {
         Message::PermissionDenied(m) => len(m),
         Message::Acl(m) => len(m),
         Message::QueryUsers(m) => len(m),
-        Message::CryptSetup(m) => len(m),
+        Message::CryptSetup(m) => len(m.as_proto()),
         Message::ContextActionModify(m) => len(m),
         Message::ContextAction(m) => len(m),
         Message::UserList(m) => len(m),

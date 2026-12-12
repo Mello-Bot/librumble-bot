@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use mumble_bot::config::UdpMode;
 use mumble_bot::voice::{Gain, PlaybackEnd, VoicePacket, VoicePackets};
-use mumble_client::codec::packet_channels;
+use mumble_client::codec::{Channels, packet_channels};
 use mumble_client::connection::Event;
 use mumble_client::message::Message;
 use mumble_client::mumble_proto::udp::Audio;
@@ -149,7 +149,7 @@ pub(crate) async fn tunnel_voice_is_relayed<B: Backend>(backend: &B) {
         assert!(!packet.audio.opus_data.is_empty());
         assert_eq!(
             packet_channels(&packet.audio.opus_data).unwrap(),
-            2,
+            Channels::Stereo,
             "the default configuration is stereo"
         );
     }
@@ -238,7 +238,11 @@ fn assert_spurt(heard: &[VoicePacket], speaker: mumble_bot::ids::SessionId) {
     for packet in heard {
         assert_eq!(packet.sender, speaker, "the id is the speaker's session number");
         assert_eq!(packet.context, 0, "normal speech");
-        assert_eq!(packet_channels(&packet.opus).unwrap(), 2, "the speaker encodes stereo");
+        assert_eq!(
+            packet_channels(&packet.opus).unwrap(),
+            Channels::Stereo,
+            "the speaker encodes stereo"
+        );
     }
 }
 

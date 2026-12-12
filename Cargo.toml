@@ -11,7 +11,7 @@ repository = "https://github.com/Mello-Bot/librumble-bot"
 
 [workspace.dependencies]
 bytes = "1.12.1"
-mumble-client = { version = "0.1.0", git = "https://github.com/Mello-Bot/librumble", rev = "27e057e010adca3a7d57b58dcf231ca53e066175", default-features = false, features = ["rustls"] }
+mumble-client = { version = "0.1.0", git = "https://github.com/Mello-Bot/librumble", rev = "7533404b330cf6a6b377a44210014153eec11a60", default-features = false, features = ["rustls"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false }

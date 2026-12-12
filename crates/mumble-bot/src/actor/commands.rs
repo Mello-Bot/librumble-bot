@@ -561,10 +561,8 @@ mod tests {
     /// The actor's state with the root, the bot (session 1) and `bob` (session 2) holding `comment` (inline when
     /// short, announced as a hash when long).
     fn actor_knowing_bob(actor: &mut Actor, comment: Option<&str>, hash: Option<&[u8]>) {
-        let outcome = HandshakeOutcome {
-            session: 1,
-            ..HandshakeOutcome::default()
-        };
+        let mut outcome = HandshakeOutcome::default();
+        outcome.session = 1;
         let limits = StateLimits {
             max_users: 10,
             max_channels: 10,
@@ -836,10 +834,8 @@ mod tests {
     /// The state of a reconnected bot: it is session 5 in channel 4, and session 1 (the bot's number on the
     /// connection before) belongs to bob in the root.
     fn actor_after_reconnect(actor: &mut Actor) {
-        let outcome = HandshakeOutcome {
-            session: NEW_OWN.0,
-            ..HandshakeOutcome::default()
-        };
+        let mut outcome = HandshakeOutcome::default();
+        outcome.session = NEW_OWN.0;
         let limits = StateLimits {
             max_users: 10,
             max_channels: 10,

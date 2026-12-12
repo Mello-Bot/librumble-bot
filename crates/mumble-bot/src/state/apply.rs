@@ -806,13 +806,11 @@ mod tests {
     }
 
     fn connected() -> StateMut {
-        let outcome = HandshakeOutcome {
-            session: 7,
-            max_bandwidth: Some(72_000),
-            welcome_text: Some("hello".into()),
-            permissions: Some(0x1f),
-            ..HandshakeOutcome::default()
-        };
+        let mut outcome = HandshakeOutcome::default();
+        outcome.session = 7;
+        outcome.max_bandwidth = Some(72_000);
+        outcome.welcome_text = Some("hello".into());
+        outcome.permissions = Some(0x1f);
         StateMut::from_handshake(&outcome, ConnectionSeq::new(1), limits()).unwrap()
     }
 
@@ -1764,27 +1762,25 @@ mod tests {
 
     #[test]
     fn initial_state_from_handshake_emits_no_events() {
-        let outcome = HandshakeOutcome {
-            session: 7,
-            max_bandwidth: Some(72_000),
-            welcome_text: Some("welcome".into()),
-            permissions: Some(0x1f),
-            server_version: Some(Version {
-                version_v2: Some(mumble_client::handshake::pack_version_v2(1, 5, 735)),
-                release: Some("Mumble".into()),
-                ..Version::default()
-            }),
-            channel_states: vec![channel_msg(0, None), channel_msg(1, Some(0))],
-            user_states: vec![
-                UserState {
-                    name: Some("bot".into()),
-                    channel_id: Some(1),
-                    ..user_msg(7)
-                },
-                user_msg(8),
-            ],
-            ..HandshakeOutcome::default()
-        };
+        let mut outcome = HandshakeOutcome::default();
+        outcome.session = 7;
+        outcome.max_bandwidth = Some(72_000);
+        outcome.welcome_text = Some("welcome".into());
+        outcome.permissions = Some(0x1f);
+        outcome.server_version = Some(Version {
+            version_v2: Some(mumble_client::handshake::pack_version_v2(1, 5, 735)),
+            release: Some("Mumble".into()),
+            ..Version::default()
+        });
+        outcome.channel_states = vec![channel_msg(0, None), channel_msg(1, Some(0))];
+        outcome.user_states = vec![
+            UserState {
+                name: Some("bot".into()),
+                channel_id: Some(1),
+                ..user_msg(7)
+            },
+            user_msg(8),
+        ];
         let state = StateMut::from_handshake(&outcome, ConnectionSeq::new(3), limits()).unwrap();
         let snapshot = state.snapshot(42);
         assert_eq!(snapshot.seq(), 42);
@@ -1806,10 +1802,8 @@ mod tests {
 
     #[test]
     fn handshake_beyond_the_user_cap_fails() {
-        let outcome = HandshakeOutcome {
-            user_states: vec![user_msg(1), user_msg(2), user_msg(3)],
-            ..HandshakeOutcome::default()
-        };
+        let mut outcome = HandshakeOutcome::default();
+        outcome.user_states = vec![user_msg(1), user_msg(2), user_msg(3)];
         let result = StateMut::from_handshake(
             &outcome,
             ConnectionSeq::new(1),

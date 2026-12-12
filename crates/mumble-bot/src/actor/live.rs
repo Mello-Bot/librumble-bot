@@ -710,6 +710,7 @@ mod tests {
     use std::pin::Pin;
     use std::time::Duration;
 
+    use mumble_client::message::SecretCryptSetup;
     use mumble_client::mumble_proto::tcp::CryptSetup;
     use tokio::sync::watch;
 
@@ -764,11 +765,11 @@ mod tests {
         let (_inbound_tx, inbound) = mpsc::channel(1);
         live.inbound = inbound;
         // The voice task is built but never run, so it never acknowledges the close.
-        let setup = CryptSetup {
+        let setup = SecretCryptSetup::from(CryptSetup {
             key: Some(vec![1; 16]),
             client_nonce: Some(vec![2; 16]),
             server_nonce: Some(vec![3; 16]),
-        };
+        });
         let (lane, _lane_rx) = mpsc::channel(4);
         let (voice, _stuck) = voice::start(
             crate::config::AudioChannels::Mono,
@@ -1081,11 +1082,14 @@ mod tests {
         );
         forward_to_voice(
             &live,
-            &Message::CryptSetup(CryptSetup {
-                key: Some(vec![1; 16]),
-                client_nonce: Some(vec![2; 16]),
-                server_nonce: Some(vec![3; 16]),
-            }),
+            &Message::CryptSetup(
+                CryptSetup {
+                    key: Some(vec![1; 16]),
+                    client_nonce: Some(vec![2; 16]),
+                    server_nonce: Some(vec![3; 16]),
+                }
+                .into(),
+            ),
             &actor.stats,
         );
         let mut kinds = Vec::new();

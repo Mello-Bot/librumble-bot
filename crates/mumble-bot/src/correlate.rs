@@ -409,10 +409,8 @@ mod tests {
     type Answers = Receiver<Result<Answer, CommandError>>;
 
     fn rig() -> Rig {
-        let outcome = HandshakeOutcome {
-            session: OWN.0,
-            ..HandshakeOutcome::default()
-        };
+        let mut outcome = HandshakeOutcome::default();
+        outcome.session = OWN.0;
         let limits = StateLimits {
             max_users: 100,
             max_channels: 100,

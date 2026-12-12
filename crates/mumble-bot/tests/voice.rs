@@ -14,8 +14,8 @@ use mumble_bot::command::CommandError;
 use mumble_bot::config::UdpMode;
 use mumble_bot::voice::{Gain, PlayError, PlaybackEnd, VoiceUnavailable};
 use mumble_bot_fake::FakeServer;
-use mumble_client::codec::Decoder;
-use mumble_client::message::Message;
+use mumble_client::codec::{Channels, Decoder};
+use mumble_client::message::{Message, SecretCryptSetup};
 use mumble_client::mumble_proto::tcp::{CryptSetup, ServerConfig};
 use mumble_client::mumble_proto::udp::{Audio, audio::Header};
 use mumble_client::udp::{self, UdpMessage};
@@ -78,7 +78,7 @@ async fn tunnel_payload_is_plaintext() {
     settle().await;
     let sent = sent_by(&backend.server, speaker.conn.unwrap());
     assert_eq!(sent.len(), 6);
-    let mut decoder = Decoder::new(2, 48_000).unwrap();
+    let mut decoder = Decoder::new(Channels::Stereo, 48_000).unwrap();
     for (length, audio) in &sent {
         assert!(*length <= MAX_UDP_PACKET_SIZE);
         assert_eq!(audio.header, Some(Header::Target(0)), "normal talking");
@@ -288,10 +288,10 @@ async fn an_empty_crypt_setup_from_the_server_is_answered_with_the_decrypt_iv() 
     let conn = bot.conn.unwrap();
     backend
         .server
-        .push(conn, Message::CryptSetup(CryptSetup::default()))
+        .push(conn, Message::CryptSetup(CryptSetup::default().into()))
         .unwrap();
     settle().await;
-    let replies: Vec<CryptSetup> = backend
+    let replies: Vec<SecretCryptSetup> = backend
         .server
         .received_messages(conn)
         .into_iter()
@@ -301,8 +301,8 @@ async fn an_empty_crypt_setup_from_the_server_is_answered_with_the_decrypt_iv() 
         })
         .collect();
     assert_eq!(replies.len(), 1, "{replies:?}");
-    assert_eq!(replies[0].client_nonce.as_ref().map(Vec::len), Some(16));
-    assert!(replies[0].key.is_none() && replies[0].server_nonce.is_none());
+    assert_eq!(replies[0].client_nonce().map(<[u8]>::len), Some(16));
+    assert!(replies[0].key().is_none() && replies[0].server_nonce().is_none());
     stop(&bot.bot).await;
 }
 
