@@ -29,6 +29,7 @@ pub mod ids;
 pub mod secret;
 pub mod state;
 pub mod stats;
+pub mod trust;
 pub mod voice;
 
 mod actor;

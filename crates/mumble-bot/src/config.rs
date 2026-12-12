@@ -17,6 +17,7 @@ pub use mumble_client::tcp::FrameLimit;
 use crate::budget::ConnectionBudget;
 use crate::identity::Identity;
 use crate::secret::Secret;
+use crate::trust::{ServerTrust, TrustError};
 
 /// The user name of the server's built-in administrator account.
 ///
@@ -49,6 +50,9 @@ pub enum ConfigError {
     /// A limit or capacity is out of range; the value names the setting.
     #[error("invalid limit `{0}`")]
     InvalidLimit(&'static str),
+    /// The server trust configuration is unusable.
+    #[error("invalid server trust configuration: {0}")]
+    Trust(#[from] TrustError),
 }
 
 /// The host and port of a Mumble server.
@@ -374,6 +378,9 @@ pub struct BotConfig {
     pub connection_budget: Arc<ConnectionBudget>,
     /// Directory of the on-disk blob cache; `None` keeps blobs in memory only.
     pub blob_dir: Option<PathBuf>,
+    /// How the server certificate is checked; `None`: every certificate is accepted and reported as
+    /// [`TrustBasis::NotChecked`](crate::trust::TrustBasis::NotChecked).
+    pub trust: Option<ServerTrust>,
 }
 
 impl BotConfig {
@@ -395,6 +402,7 @@ impl BotConfig {
             limits: ResourceLimits::default(),
             connection_budget: ConnectionBudget::process_default(),
             blob_dir: None,
+            trust: None,
         }
     }
 
@@ -416,6 +424,13 @@ impl BotConfig {
     #[must_use]
     pub fn with_identity(mut self, identity: Identity) -> Self {
         self.identity = Some(identity);
+        self
+    }
+
+    /// Sets how the server certificate is checked (see [`crate::trust`]).
+    #[must_use]
+    pub fn with_trust(mut self, trust: ServerTrust) -> Self {
+        self.trust = Some(trust);
         self
     }
 
@@ -489,7 +504,8 @@ impl BotConfig {
     /// [`ConfigError::InvalidHost`] and [`ConfigError::InvalidPort`] for the server address,
     /// [`ConfigError::EmptyUsername`] and [`ConfigError::SuperUserUsername`] for the user name,
     /// [`ConfigError::InvalidTimeout`] for a zero or inconsistent duration and [`ConfigError::InvalidLimit`] for a
-    /// zero capacity or rate; the payload names the setting.
+    /// zero capacity or rate; the payload names the setting. [`ConfigError::Trust`] when the trust roots hold no
+    /// anchor.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.server.validate()?;
         let username = self.username.trim();
@@ -505,6 +521,9 @@ impl BotConfig {
         self.limits.validate()?;
         if self.voice.bandwidth == 0 {
             return Err(ConfigError::InvalidLimit("voice.bandwidth"));
+        }
+        if let Some(trust) = &self.trust {
+            trust.validate()?;
         }
         Ok(())
     }
@@ -530,6 +549,7 @@ impl fmt::Debug for BotConfig {
             .field("limits", &self.limits)
             .field("connection_budget", &self.connection_budget)
             .field("blob_dir", &self.blob_dir)
+            .field("trust", &self.trust)
             .finish()
     }
 }
@@ -902,6 +922,20 @@ mod tests {
         let mut config = valid();
         config.voice.bandwidth = 0;
         assert_eq!(config.validate(), Err(ConfigError::InvalidLimit("voice.bandwidth")));
+    }
+
+    #[test]
+    fn trust_is_off_by_default_and_validated_when_set() {
+        use crate::trust::{FirstUse, ServerTrust, TrustError};
+        let config = BotConfig::new("mumble.example.org", 64738, "alice");
+        assert!(config.trust.is_none());
+        let refuse = config
+            .clone()
+            .with_trust(ServerTrust::new().with_first_use(FirstUse::Refuse));
+        assert_eq!(refuse.validate(), Ok(()));
+        assert!(format!("{refuse:?}").contains("first_use: Refuse"));
+        let empty = config.with_trust(ServerTrust::new().with_roots(Arc::new(rustls::RootCertStore::empty())));
+        assert_eq!(empty.validate(), Err(ConfigError::Trust(TrustError::EmptyRoots)));
     }
 
     #[test]
