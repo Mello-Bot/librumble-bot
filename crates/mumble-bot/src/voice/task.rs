@@ -41,6 +41,7 @@ use mumble_client::voice_crypto::DecryptError;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
+use zeroize::Zeroize;
 
 use super::bitrate::{BandwidthTooLow, VoiceTransport, plan_bitrate};
 use super::datagram::DatagramPath;
@@ -373,7 +374,7 @@ impl VoiceTask {
                 self.server_max = max;
                 self.replan();
             }
-            VoiceCommand::CryptSetup(message) => self.crypt_setup(&message),
+            VoiceCommand::CryptSetup(mut message) => self.crypt_setup(&mut message),
             VoiceCommand::PingTick => self.ping_tick(),
             VoiceCommand::TcpPong { remote_good } => self.tcp_pong(remote_good),
             VoiceCommand::Close { done } => {
@@ -422,19 +423,16 @@ impl VoiceTask {
 
     // ---- crypto ---------------------------------------------------------------------------------------------
 
-    fn crypt_setup(&mut self, message: &mumble_client::mumble_proto::tcp::CryptSetup) {
-        match self.session.apply_crypt_setup_update(message) {
+    /// Applies a `CryptSetup` of the server and wipes `message`: it carries key material and is dropped by the caller.
+    fn crypt_setup(&mut self, message: &mut mumble_client::mumble_proto::tcp::CryptSetup) {
+        let applied = self.session.apply_crypt_setup_update(message);
+        message.zeroize();
+        match applied {
             // The server asked for the decrypt IV: the reply goes out on the control lane, whose only producer is
             // the actor.
             Ok(CryptSetupUpdate::UnexpectedShape) => {
                 let reply = build_decrypt_iv_reply(self.session.crypt_state());
-                if self
-                    .to_actor
-                    .try_send(VoiceToActor::SendCryptSetup(Box::new(reply)))
-                    .is_err()
-                {
-                    warn!("the decrypt IV reply was not queued");
-                }
+                self.send_crypt_setup(Box::new(reply), "the decrypt IV reply was not queued");
             }
             Ok(_) => {}
             Err(error) => warn!(?error, "a CryptSetup of the server was not applied"),
@@ -442,15 +440,18 @@ impl VoiceTask {
         self.publish_crypt();
     }
 
+    /// Hands a `CryptSetup` to the actor for the control lane; one that does not fit is wiped where it is recovered.
+    fn send_crypt_setup(&self, message: Box<mumble_client::mumble_proto::tcp::CryptSetup>, not_queued: &str) {
+        if let Err(error) = self.to_actor.try_send(VoiceToActor::SendCryptSetup(message)) {
+            warn!("{not_queued}");
+            let VoiceToActor::SendCryptSetup(mut message) = error.into_inner();
+            message.zeroize();
+        }
+    }
+
     /// Publishes the crypt counters for the TCP pings.
     fn publish_crypt(&self) {
-        let crypt = self.session.crypt_state();
-        self.crypt.store(PingStats {
-            good: crypt.good(),
-            late: crypt.late(),
-            lost: crypt.lost(),
-            resync: crypt.resync(),
-        });
+        self.crypt.store(PingStats::from(self.session.crypt_state()));
     }
 
     // ---- transport ------------------------------------------------------------------------------------------
@@ -563,10 +564,7 @@ impl VoiceTask {
             Err(VoiceSessionError::Decrypt(DecryptError::Rejected)) => {
                 if udp.resync.on_decrypt_failure(now) {
                     debug!("datagrams do not decrypt: asking the server to resynchronise");
-                    let request = Box::new(build_resync_request());
-                    if self.to_actor.try_send(VoiceToActor::SendCryptSetup(request)).is_err() {
-                        warn!("the resync request was not queued");
-                    }
+                    self.send_crypt_setup(Box::new(build_resync_request()), "the resync request was not queued");
                 }
             }
             // Shorter than the wire header: dropped before decryption, as the official client does. It is neither a
@@ -1428,6 +1426,25 @@ mod tests {
             VoiceLink::Running { commands, .. } => commands.capacity(),
             VoiceLink::Unavailable(_) => panic!("voice is unavailable"),
         }
+    }
+
+    /// The `CryptSetup` a task is given is wiped once it is applied, and the key material it carried is in force.
+    #[tokio::test(start_paused = true)]
+    async fn a_forwarded_crypt_setup_is_wiped_after_it_is_applied() {
+        let (_link, mut task) = full_link();
+        let before = task.session.crypt_state().encrypt_iv();
+        // A server nonce update: the shape the session applies.
+        let mut update = CryptSetup {
+            server_nonce: Some(vec![9; 16]),
+            ..CryptSetup::default()
+        };
+        task.crypt_setup(&mut update);
+        assert_eq!(update, CryptSetup::default(), "nothing of the update is left");
+        // A full setup, with the key.
+        let mut setup = crypt_setup();
+        task.crypt_setup(&mut setup);
+        assert_eq!(setup, CryptSetup::default(), "nothing of the key material is left");
+        assert_ne!(task.session.crypt_state().encrypt_iv(), [0; 16], "{before:?}");
     }
 
     #[tokio::test(start_paused = true)]

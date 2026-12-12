@@ -28,6 +28,7 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tracing::{Instrument as _, debug, info, info_span, warn};
+use zeroize::Zeroize;
 
 use super::commands::Lanes;
 use super::{Actor, Phase, Request};
@@ -300,6 +301,10 @@ impl Actor {
             LiveEvent::Voice(VoiceToActor::SendCryptSetup(message)) => {
                 if let Err(error) = live.control.try_send(WriterJob::CryptSetup(message)) {
                     debug!(%error, "a CryptSetup of the voice task was not queued");
+                    // Recovered here, so that it is wiped instead of freed with its contents.
+                    if let WriterJob::CryptSetup(mut message) = error.into_inner() {
+                        message.zeroize();
+                    }
                 }
                 Flow::Continue
             }
@@ -415,7 +420,7 @@ impl Actor {
         let mut count = 0_usize;
         while let Some(current) = item.take() {
             match current {
-                Inbound::Message { message, permit } => {
+                Inbound::Message { mut message, permit } => {
                     // The bytes go back to the budget once the actor has taken the message.
                     drop(permit);
                     count += 1;
@@ -424,7 +429,12 @@ impl Actor {
                         break;
                     }
                     forward_to_voice(live, &message, &self.stats);
-                    match self.state.apply(&message) {
+                    let applied = self.state.apply(&message);
+                    // A `CryptSetup` carries key material: the voice task has its own copy, and this one is wiped.
+                    if let Message::CryptSetup(setup) = &mut *message {
+                        setup.zeroize();
+                    }
+                    match applied {
                         Ok(changes) => {
                             self.keep_blobs(&changes);
                             if let Some(denial) = live.fifo.observe(&message, &changes) {

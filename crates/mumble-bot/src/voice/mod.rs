@@ -42,6 +42,7 @@ use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, warn};
+use zeroize::Zeroize;
 
 pub use gain::Gain;
 pub use playback::{Playback, PlaybackEnd};
@@ -352,6 +353,10 @@ impl VoiceLink {
             && let Err(error) = commands.try_send(command)
         {
             warn!(%error, "the voice task did not take a control command");
+            // A `CryptSetup` carries key material: wiped where it is recovered.
+            if let VoiceCommand::CryptSetup(mut message) = error.into_inner() {
+                message.zeroize();
+            }
         }
     }
 
