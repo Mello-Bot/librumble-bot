@@ -68,7 +68,7 @@ pub(crate) fn encode_message(message: &Message) -> Option<Vec<u8>> {
         Message::PermissionDenied(m) => typed!(PermissionDenied, m),
         Message::Acl(m) => typed!(Acl, m),
         Message::QueryUsers(m) => typed!(QueryUsers, m),
-        Message::CryptSetup(m) => typed!(CryptSetup, m),
+        Message::CryptSetup(m) => typed!(CryptSetup, m.as_proto()),
         Message::ContextActionModify(m) => typed!(ContextActionModify, m),
         Message::ContextAction(m) => typed!(ContextAction, m),
         Message::UserList(m) => typed!(UserList, m),

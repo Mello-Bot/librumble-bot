@@ -412,11 +412,14 @@ fn burst(
             .collect::<Vec<u8>>()
     };
     let seed = u8::try_from(session & 0xff).unwrap_or(0);
-    out.push(Message::CryptSetup(proto::CryptSetup {
-        key: Some(bytes(seed)),
-        client_nonce: Some(bytes(seed.wrapping_add(1))),
-        server_nonce: Some(bytes(seed.wrapping_add(2))),
-    }));
+    out.push(Message::CryptSetup(
+        proto::CryptSetup {
+            key: Some(bytes(seed)),
+            client_nonce: Some(bytes(seed.wrapping_add(1))),
+            server_nonce: Some(bytes(seed.wrapping_add(2))),
+        }
+        .into(),
+    ));
     out.push(Message::CodecVersion(proto::CodecVersion {
         alpha: CODEC_ALPHA,
         beta: 0,

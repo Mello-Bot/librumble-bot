@@ -33,7 +33,7 @@
 //! - `MUMBLE_BOT_ADMIN_USER`: a registered account in the admin group (the bot refuses to log in as `SuperUser`,
 //!   so the privileged role cannot be `SuperUser` itself). The account is recognised by the fixture identity of
 //!   the tests; `MUMBLE_BOT_ADMIN_PASSWORD` is sent as well when set;
-//! - the server has two channels below the root named `Lobby` and `Music`.
+//! - the server has two channels below the root named `Lobby` and `Music`, linked to each other.
 //!
 //! `cargo run -p mumble-bot --example conformance_setup` prepares a fresh server this way.
 //!
@@ -138,10 +138,9 @@ impl MurmurBackend {
             hide_os: true,
             ..ClientInfo::default()
         };
-        let credentials = Credentials {
-            username,
-            password,
-            tokens: Vec::new(),
+        let credentials = match password {
+            Some(password) => Credentials::new(username).with_password(zeroize::Zeroizing::new(password)),
+            None => Credentials::new(username),
         };
         let (connection, _) = mumble_client::connection::Connection::from_stream(transport.stream, &info, &credentials)
             .await
@@ -304,6 +303,164 @@ on_murmur_unrecorded!(
     raw_receive_over_the_tunnel,
     raw_receive_over_udp
 );
+
+/// Reads messages of a raw connection until `pick` accepts one; a refusal fails the test.
+async fn raw_until<T>(
+    raw: &mut mumble_client::connection::Connection<mumble_bot::connect::BoxStream>,
+    mut pick: impl FnMut(&mumble_client::message::Message) -> Option<T>,
+) -> T {
+    use mumble_client::connection::Event;
+    use mumble_client::message::Message;
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match raw.next_event().await.expect("read") {
+                Event::Message(message) => {
+                    if let Message::PermissionDenied(denied) = &*message {
+                        panic!("permission denied: {denied:?}");
+                    }
+                    if let Some(found) = pick(&message) {
+                        return found;
+                    }
+                }
+                Event::Closed => panic!("the server closed the raw connection"),
+            }
+        }
+    })
+    .await
+    .expect("no answer within the timeout")
+}
+
+/// Creates two channels below the root and links them; returns their ids.
+async fn link_two_channels(
+    raw: &mut mumble_client::connection::Connection<mumble_bot::connect::BoxStream>,
+) -> Vec<u32> {
+    use mumble_client::message::Message;
+    use mumble_client::mumble_proto::tcp::ChannelState;
+    use mumble_client::tcp::MessageType;
+
+    let mut ids = Vec::new();
+    for suffix in ["a", "b"] {
+        let name = format!("link-{}-{suffix}", std::process::id());
+        let create = ChannelState {
+            parent: Some(0),
+            name: Some(name.clone()),
+            ..Default::default()
+        };
+        raw.send_raw(MessageType::ChannelState, &create).await.expect("send");
+        let id = raw_until(raw, |message| match message {
+            Message::ChannelState(state) if state.name.as_deref() == Some(name.as_str()) => state.channel_id,
+            _ => None,
+        })
+        .await;
+        ids.push(id);
+    }
+    let link = ChannelState {
+        channel_id: Some(ids[0]),
+        links_add: vec![ids[1]],
+        ..Default::default()
+    };
+    raw.send_raw(MessageType::ChannelState, &link).await.expect("send");
+    // The server does not confirm a link with a message of a fixed shape; a ping round trip shows it was processed (a
+    // refusal arrives as `PermissionDenied`, which `raw_until` turns into a failure).
+    raw.send_ping(1, &mumble_client::ping::PingStats::default())
+        .await
+        .expect("ping");
+    raw_until(raw, |message| matches!(message, Message::Ping(_)).then_some(())).await;
+    ids
+}
+
+/// Removes channels by id and waits for the server to confirm each removal.
+async fn remove_channels(raw: &mut mumble_client::connection::Connection<mumble_bot::connect::BoxStream>, ids: &[u32]) {
+    use mumble_client::message::Message;
+    use mumble_client::mumble_proto::tcp::ChannelRemove;
+    use mumble_client::tcp::MessageType;
+
+    for &id in ids {
+        raw.send_raw(MessageType::ChannelRemove, &ChannelRemove { channel_id: id })
+            .await
+            .expect("send");
+        raw_until(raw, |message| {
+            matches!(message, Message::ChannelRemove(removed) if removed.channel_id == id).then_some(())
+        })
+        .await;
+    }
+}
+
+/// The handshake caps count distinct channels, not messages: Murmur sends a second `ChannelState` for each linked
+/// channel. The test creates its own pair of linked channels (through a raw `SuperUser` connection, so the shared
+/// fixture and the recorded handshake transcript stay unchanged) and removes them at the end. A bot whose
+/// `max_channels` is the server's exact channel count, the new channels included, connects; one below it is refused
+/// during the handshake, and that refusal waits for a delay of the reject policy (between half of the longest delay and
+/// the longest delay, jitter included) instead of the normal backoff. Five connections: the raw one, one that counts
+/// the channels and three attempts.
+#[tokio::test]
+#[ignore = "needs a Murmur server, see the module documentation"]
+async fn handshake_caps_accept_linked_channels_at_the_exact_count() {
+    use mumble_bot::connect::ConnectError;
+    use mumble_bot::error::ProtocolError;
+
+    let backend = MurmurBackend::from_env().await;
+    let mut raw = backend.raw_superuser().await;
+    let ids = link_two_channels(&mut raw).await;
+
+    let probe = backend.bot(Role::Unprivileged).await;
+    let count = probe.bot.state().channels().count();
+    probe.bot.shutdown().await;
+    assert!(count >= 3, "the root and the two linked channels at least: {count}");
+
+    let config = |max_channels: usize| {
+        let number = backend.counter.fetch_add(1, Ordering::Relaxed);
+        let mut config = BotConfig::new(
+            backend.host.clone(),
+            backend.port,
+            format!("caps-{}-{number}", std::process::id()),
+        );
+        config.limits.max_channels = max_channels;
+        config
+    };
+
+    let (bot, _events) = Bot::connect(config(count))
+        .await
+        .expect("a server at the exact channel cap connects");
+    assert_eq!(bot.state().channels().count(), count);
+    bot.shutdown().await;
+
+    let below = config(count - 1);
+    let delay = below.reconnect.max_delay;
+    let initial_delay = below.reconnect.initial_delay;
+    let Err(error) = Bot::connect(below.clone()).await else {
+        panic!("one channel over the cap must be refused");
+    };
+    match error {
+        ConnectError::Handshake(ProtocolError::TooManyChannels { limit }) => assert_eq!(limit, count - 1),
+        other => panic!("{other:?}"),
+    }
+
+    let (bot, mut events) = Bot::spawn(config(count - 1)).expect("spawn");
+    let retry_in = loop {
+        let envelope = tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
+            .await
+            .expect("no event in time")
+            .expect("the event stream ended");
+        if let mumble_bot::event::Event::ConnectFailed { retry_in, .. } = &envelope.event {
+            break *retry_in;
+        }
+    };
+    let retry_in = retry_in.expect("a limit refusal is retried");
+    assert!(
+        retry_in >= delay / 2 && retry_in <= delay,
+        "a limit refusal waits between half of the longest delay and the longest delay: {retry_in:?}"
+    );
+    assert!(
+        retry_in > initial_delay,
+        "a limit refusal follows the reject policy, not the backoff: {retry_in:?}"
+    );
+    bot.shutdown().await;
+
+    // The pair is removed so that the server is as the fixture left it.
+    remove_channels(&mut raw, &ids).await;
+}
 
 /// The bots of every scenario connect from one address, so a ban removes the whole test host from the server. A raw
 /// `SuperUser` connection made before the scenario lifts it afterwards (an existing connection is not affected by a ban).

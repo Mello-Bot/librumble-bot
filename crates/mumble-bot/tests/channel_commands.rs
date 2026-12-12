@@ -8,7 +8,7 @@ mod support;
 
 use std::time::Duration;
 
-use mumble_bot::command::{CommandError, DenialKind, NoEffectReason, Outcome};
+use mumble_bot::command::{ChannelLifetime, CommandError, DenialKind, NoEffectReason, Outcome};
 use mumble_bot::ids::ChannelId;
 use mumble_client::message::Message;
 use scenarios::{Backend, FakeBackend, Role, channel, unique};
@@ -58,7 +58,7 @@ async fn the_servers_tree_follows_every_channel_command() {
     let admin = backend.bot(Role::Privileged).await;
     let a = admin
         .bot
-        .create_channel(backend.lobby(), "A".to_owned(), false)
+        .create_channel(backend.lobby(), "A".to_owned(), ChannelLifetime::Permanent)
         .await
         .unwrap()
         .applied()
@@ -66,7 +66,7 @@ async fn the_servers_tree_follows_every_channel_command() {
         .id;
     let b = admin
         .bot
-        .create_channel(ChannelId(0), "B".to_owned(), false)
+        .create_channel(ChannelId(0), "B".to_owned(), ChannelLifetime::Permanent)
         .await
         .unwrap()
         .applied()
@@ -126,7 +126,7 @@ async fn commands_for_an_absent_channel_send_nothing() {
     assert_eq!(
         admin
             .bot
-            .create_channel(missing, "x".to_owned(), false)
+            .create_channel(missing, "x".to_owned(), ChannelLifetime::Permanent)
             .await
             .unwrap_err(),
         CommandError::ChannelNotPresent(missing)
@@ -149,8 +149,11 @@ async fn w7_concurrent_create_same_name_denies_the_second() {
         // The command polled first is written first, so its bot is the one the server processes first.
         let (early, late) = if swapped { (&second, &first) } else { (&first, &second) };
         let (winner, loser) = tokio::join!(
-            early.bot.create_channel(backend.lobby(), name.clone(), false),
-            late.bot.create_channel(backend.lobby(), name.clone(), false),
+            early
+                .bot
+                .create_channel(backend.lobby(), name.clone(), ChannelLifetime::Permanent),
+            late.bot
+                .create_channel(backend.lobby(), name.clone(), ChannelLifetime::Permanent),
         );
         let (winner, loser) = (winner.unwrap(), loser.unwrap());
         assert!(winner.is_applied(), "swapped={swapped}: {winner:?}");
@@ -177,7 +180,7 @@ async fn read_only_server_gives_unexplained_for_channel_commands() {
     backend.server.set_read_only(true);
     let outcome = admin
         .bot
-        .create_channel(backend.lobby(), unique("ro"), false)
+        .create_channel(backend.lobby(), unique("ro"), ChannelLifetime::Permanent)
         .await
         .unwrap();
     assert!(
@@ -208,7 +211,9 @@ async fn creation_is_rate_limited_and_edits_are_not() {
             let bot = admin.bot.clone();
             let lobby = backend.lobby();
             tokio::spawn(async move {
-                let outcome = bot.create_channel(lobby, unique(&format!("burst{index}")), false).await;
+                let outcome = bot
+                    .create_channel(lobby, unique(&format!("burst{index}")), ChannelLifetime::Permanent)
+                    .await;
                 (Instant::now(), outcome)
             })
         })

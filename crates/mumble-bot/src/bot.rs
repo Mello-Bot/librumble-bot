@@ -15,7 +15,8 @@ use tracing::{Instrument as _, info_span};
 
 use crate::actor::{self, Request};
 use crate::command::{
-    Answer, CommandError, CommandKind, CommandResult, Outcome, Payload, Requested, TextOutcome, TextTarget,
+    Answer, ChannelLifetime, CommandError, CommandKind, CommandResult, Outcome, Payload, Requested, TextOutcome,
+    TextTarget,
 };
 use crate::config::{BotConfig, ConfigError, VoiceReceive};
 use crate::connect::{ConnectError, Connector, TcpTlsConnector};
@@ -341,7 +342,8 @@ impl Bot {
 
     // ---- channel commands -----------------------------------------------------------------------------------
 
-    /// Creates the channel `name` below `parent`; `temporary` channels disappear when they are empty.
+    /// Creates the channel `name` below `parent`; a [`ChannelLifetime::Temporary`] channel disappears
+    /// when it is empty.
     ///
     /// `Applied` carries the new channel as the state holds it after the command. A temporary channel moves its
     /// creator in. A name the server refuses (invalid, or taken by a sibling) is `Denied(ChannelName)`. Two
@@ -350,12 +352,12 @@ impl Bot {
         &self,
         parent: ChannelId,
         name: String,
-        temporary: bool,
+        lifetime: ChannelLifetime,
     ) -> CommandResult<Arc<Channel>> {
         self.channel_command(CommandKind::CreateChannel {
             parent,
             name,
-            temporary,
+            temporary: lifetime.is_temporary(),
         })
         .await
     }
@@ -666,10 +668,7 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = Result<Transport, ConnectError>> + Send + 'a>> {
             Box::pin(async move {
                 let (_, stream) = self.0.connect();
-                Ok(Transport {
-                    stream: Box::new(stream),
-                    udp_peer: None,
-                })
+                Ok(Transport::new(Box::new(stream)))
             })
         }
     }

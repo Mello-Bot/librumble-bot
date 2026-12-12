@@ -110,7 +110,7 @@ impl Live {
         let span = info_span!("connection", seq = connection.get());
         let mut tasks = JoinSet::new();
         let reader_inbound = inbound_tx.clone();
-        let floor = config.limits.frame_limit;
+        let floor = config.limits.frame_limit();
         let crypt = Arc::new(CryptCounters::default());
         let pings = PingSource::new(Arc::clone(&crypt), Arc::clone(&stats));
         let (voice, voice_task) = voice::start(
@@ -287,13 +287,14 @@ impl Actor {
         let flow = match event {
             LiveEvent::Request(request) => self.live_request(&mut live, request),
             LiveEvent::Inbound(Some(item)) => self.handle_inbound(&mut live, item),
-            LiveEvent::Inbound(None) => Flow::Teardown(DisconnectReason::Protocol(
-                "the connection tasks ended without a report".to_owned(),
-            )),
+            LiveEvent::Inbound(None) => {
+                warn!("the connection tasks ended without a report");
+                Flow::Teardown(DisconnectReason::Internal)
+            }
             LiveEvent::Keepalive(tick) => self.keepalive_event(&mut live, tick),
             LiveEvent::Task(Err(error)) if error.is_panic() => {
                 warn!(%error, "a connection task panicked");
-                Flow::Teardown(DisconnectReason::Protocol("a connection task panicked".to_owned()))
+                Flow::Teardown(DisconnectReason::Internal)
             }
             // The limiter's wake-up only needs the dispatch that follows every event.
             LiveEvent::Task(_) | LiveEvent::LimiterDue => Flow::Continue,
@@ -420,7 +421,7 @@ impl Actor {
         let mut count = 0_usize;
         while let Some(current) = item.take() {
             match current {
-                Inbound::Message { mut message, permit } => {
+                Inbound::Message { message, permit } => {
                     // The bytes go back to the budget once the actor has taken the message.
                     drop(permit);
                     count += 1;
@@ -430,10 +431,6 @@ impl Actor {
                     }
                     forward_to_voice(live, &message, &self.stats);
                     let applied = self.state.apply(&message);
-                    // A `CryptSetup` carries key material: the voice task has its own copy, and this one is wiped.
-                    if let Message::CryptSetup(setup) = &mut *message {
-                        setup.zeroize();
-                    }
                     match applied {
                         Ok(changes) => {
                             self.keep_blobs(&changes);
@@ -443,7 +440,7 @@ impl Actor {
                             events.extend(changes.into_iter().filter_map(event_of));
                         }
                         Err(state_error) => {
-                            error = Some(DisconnectReason::Protocol(state_error.to_string()));
+                            error = Some(DisconnectReason::Protocol(state_error.protocol_error()));
                             break;
                         }
                     }
@@ -552,13 +549,23 @@ impl Actor {
         }
         self.state.clear();
         info!(connection = connection.get(), ?reason, ?uptime, "disconnected");
+        let limit_refusal = matches!(&reason, DisconnectReason::Protocol(error) if error.is_limit_refusal());
         self.publish(Some(connection), vec![Event::Disconnected { connection, reason }]);
         if self.stopping || !self.config.reconnect.enabled {
             self.phase = Phase::Stopped;
             return;
         }
-        let delay = self.backoff.next_delay();
-        self.wait(delay);
+        // A cap hit after the sync is as deterministic as one hit during the handshake: the policy for rejections
+        // applies.
+        let delay = if limit_refusal {
+            super::reject_delay(&self.config.reconnect, &mut self.backoff)
+        } else {
+            Some(self.backoff.next_delay())
+        };
+        match delay {
+            Some(delay) => self.wait(delay),
+            None => self.phase = Phase::Stopped,
+        }
     }
 
     /// Asks the writer to flush and close the stream (`close_notify` on TLS) and waits for it, for at most
@@ -659,8 +666,8 @@ fn reader_reason(end: ReaderEnd) -> DisconnectReason {
     match end {
         ReaderEnd::Closed => DisconnectReason::ServerClosed,
         ReaderEnd::Io(error) => DisconnectReason::Io(error),
-        ReaderEnd::Protocol(text) => DisconnectReason::Protocol(text),
-        ReaderEnd::Detached => DisconnectReason::Protocol("the reader lost the actor".to_owned()),
+        ReaderEnd::Protocol(error) => DisconnectReason::Protocol(error),
+        ReaderEnd::Detached => DisconnectReason::Internal,
     }
 }
 
@@ -669,8 +676,7 @@ fn writer_reason(end: WriterEnd) -> DisconnectReason {
         // The writer only closes on the actor's request, which is a shutdown.
         WriterEnd::Closed => DisconnectReason::Shutdown,
         WriterEnd::Io(error) => DisconnectReason::Io(error),
-        WriterEnd::Protocol(text) => DisconnectReason::Protocol(text),
-        WriterEnd::Detached => DisconnectReason::Protocol("the writer lost the actor".to_owned()),
+        WriterEnd::Internal | WriterEnd::Detached => DisconnectReason::Internal,
     }
 }
 
@@ -680,6 +686,7 @@ mod tests {
     use std::pin::Pin;
     use std::time::Duration;
 
+    use mumble_client::message::SecretCryptSetup;
     use mumble_client::mumble_proto::tcp::CryptSetup;
     use tokio::sync::watch;
 
@@ -689,7 +696,28 @@ mod tests {
     use crate::command::CommandKind;
     use crate::config::{BotConfig, ServerAddress};
     use crate::connect::{ConnectError, Connector, Transport};
+    use crate::error::ProtocolError;
     use crate::state::ServerState;
+
+    #[test]
+    fn a_lost_task_is_a_defect_of_the_bot_not_of_the_server() {
+        assert!(matches!(reader_reason(ReaderEnd::Detached), DisconnectReason::Internal));
+        assert!(matches!(writer_reason(WriterEnd::Detached), DisconnectReason::Internal));
+        assert!(matches!(writer_reason(WriterEnd::Internal), DisconnectReason::Internal));
+    }
+
+    #[test]
+    fn what_the_server_sent_is_a_protocol_error_and_a_transport_error_is_io() {
+        let broken = ProtocolError::FrameTooLarge { length: 9 };
+        assert!(matches!(
+            reader_reason(ReaderEnd::Protocol(broken)),
+            DisconnectReason::Protocol(ProtocolError::FrameTooLarge { length: 9 })
+        ));
+        assert!(matches!(
+            reader_reason(ReaderEnd::Io(Arc::new(std::io::Error::other("reset")))),
+            DisconnectReason::Io(_)
+        ));
+    }
 
     struct NeverConnects;
 
@@ -734,11 +762,11 @@ mod tests {
         let (_inbound_tx, inbound) = mpsc::channel(1);
         live.inbound = inbound;
         // The voice task is built but never run, so it never acknowledges the close.
-        let setup = CryptSetup {
+        let setup = SecretCryptSetup::from(CryptSetup {
             key: Some(vec![1; 16]),
             client_nonce: Some(vec![2; 16]),
             server_nonce: Some(vec![3; 16]),
-        };
+        });
         let (lane, _lane_rx) = mpsc::channel(4);
         let (voice, _stuck) = voice::start(
             crate::config::AudioChannels::Mono,
@@ -1051,11 +1079,14 @@ mod tests {
         );
         forward_to_voice(
             &live,
-            &Message::CryptSetup(CryptSetup {
-                key: Some(vec![1; 16]),
-                client_nonce: Some(vec![2; 16]),
-                server_nonce: Some(vec![3; 16]),
-            }),
+            &Message::CryptSetup(
+                CryptSetup {
+                    key: Some(vec![1; 16]),
+                    client_nonce: Some(vec![2; 16]),
+                    server_nonce: Some(vec![3; 16]),
+                }
+                .into(),
+            ),
             &actor.stats,
         );
         let mut kinds = Vec::new();

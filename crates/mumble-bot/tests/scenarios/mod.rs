@@ -282,11 +282,7 @@ impl Backend for FakeBackend {
     async fn raw_text(&self, to: SessionId, message: &[u8]) {
         use mumble_client::handshake::{ClientInfo, Credentials};
         let (_, stream) = self.server.connect();
-        let credentials = Credentials {
-            username: "raw-sender".to_owned(),
-            password: None,
-            tokens: Vec::new(),
-        };
+        let credentials = Credentials::new("raw-sender");
         let (connection, _) = Connection::from_stream(stream, &ClientInfo::default(), &credentials)
             .await
             .expect("handshake of the raw connection");
@@ -301,11 +297,7 @@ impl Backend for FakeBackend {
     async fn raw_connection(&self, name: &str) -> Connection<BoxStream> {
         use mumble_client::handshake::{ClientInfo, Credentials};
         let (_, stream) = self.server.connect();
-        let credentials = Credentials {
-            username: name.to_owned(),
-            password: None,
-            tokens: Vec::new(),
-        };
+        let credentials = Credentials::new(name);
         let stream: BoxStream = Box::new(stream);
         let (connection, _) = Connection::from_stream(stream, &ClientInfo::default(), &credentials)
             .await

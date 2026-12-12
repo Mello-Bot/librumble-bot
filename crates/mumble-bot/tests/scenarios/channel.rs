@@ -1,6 +1,6 @@
 //! Scenarios of the channel commands: each runs on any [`Backend`].
 
-use mumble_bot::command::{DenialKind, NoEffectReason, Outcome};
+use mumble_bot::command::{ChannelLifetime, DenialKind, NoEffectReason, Outcome};
 use mumble_bot::ids::{ChannelId, Permissions};
 
 use super::{Backend, Role, TestBot, unique};
@@ -10,7 +10,7 @@ use crate::support::settle;
 async fn scratch<B: Backend>(backend: &B, admin: &TestBot, prefix: &str) -> ChannelId {
     let channel = admin
         .bot
-        .create_channel(backend.lobby(), unique(prefix), false)
+        .create_channel(backend.lobby(), unique(prefix), ChannelLifetime::Permanent)
         .await
         .unwrap()
         .applied()
@@ -41,7 +41,7 @@ pub(crate) async fn create_channel_applied<B: Backend>(backend: &B) {
     let name = unique("made");
     let channel = admin
         .bot
-        .create_channel(backend.lobby(), name.clone(), false)
+        .create_channel(backend.lobby(), name.clone(), ChannelLifetime::Permanent)
         .await
         .unwrap()
         .applied()
@@ -67,7 +67,7 @@ pub(crate) async fn create_channel_denied_without_permission<B: Backend>(backend
     let before = guest.bot.state().channels().count();
     let outcome = guest
         .bot
-        .create_channel(backend.lobby(), unique("denied"), false)
+        .create_channel(backend.lobby(), unique("denied"), ChannelLifetime::Permanent)
         .await
         .unwrap();
     expect_permission_denied(outcome, Permissions::MAKE_CHANNEL);
@@ -81,14 +81,14 @@ pub(crate) async fn create_channel_with_a_taken_name_is_denied<B: Backend>(backe
     let name = unique("twin");
     let first = admin
         .bot
-        .create_channel(backend.lobby(), name.clone(), false)
+        .create_channel(backend.lobby(), name.clone(), ChannelLifetime::Permanent)
         .await
         .unwrap()
         .applied()
         .unwrap();
     let second = admin
         .bot
-        .create_channel(backend.lobby(), name.clone(), false)
+        .create_channel(backend.lobby(), name.clone(), ChannelLifetime::Permanent)
         .await
         .unwrap();
     let Outcome::Denied(denial) = second else {
@@ -112,7 +112,7 @@ pub(crate) async fn temporary_channel_create_moves_the_creator_in<B: Backend>(ba
     let admin = backend.bot(Role::Privileged).await;
     let channel = admin
         .bot
-        .create_channel(backend.lobby(), unique("temp"), true)
+        .create_channel(backend.lobby(), unique("temp"), ChannelLifetime::Temporary)
         .await
         .unwrap()
         .applied()
@@ -151,7 +151,7 @@ pub(crate) async fn channel_ids_follow_the_highest_stored_id<B: Backend>(backend
     assert_eq!(fourth, third, "the highest id is free again");
     let temporary = admin
         .bot
-        .create_channel(backend.lobby(), unique("idst"), true)
+        .create_channel(backend.lobby(), unique("idst"), ChannelLifetime::Temporary)
         .await
         .unwrap()
         .applied()
@@ -301,7 +301,7 @@ pub(crate) async fn remove_channel_cascades_and_moves_users<B: Backend>(backend:
     let parent = scratch(backend, &admin, "outer").await;
     let child = admin
         .bot
-        .create_channel(parent, unique("inner"), false)
+        .create_channel(parent, unique("inner"), ChannelLifetime::Permanent)
         .await
         .unwrap()
         .applied()

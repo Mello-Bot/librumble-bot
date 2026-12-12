@@ -15,8 +15,9 @@ use mumble_client::mumble_proto::tcp::{ChannelRemove, ChannelState, ServerConfig
 use thiserror::Error;
 use tracing::{debug, warn};
 
-use super::{BlobField, Channel, ConnectionInfo, ServerState, ServerTextLimits, ServerVersion, User};
+use super::{BlobField, Channel, ConnectionInfo, ServerState, ServerVersion, TextLimits, User};
 use crate::config::ResourceLimits;
+use crate::error::ProtocolError;
 use crate::event::{ChannelChanges, ChannelField, IncomingText, UserChanges, UserField};
 use crate::ids::{BlobHash, ChannelId, ConnectionSeq, Permissions, SessionId};
 use crate::redact::{Len, opt_len};
@@ -65,6 +66,16 @@ pub(crate) enum StateError {
         /// The cap.
         limit: usize,
     },
+}
+
+impl StateError {
+    /// The error as the public API reports it.
+    pub(crate) fn protocol_error(&self) -> ProtocolError {
+        match *self {
+            Self::TooManyUsers { limit } => ProtocolError::TooManyUsers { limit },
+            Self::TooManyChannels { limit } => ProtocolError::TooManyChannels { limit },
+        }
+    }
 }
 
 /// Why the bot's own session was removed.
@@ -230,7 +241,7 @@ impl StateMut {
                 .and_then(|bits| u32::try_from(bits).ok())
                 .map(Permissions::from_bits),
             server_version: outcome.server_version.as_ref().and_then(ServerVersion::from_proto),
-            text_limits: ServerTextLimits::CLIENT_DEFAULT,
+            text_limits: TextLimits::CLIENT_DEFAULT,
             max_users: None,
             recording_allowed: None,
             server_certificate: None,
@@ -795,13 +806,11 @@ mod tests {
     }
 
     fn connected() -> StateMut {
-        let outcome = HandshakeOutcome {
-            session: 7,
-            max_bandwidth: Some(72_000),
-            welcome_text: Some("hello".into()),
-            permissions: Some(0x1f),
-            ..HandshakeOutcome::default()
-        };
+        let mut outcome = HandshakeOutcome::default();
+        outcome.session = 7;
+        outcome.max_bandwidth = Some(72_000);
+        outcome.welcome_text = Some("hello".into());
+        outcome.permissions = Some(0x1f);
         StateMut::from_handshake(&outcome, ConnectionSeq::new(1), limits()).unwrap()
     }
 
@@ -1753,27 +1762,25 @@ mod tests {
 
     #[test]
     fn initial_state_from_handshake_emits_no_events() {
-        let outcome = HandshakeOutcome {
-            session: 7,
-            max_bandwidth: Some(72_000),
-            welcome_text: Some("welcome".into()),
-            permissions: Some(0x1f),
-            server_version: Some(Version {
-                version_v2: Some(mumble_client::handshake::pack_version_v2(1, 5, 735)),
-                release: Some("Mumble".into()),
-                ..Version::default()
-            }),
-            channel_states: vec![channel_msg(0, None), channel_msg(1, Some(0))],
-            user_states: vec![
-                UserState {
-                    name: Some("bot".into()),
-                    channel_id: Some(1),
-                    ..user_msg(7)
-                },
-                user_msg(8),
-            ],
-            ..HandshakeOutcome::default()
-        };
+        let mut outcome = HandshakeOutcome::default();
+        outcome.session = 7;
+        outcome.max_bandwidth = Some(72_000);
+        outcome.welcome_text = Some("welcome".into());
+        outcome.permissions = Some(0x1f);
+        outcome.server_version = Some(Version {
+            version_v2: Some(mumble_client::handshake::pack_version_v2(1, 5, 735)),
+            release: Some("Mumble".into()),
+            ..Version::default()
+        });
+        outcome.channel_states = vec![channel_msg(0, None), channel_msg(1, Some(0))];
+        outcome.user_states = vec![
+            UserState {
+                name: Some("bot".into()),
+                channel_id: Some(1),
+                ..user_msg(7)
+            },
+            user_msg(8),
+        ];
         let state = StateMut::from_handshake(&outcome, ConnectionSeq::new(3), limits()).unwrap();
         let snapshot = state.snapshot(42);
         assert_eq!(snapshot.seq(), 42);
@@ -1787,7 +1794,7 @@ mod tests {
         assert_eq!(info.own_session, SessionId(7));
         assert_eq!(info.welcome_text.as_deref(), Some("welcome"));
         assert_eq!(info.root_permissions, Some(Permissions::from_bits(0x1f)));
-        assert_eq!(info.text_limits, ServerTextLimits::CLIENT_DEFAULT);
+        assert_eq!(info.text_limits, TextLimits::CLIENT_DEFAULT);
         let version = info.server_version.as_ref().unwrap();
         assert_eq!((version.major, version.minor, version.patch), (1, 5, 735));
         assert_eq!(version.release.as_deref(), Some("Mumble"));
@@ -1795,10 +1802,8 @@ mod tests {
 
     #[test]
     fn handshake_beyond_the_user_cap_fails() {
-        let outcome = HandshakeOutcome {
-            user_states: vec![user_msg(1), user_msg(2), user_msg(3)],
-            ..HandshakeOutcome::default()
-        };
+        let mut outcome = HandshakeOutcome::default();
+        outcome.user_states = vec![user_msg(1), user_msg(2), user_msg(3)];
         let result = StateMut::from_handshake(
             &outcome,
             ConnectionSeq::new(1),

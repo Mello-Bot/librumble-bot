@@ -10,6 +10,7 @@ use tokio::sync::broadcast;
 
 use crate::command::Denial;
 use crate::connect::ConnectError;
+use crate::error::ProtocolError;
 use crate::ids::{ChannelId, ConnectionSeq, SessionId};
 use crate::redact::opt_len;
 use crate::state::{Channel, ConnectionInfo, ServerState, User};
@@ -49,7 +50,7 @@ pub enum UserField {
 
 impl UserField {
     /// Every field, in declaration order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: &'static [Self] = &[
         Self::Name,
         Self::RegisteredId,
         Self::CertHash,
@@ -87,7 +88,10 @@ impl UserChanges {
 
     /// The changed fields, in declaration order.
     pub fn iter(self) -> impl Iterator<Item = UserField> {
-        UserField::ALL.into_iter().filter(move |field| self.contains(*field))
+        UserField::ALL
+            .iter()
+            .copied()
+            .filter(move |field| self.contains(*field))
     }
 
     pub(crate) fn insert(&mut self, field: UserField) {
@@ -128,7 +132,7 @@ pub enum ChannelField {
 
 impl ChannelField {
     /// Every field, in declaration order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: &'static [Self] = &[
         Self::Parent,
         Self::Name,
         Self::Description,
@@ -162,7 +166,10 @@ impl ChannelChanges {
 
     /// The changed fields, in declaration order.
     pub fn iter(self) -> impl Iterator<Item = ChannelField> {
-        ChannelField::ALL.into_iter().filter(move |field| self.contains(*field))
+        ChannelField::ALL
+            .iter()
+            .copied()
+            .filter(move |field| self.contains(*field))
     }
 
     pub(crate) fn insert(&mut self, field: ChannelField) {
@@ -224,8 +231,12 @@ pub enum DisconnectReason {
     },
     /// A transport error.
     Io(Arc<io::Error>),
-    /// The server sent a frame or a message the bot cannot accept; the text names the problem.
-    Protocol(String),
+    /// The server sent traffic the bot cannot accept: a frame over the limit, a message that does not decode, a state
+    /// over a cap.
+    Protocol(ProtocolError),
+    /// A task of the bot failed (a panic, a lost channel, an outgoing message the bot should not have built): a defect
+    /// of the bot, not of the server.
+    Internal,
     /// The server stopped answering the keep-alive pings.
     LivenessTimeout,
     /// The server's replies could not be matched to the commands (it does not answer pings in order).
@@ -341,7 +352,8 @@ impl fmt::Debug for DisconnectReason {
                 .field("ban", ban)
                 .finish(),
             Self::Io(error) => f.debug_tuple("Io").field(error).finish(),
-            Self::Protocol(text) => f.debug_tuple("Protocol").field(text).finish(),
+            Self::Protocol(error) => f.debug_tuple("Protocol").field(error).finish(),
+            Self::Internal => f.write_str("Internal"),
             Self::LivenessTimeout => f.write_str("LivenessTimeout"),
             Self::CorrelationLost => f.write_str("CorrelationLost"),
             Self::Shutdown => f.write_str("Shutdown"),
@@ -478,5 +490,79 @@ impl Events {
             }
             Err(broadcast::error::RecvError::Closed) => Err(EventsError::Closed),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The position of each user field, written as an exhaustive `match` so that a new variant fails to compile here.
+    const fn user_position(field: UserField) -> usize {
+        match field {
+            UserField::Name => 0,
+            UserField::RegisteredId => 1,
+            UserField::CertHash => 2,
+            UserField::Channel => 3,
+            UserField::Mute => 4,
+            UserField::Deaf => 5,
+            UserField::Suppress => 6,
+            UserField::SelfMute => 7,
+            UserField::SelfDeaf => 8,
+            UserField::PrioritySpeaker => 9,
+            UserField::Recording => 10,
+            UserField::Comment => 11,
+            UserField::Texture => 12,
+        }
+    }
+
+    const USER_FIELD_COUNT: usize = 13;
+
+    const fn channel_position(field: ChannelField) -> usize {
+        match field {
+            ChannelField::Parent => 0,
+            ChannelField::Name => 1,
+            ChannelField::Description => 2,
+            ChannelField::Temporary => 3,
+            ChannelField::Position => 4,
+            ChannelField::MaxUsers => 5,
+            ChannelField::Links => 6,
+            ChannelField::IsEnterRestricted => 7,
+            ChannelField::CanEnter => 8,
+        }
+    }
+
+    const CHANNEL_FIELD_COUNT: usize = 9;
+
+    #[test]
+    fn all_lists_every_user_field_once_in_declaration_order() {
+        assert_eq!(UserField::ALL.len(), USER_FIELD_COUNT);
+        for (index, field) in UserField::ALL.iter().enumerate() {
+            assert_eq!(user_position(*field), index, "{field:?} is out of place");
+        }
+    }
+
+    #[test]
+    fn all_lists_every_channel_field_once_in_declaration_order() {
+        assert_eq!(ChannelField::ALL.len(), CHANNEL_FIELD_COUNT);
+        for (index, field) in ChannelField::ALL.iter().enumerate() {
+            assert_eq!(channel_position(*field), index, "{field:?} is out of place");
+        }
+    }
+
+    #[test]
+    fn changes_iterate_exactly_the_inserted_fields() {
+        let mut user = UserChanges::default();
+        user.insert(UserField::Mute);
+        user.insert(UserField::Texture);
+        assert_eq!(user.iter().collect::<Vec<_>>(), [UserField::Mute, UserField::Texture]);
+
+        let mut channel = ChannelChanges::default();
+        channel.insert(ChannelField::Name);
+        channel.insert(ChannelField::CanEnter);
+        assert_eq!(
+            channel.iter().collect::<Vec<_>>(),
+            [ChannelField::Name, ChannelField::CanEnter]
+        );
     }
 }

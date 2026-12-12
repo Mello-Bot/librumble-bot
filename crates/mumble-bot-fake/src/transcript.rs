@@ -419,10 +419,13 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(render_message(&ping, &Names::new()), "Ping");
-        let crypt = Message::CryptSetup(proto::CryptSetup {
-            key: Some(vec![9; 16]),
-            ..Default::default()
-        });
+        let crypt = Message::CryptSetup(
+            proto::CryptSetup {
+                key: Some(vec![9; 16]),
+                ..Default::default()
+            }
+            .into(),
+        );
         assert_eq!(render_message(&crypt, &Names::new()), "CryptSetup");
     }
 

@@ -12,7 +12,7 @@ use std::time::Duration;
 use rustls::pki_types::ServerName;
 use thiserror::Error;
 
-pub use mumble_client::tcp::FrameLimit;
+use mumble_client::tcp::FrameLimit;
 
 use crate::budget::ConnectionBudget;
 use crate::identity::Identity;
@@ -53,7 +53,20 @@ pub enum ConfigError {
     /// The server trust configuration is unusable.
     #[error("invalid server trust configuration: {0}")]
     Trust(#[from] TrustError),
+    /// `limits.frame_limit_bytes` is outside [`FRAME_LIMIT_MIN`]..=[`FRAME_LIMIT_MAX`].
+    #[error("limits.frame_limit_bytes must be between {FRAME_LIMIT_MIN} and {FRAME_LIMIT_MAX} bytes, not {bytes}")]
+    FrameLimit {
+        /// The value that was configured.
+        bytes: u32,
+    },
 }
+
+/// The smallest accepted [`ResourceLimits::frame_limit_bytes`]: the floor of the Mumble client library (64 KiB).
+pub const FRAME_LIMIT_MIN: u32 = FrameLimit::MIN.max_payload_len();
+
+/// The largest accepted [`ResourceLimits::frame_limit_bytes`]: the largest payload of the Mumble protocol (0x7fffff
+/// bytes), the size at which every frame a server can send fits.
+pub const FRAME_LIMIT_MAX: u32 = FrameLimit::PROTOCOL_MAX.max_payload_len();
 
 /// The host and port of a Mumble server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,11 +305,15 @@ impl Default for Timeouts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ResourceLimits {
-    /// The floor of the incoming frame limit, used until the server announces its text limits (default 2 MiB).
-    pub frame_limit: FrameLimit,
-    /// Users kept in the state cache (default 65 536).
+    /// The floor of the incoming frame limit in bytes, used until the server announces its text limits (default
+    /// 2 MiB). [`BotConfig::validate`] refuses a value outside [`FRAME_LIMIT_MIN`]..=[`FRAME_LIMIT_MAX`].
+    pub frame_limit_bytes: u32,
+    /// Users kept in the state cache (default 65 536). The handshake refuses a server that announces more distinct
+    /// users before its sync ([`ProtocolError::TooManyUsers`](crate::error::ProtocolError::TooManyUsers)).
     pub max_users: usize,
-    /// Channels kept in the state cache (default 65 536).
+    /// Channels kept in the state cache (default 65 536). The handshake refuses a server that announces more distinct
+    /// channels before its sync ([`ProtocolError::TooManyChannels`](crate::error::ProtocolError::TooManyChannels)); a
+    /// second `ChannelState` for a linked channel does not count again.
     pub max_channels: usize,
     /// Bytes of blobs kept in memory (default 8 MiB); 0 disables the in-memory cache.
     pub blob_cache_bytes: usize,
@@ -317,7 +334,8 @@ pub struct ResourceLimits {
     /// burst and at most all but one slot), so that blob requests cannot delay texts and the bot's own moves for
     /// longer than the answers of one window.
     pub max_in_flight: usize,
-    /// Bytes of incoming messages queued for the actor (default 16 MiB).
+    /// Bytes of incoming messages queued for the actor (default 16 MiB). It also bounds the estimated memory of the
+    /// state the server sends before its sync ([`ProtocolError::TooMuchState`](crate::error::ProtocolError::TooMuchState)).
     pub inbound_bytes: usize,
     /// Capacity of the queue of raw voice packets, and of the queue that carries tunnelled packets to the voice
     /// task, with [`VoiceReceive::Raw`] (default 256). A packet that finds a queue full is dropped and counted.
@@ -332,7 +350,7 @@ impl Default for ResourceLimits {
     fn default() -> Self {
         Self {
             // 2 MiB lies inside the accepted range, so the fallback is never taken.
-            frame_limit: FrameLimit::new(2 * 1024 * 1024).unwrap_or(FrameLimit::PROTOCOL_MAX),
+            frame_limit_bytes: 2 * 1024 * 1024,
             max_users: 65_536,
             max_channels: 65_536,
             blob_cache_bytes: 8 * 1024 * 1024,
@@ -607,7 +625,20 @@ impl RateLimitConfig {
 }
 
 impl ResourceLimits {
+    /// The floor of the incoming frame limit as the library's type.
+    ///
+    /// [`BotConfig::validate`] has accepted the value before a bot starts, so the fallback is never taken; it is the
+    /// largest limit, which cannot refuse a frame the protocol allows.
+    pub(crate) fn frame_limit(&self) -> FrameLimit {
+        FrameLimit::new(self.frame_limit_bytes).unwrap_or(FrameLimit::PROTOCOL_MAX)
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
+        if !(FRAME_LIMIT_MIN..=FRAME_LIMIT_MAX).contains(&self.frame_limit_bytes) {
+            return Err(ConfigError::FrameLimit {
+                bytes: self.frame_limit_bytes,
+            });
+        }
         let positive = [
             ("limits.max_users", self.max_users),
             ("limits.max_channels", self.max_channels),
@@ -676,7 +707,7 @@ mod tests {
         assert_eq!(config.timeouts.shutdown_drain, Duration::from_secs(2));
 
         let limits = &config.limits;
-        assert_eq!(limits.frame_limit.max_payload_len(), 2_097_152);
+        assert_eq!(limits.frame_limit_bytes, 2_097_152);
         assert_eq!((limits.max_users, limits.max_channels), (65_536, 65_536));
         assert_eq!(limits.blob_cache_bytes, 8 * 1024 * 1024);
         assert_eq!(limits.event_capacity, 1024);
@@ -860,6 +891,27 @@ mod tests {
             set(&mut config.limits);
             assert_eq!(config.validate(), Err(ConfigError::InvalidLimit(name)));
         }
+    }
+
+    #[test]
+    fn frame_limit_bytes_outside_the_range_is_a_config_error() {
+        for bytes in [0, FRAME_LIMIT_MIN - 1, FRAME_LIMIT_MAX + 1, u32::MAX] {
+            let mut config = valid();
+            config.limits.frame_limit_bytes = bytes;
+            assert_eq!(config.validate(), Err(ConfigError::FrameLimit { bytes }), "{bytes}");
+        }
+        for bytes in [FRAME_LIMIT_MIN, 2 * 1024 * 1024, FRAME_LIMIT_MAX] {
+            let mut config = valid();
+            config.limits.frame_limit_bytes = bytes;
+            assert_eq!(config.validate(), Ok(()), "{bytes}");
+            assert_eq!(config.limits.frame_limit().max_payload_len(), bytes);
+        }
+    }
+
+    #[test]
+    fn the_frame_limit_bounds_follow_the_library() {
+        assert_eq!(FRAME_LIMIT_MIN, 64 * 1024);
+        assert_eq!(FRAME_LIMIT_MAX, mumble_client::tcp::PROTOCOL_MAX_PAYLOAD_LEN);
     }
 
     #[test]

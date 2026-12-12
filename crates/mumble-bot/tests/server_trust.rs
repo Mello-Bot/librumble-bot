@@ -15,7 +15,7 @@ use std::time::Duration;
 use mumble_bot::bot::{Bot, ConnectionStatus};
 use mumble_bot::budget::ConnectionBudget;
 use mumble_bot::config::{BotConfig, ConfigError, ServerAddress};
-use mumble_bot::connect::{CheckedTransport, ConnectError, Connector, TcpTlsConnector, Transport};
+use mumble_bot::connect::{ConnectError, Connector, TcpTlsConnector, Transport};
 use mumble_bot::event::{Event, Events, EventsError};
 use mumble_bot::trust::{
     CertificateOutcome, CertificatePin, FirstUse, ServerCertificate, ServerTrust, TrustBasis, TrustError,
@@ -447,17 +447,18 @@ async fn an_unusable_trust_fails_closed_instead_of_accepting_everything() {
 }
 
 #[tokio::test]
-async fn connect_and_connect_checked_run_the_same_checks_and_the_same_memory() {
+async fn connect_runs_the_trust_checks_reports_the_certificate_and_remembers_the_pin() {
     let front = Front::start(SELF_SIGNED, SELF_SIGNED_KEY).await;
     let connector = TcpTlsConnector::new(None, Duration::from_secs(5))
         .with_trust(ServerTrust::new())
         .unwrap();
     let budget = ConnectionBudget::unlimited();
-    // First use through `connect` (no report) remembers the pin ...
-    connector.connect(&front.address, &budget).await.unwrap();
-    // ... so `connect_checked` refuses another certificate.
+    // First use remembers the pin and reports it ...
+    let first = connector.connect(&front.address, &budget).await.unwrap();
+    assert_eq!(first.certificate, Some(report(SELF_SIGNED, TrustBasis::FirstUse)));
+    // ... so another certificate is refused.
     front.serve(LEAF, LEAF_KEY);
-    let error = connector.connect_checked(&front.address, &budget).await.unwrap_err();
+    let error = connector.connect(&front.address, &budget).await.unwrap_err();
     assert_eq!(untrusted(&error).1, UntrustedReason::Changed);
     // A clone shares the memory.
     let error = connector.clone().connect(&front.address, &budget).await.unwrap_err();
@@ -466,7 +467,7 @@ async fn connect_and_connect_checked_run_the_same_checks_and_the_same_memory() {
     let other = TcpTlsConnector::new(None, Duration::from_secs(5))
         .with_trust(ServerTrust::new())
         .unwrap();
-    let accepted = other.connect_checked(&front.address, &budget).await.unwrap();
+    let accepted = other.connect(&front.address, &budget).await.unwrap();
     assert_eq!(accepted.certificate, Some(report(LEAF, TrustBasis::FirstUse)));
 }
 
@@ -482,19 +483,56 @@ impl Connector for Reporting {
         server: &'a ServerAddress,
         budget: &'a ConnectionBudget,
     ) -> Pin<Box<dyn Future<Output = Result<Transport, ConnectError>> + Send + 'a>> {
-        self.inner.connect(server, budget)
+        Box::pin(async move {
+            let transport = self.inner.connect(server, budget).await?;
+            Ok(transport.with_certificate(self.certificate.clone()))
+        })
     }
+}
 
-    fn connect_checked<'a>(
+/// A connector that wraps the production one and implements `connect` only, as a wrapper written against the API can.
+struct Wrapping(TcpTlsConnector);
+
+impl Connector for Wrapping {
+    fn connect<'a>(
         &'a self,
         server: &'a ServerAddress,
         budget: &'a ConnectionBudget,
-    ) -> Pin<Box<dyn Future<Output = Result<CheckedTransport, ConnectError>> + Send + 'a>> {
-        Box::pin(async move {
-            let transport = self.inner.connect(server, budget).await?;
-            Ok(CheckedTransport::new(transport).with_certificate(self.certificate.clone()))
-        })
+    ) -> Pin<Box<dyn Future<Output = Result<Transport, ConnectError>> + Send + 'a>> {
+        self.0.connect(server, budget)
     }
+}
+
+#[tokio::test]
+async fn a_wrapping_connector_forwards_the_certificate() {
+    let front = Front::start(SELF_SIGNED, SELF_SIGNED_KEY).await;
+    let inner = TcpTlsConnector::new(None, Duration::from_secs(5))
+        .with_trust(ServerTrust::new())
+        .unwrap();
+    let (bot, _events) = Bot::connect_with(front.config(), Arc::new(Wrapping(inner)))
+        .await
+        .unwrap();
+    // The report of the inner connector reaches the bot through the wrapper, which knows nothing about it.
+    assert_eq!(reported(&bot), Some(report(SELF_SIGNED, TrustBasis::FirstUse)));
+    assert_eq!(
+        outcome(&bot).map(|outcome| outcome.verdict),
+        Some(Verdict::Accepted(TrustBasis::FirstUse))
+    );
+    bot.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_wrapping_connector_forwards_the_refusal_and_the_remembered_pin() {
+    let front = Front::start(SELF_SIGNED, SELF_SIGNED_KEY).await;
+    let inner = TcpTlsConnector::new(None, Duration::from_secs(5))
+        .with_trust(ServerTrust::new())
+        .unwrap();
+    let wrapper = Wrapping(inner);
+    let budget = ConnectionBudget::unlimited();
+    wrapper.connect(&front.address, &budget).await.unwrap();
+    front.serve(LEAF, LEAF_KEY);
+    let error = wrapper.connect(&front.address, &budget).await.unwrap_err();
+    assert_eq!(untrusted(&error).1, UntrustedReason::Changed);
 }
 
 #[tokio::test]

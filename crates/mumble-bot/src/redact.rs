@@ -31,7 +31,7 @@ mod tests {
     use crate::command::{CommandKind, Payload, Recipient, Wire};
     use crate::event::{DisconnectReason, Event, IncomingText};
     use crate::ids::{BlobHash, ChannelId, ConnectionSeq, SessionId};
-    use crate::state::{BlobField, Change, ConnectionInfo, Kicked, ServerTextLimits, User};
+    use crate::state::{BlobField, Change, ConnectionInfo, Kicked, TextLimits, User};
 
     const SECRET: &str = "the-secret-user-content";
 
@@ -201,7 +201,7 @@ mod tests {
             max_bandwidth: None,
             root_permissions: None,
             server_version: None,
-            text_limits: ServerTextLimits::CLIENT_DEFAULT,
+            text_limits: TextLimits::CLIENT_DEFAULT,
             max_users: None,
             recording_allowed: None,
             server_certificate: None,

@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use zeroize::Zeroize;
 
 use super::inbound::Inbound;
-use crate::command::Wire;
+use crate::command::{LimitRejection, Wire};
 use crate::stats::PingSource;
 
 /// A job on the control lane. Only the actor sends to this lane.
@@ -42,8 +42,9 @@ pub(crate) enum WriterEnd {
     Closed,
     /// A transport error.
     Io(Arc<std::io::Error>),
-    /// The message could not be encoded or sent for another reason.
-    Protocol(String),
+    /// The bot built an outgoing message the library refused for a reason other than the transport: a defect of the
+    /// bot. [`LimitRejection`] refuses an oversize command before it is queued, so the case is unreachable.
+    Internal,
     /// The actor dropped its end of the control lane.
     Detached,
 }
@@ -52,7 +53,7 @@ impl From<MessageError> for WriterEnd {
     fn from(error: MessageError) -> Self {
         match error {
             MessageError::Framing(FramingError::Io(error)) => Self::Io(Arc::new(error)),
-            other => Self::Protocol(other.to_string()),
+            _ => Self::Internal,
         }
     }
 }
@@ -116,8 +117,12 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                     WriterJob::Command { message, barrier } => {
                         let report = match send_wire(writer, &message).await {
                             Ok(()) => Inbound::Written { id: barrier },
-                            Err(SendError::Rejected(error)) => Inbound::Rejected { id: barrier, error },
+                            Err(SendError::Rejected(error)) => Inbound::Rejected {
+                                id: barrier,
+                                error: LimitRejection::from_library(error),
+                            },
                             Err(SendError::Failed(error)) => return error.into(),
+                            Err(_) => return WriterEnd::Internal,
                         };
                         if inbound.send(report).await.is_err() {
                             return WriterEnd::Detached;
@@ -179,7 +184,7 @@ fn send_failure(error: SendError) -> WriterEnd {
     match error {
         SendError::Failed(error) => error.into(),
         // A ping is never refused by a limit; keep the match total without a panic.
-        SendError::Rejected(error) => WriterEnd::Protocol(error.to_string()),
+        _ => WriterEnd::Internal,
     }
 }
 
@@ -188,7 +193,6 @@ mod tests {
     use std::time::Duration;
 
     use mumble_bot_fake::FakeServer;
-    use mumble_client::limits::LimitExceeded;
     use mumble_client::message::Message;
     use mumble_client::mumble_proto::tcp::TextMessage;
     use mumble_client::tcp::FrameLimit;
@@ -313,7 +317,7 @@ mod tests {
             .unwrap();
         match rig.inbound.recv().await {
             Some(Inbound::Rejected { id: 9, error }) => {
-                assert!(matches!(error, LimitExceeded::TextTooLong { .. }), "{error:?}");
+                assert!(matches!(error, LimitRejection::TextTooLong { .. }), "{error:?}");
             }
             other => panic!("{other:?}"),
         }
@@ -417,7 +421,7 @@ mod tests {
             .received_messages(rig.conn)
             .into_iter()
             .filter_map(|message| match message {
-                Message::CryptSetup(setup) => Some(setup),
+                Message::CryptSetup(setup) => Some(setup.as_proto().clone()),
                 _ => None,
             })
             .collect();

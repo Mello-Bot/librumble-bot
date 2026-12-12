@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use mumble_client::message::Message;
 use mumble_client::mumble_proto::tcp as proto;
-use mumble_client::tcp::{self, Frame, FramingError};
+use mumble_client::tcp::{self, Frame};
 use tokio::io::{AsyncRead, AsyncWriteExt, DuplexStream, WriteHalf};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep_until};
@@ -98,16 +98,14 @@ fn frame_channel(capacity: Option<usize>) -> (FrameSender, FrameReceiver) {
 
 async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, frames: FrameSender) {
     loop {
-        match tcp::read_frame(&mut reader).await {
-            Ok(frame) => {
-                if !frames.send(Inbound::Frame(frame)).await {
-                    return;
-                }
-            }
-            Err(FramingError::Io(_) | FramingError::PayloadTooLarge(_)) => {
-                let _ = frames.send(Inbound::End).await;
+        // Any read failure, whatever its kind (the error enums are `#[non_exhaustive]`), ends the connection.
+        if let Ok(frame) = tcp::read_frame(&mut reader).await {
+            if !frames.send(Inbound::Frame(frame)).await {
                 return;
             }
+        } else {
+            let _ = frames.send(Inbound::End).await;
+            return;
         }
     }
 }

@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use mumble_client::connection::{ConnectionReader, Event};
 use mumble_client::message::{Message, MessageError};
-use mumble_client::tcp::{FrameLimit, FramingError, PROTOCOL_MAX_PAYLOAD_LEN};
+use mumble_client::tcp::{FrameLimit, PROTOCOL_MAX_PAYLOAD_LEN};
 use tokio::io::AsyncRead;
 use tokio::sync::mpsc;
 
 use super::inbound::{ByteBudget, Inbound, weight};
+use crate::error::ProtocolError;
 use crate::stats::StatsAtomics;
 
 /// Headroom above the largest image message, for the rest of the message.
@@ -22,16 +23,16 @@ pub(crate) enum ReaderEnd {
     /// A transport error.
     Io(Arc<std::io::Error>),
     /// A frame above the limit or a payload that cannot be decoded; the server is broken.
-    Protocol(String),
+    Protocol(ProtocolError),
     /// The actor dropped the inbound channel.
     Detached,
 }
 
 impl From<MessageError> for ReaderEnd {
     fn from(error: MessageError) -> Self {
-        match error {
-            MessageError::Framing(FramingError::Io(error)) => Self::Io(Arc::new(error)),
-            other => Self::Protocol(other.to_string()),
+        match ProtocolError::from_message(error) {
+            Ok(protocol) => Self::Protocol(protocol),
+            Err(error) => Self::Io(Arc::new(error)),
         }
     }
 }

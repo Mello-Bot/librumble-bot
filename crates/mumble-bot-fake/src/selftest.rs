@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use mumble_client::connection::{ClientType, Connection, ConnectionOptions, Event};
-use mumble_client::handshake::{ClientInfo, Credentials, HandshakeError, HandshakeOutcome};
+use mumble_client::handshake::{ClientInfo, Credentials, HandshakeError, HandshakeOutcome, RejectKind};
 use mumble_client::message::{self, Message};
 use mumble_client::mumble_proto::tcp as proto;
 use mumble_client::mumble_proto::tcp::reject::RejectType;
@@ -26,11 +26,7 @@ pub(crate) fn info() -> ClientInfo {
 }
 
 pub(crate) fn credentials(name: &str) -> Credentials {
-    Credentials {
-        username: name.into(),
-        password: None,
-        tokens: vec![],
-    }
+    Credentials::new(name)
 }
 
 pub(crate) async fn login_from(
@@ -122,9 +118,9 @@ async fn handshake_sends_the_burst_in_murmur_order() {
     let crypt = outcome.crypt_setup.unwrap();
     assert_eq!(
         [
-            crypt.key.unwrap().len(),
-            crypt.client_nonce.unwrap().len(),
-            crypt.server_nonce.unwrap().len()
+            crypt.key().unwrap().len(),
+            crypt.client_nonce().unwrap().len(),
+            crypt.server_nonce().unwrap().len()
         ],
         [16; 3]
     );
@@ -151,11 +147,9 @@ async fn hello_records_what_the_client_announced() {
     let server = FakeServer::new();
     let (id, stream) = server.connect();
     let options = ConnectionOptions::default().with_client_type(ClientType::Bot);
-    let creds = Credentials {
-        username: "  bot  ".into(),
-        password: Some("secret".into()),
-        tokens: vec!["t".into()],
-    };
+    let creds = Credentials::new("  bot  ")
+        .with_password("secret".to_owned())
+        .with_token("t".to_owned());
     let (mut client, _) = Connection::from_stream_with_options(stream, &info(), &creds, options)
         .await
         .unwrap();
@@ -187,13 +181,9 @@ async fn rejections_name_their_reason_and_close() {
         .build();
 
     let (_, result) = login_from(&server, crate::DEFAULT_ADDRESS, "alice").await;
-    assert!(matches!(result, Err(HandshakeError::Rejected(r)) if r.r#type == Some(RejectType::WrongServerPw as i32)));
+    assert!(matches!(result, Err(HandshakeError::Rejected(r)) if r.kind == RejectKind::WrongServerPassword));
 
-    let with_password = |name: &str| Credentials {
-        username: name.into(),
-        password: Some("pw".into()),
-        tokens: vec![],
-    };
+    let with_password = |name: &str| Credentials::new(name).with_password("pw".to_owned());
     let attempt = |name: &'static str, address: &'static str| {
         let server = server.clone();
         async move {
@@ -202,16 +192,16 @@ async fn rejections_name_their_reason_and_close() {
         }
     };
     let (_, empty) = attempt("   ", "a").await;
-    assert!(matches!(empty, Err(HandshakeError::Rejected(r)) if r.r#type == Some(RejectType::InvalidUsername as i32)));
+    assert!(matches!(empty, Err(HandshakeError::Rejected(r)) if r.kind == RejectKind::InvalidUsername));
     let (_, in_use) = attempt("taken", "a").await;
-    assert!(matches!(in_use, Err(HandshakeError::Rejected(r)) if r.r#type == Some(RejectType::UsernameInUse as i32)));
+    assert!(matches!(in_use, Err(HandshakeError::Rejected(r)) if r.kind == RejectKind::UsernameInUse));
 
     let (_, first) = attempt("bob", "a").await;
     let _first = first.unwrap();
     let (id, full) = attempt("dave", "a").await;
     match full {
         Err(HandshakeError::Rejected(r)) => {
-            assert_eq!(r.r#type, Some(RejectType::ServerFull as i32));
+            assert_eq!(r.kind, RejectKind::ServerFull);
             assert_eq!(r.reason.as_deref(), Some("Server is full (max 2 users)"));
         }
         other => panic!("expected a rejection, got {other:?}"),
@@ -227,7 +217,7 @@ async fn reject_next_spoils_exactly_one_handshake() {
     let (id, result) = login_from(&server, crate::DEFAULT_ADDRESS, "alice").await;
     match result {
         Err(HandshakeError::Rejected(r)) => {
-            assert_eq!(r.r#type, Some(RejectType::NoNewConnections as i32));
+            assert_eq!(r.kind, RejectKind::NoNewConnections);
             assert_eq!(r.reason.as_deref(), Some("read-only"));
         }
         other => panic!("expected a rejection, got {other:?}"),

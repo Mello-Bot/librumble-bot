@@ -20,10 +20,7 @@ mod testutil {
     /// Logs a client in and consumes the `ServerConfig` that follows `ServerSync`.
     pub(super) async fn login(server: &FakeServer, limit: FrameLimit) -> (ConnId, Connection<DuplexStream>) {
         let (id, stream) = server.connect();
-        let credentials = Credentials {
-            username: "alice".to_owned(),
-            ..Credentials::default()
-        };
+        let credentials = Credentials::new("alice");
         let (mut connection, _) = Connection::from_stream_with_options(
             stream,
             &ClientInfo::default(),

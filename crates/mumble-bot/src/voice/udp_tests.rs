@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mumble_client::message::SecretCryptSetup;
 use mumble_client::mumble_proto::tcp::CryptSetup;
 use mumble_client::mumble_proto::udp::{Audio, Ping};
 use mumble_client::udp::{self, UdpMessage};
@@ -37,12 +38,13 @@ pub(super) const SERVER_NONCE: [u8; 16] = [3; 16];
 /// Samples of one 20 ms mono frame.
 const FRAME: usize = 960;
 
-pub(super) fn crypt_setup() -> CryptSetup {
+pub(super) fn crypt_setup() -> SecretCryptSetup {
     CryptSetup {
         key: Some(KEY.to_vec()),
         client_nonce: Some(CLIENT_NONCE.to_vec()),
         server_nonce: Some(SERVER_NONCE.to_vec()),
     }
+    .into()
 }
 
 /// The server's end of the datagram pair: it decrypts with the nonces the other way round.
@@ -819,10 +821,10 @@ async fn crypt_counters_and_rtt_are_published_for_the_pings() {
 #[tokio::test(start_paused = true)]
 async fn a_decrypt_iv_resync_of_the_server_is_counted() {
     let rig = rig(false, 72_000);
-    let message = CryptSetup {
+    let message = SecretCryptSetup::from(CryptSetup {
         server_nonce: Some(vec![7; 16]),
         ..CryptSetup::default()
-    };
+    });
     rig.commands
         .send(VoiceCommand::CryptSetup(Box::new(message)))
         .await
@@ -985,6 +987,31 @@ async fn a_datagram_shorter_than_a_header_asks_for_no_resync() {
         }
     }
     assert_eq!(requests, [7], "one request, for the datagram that was rejected");
+    rig.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn oversize_datagrams_are_dropped_without_counting() {
+    let mut rig = rig(false, 72_000);
+    // A datagram one byte over the limit is dropped before decryption: it is no good datagram, so it postpones no
+    // resync, and no failure, so it asks for none either.
+    sleep_until(rig.start + Duration::from_secs(4)).await;
+    rig.server
+        .peer
+        .send(&vec![0xAB; mumble_client::voice_crypto::MAX_DATAGRAM_LEN + 1]);
+    rig.settle().await;
+    assert!(
+        rig.from_task.try_recv().is_err(),
+        "an oversize datagram asks for no resync"
+    );
+    // Had it counted as decrypted at 4 s, this rejected datagram at 8 s would be within 5 s of a good one.
+    sleep_until(rig.start + Duration::from_secs(8)).await;
+    rig.server.peer.send(&[0xAB; 24]);
+    rig.settle().await;
+    assert!(
+        rig.from_task.try_recv().is_ok(),
+        "the rejected datagram asks for a resync: nothing decrypted since the start"
+    );
     rig.shutdown().await;
 }
 

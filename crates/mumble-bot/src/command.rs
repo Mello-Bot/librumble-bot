@@ -9,7 +9,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use mumble_client::limits::{LimitExceeded, OutgoingMessage, ServerTextLimits};
+use mumble_client::limits::{LimitExceeded, OutgoingMessage};
 use mumble_client::message::Message;
 use mumble_client::mumble_proto::tcp::permission_denied::DenyType;
 use mumble_client::mumble_proto::tcp::{
@@ -19,12 +19,15 @@ use thiserror::Error;
 use tokio::sync::oneshot;
 
 use crate::ids::{ChannelId, Permissions, SessionId};
-use crate::state::{BlobField, Change, Channel, StateMut, User};
+use crate::state::{BlobField, Change, Channel, StateMut, TextLimits, User};
 
 /// The result of a command: `Ok` is the server's definite answer, `Err` is "no answer".
 pub type CommandResult<T> = Result<Outcome<T>, CommandError>;
 
 /// What the server did with a command.
+///
+/// The contract has exactly these three results: a fourth would be a breaking change on purpose, so a `match` on this
+/// enum stays exhaustive.
 #[must_use]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome<T> {
@@ -91,6 +94,9 @@ impl<T> Outcome<T> {
 ///
 /// A delivered text has no echo (the server does not send a message back to its sender), so delivery is never
 /// claimed.
+///
+/// The contract has exactly these three results: a fourth would be a breaking change on purpose, so a `match` on this
+/// enum stays exhaustive.
 #[must_use]
 #[derive(Debug, Clone, PartialEq)]
 pub enum TextOutcome {
@@ -103,8 +109,86 @@ pub enum TextOutcome {
     TargetGone,
 }
 
+/// A message over a limit the server announced; nothing was sent.
+///
+/// Lengths of text are UTF-16 units, as the server counts them; a texture is counted in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum LimitRejection {
+    /// The text is longer than the server's message length and carries no markup the server could shorten.
+    #[error("text message too long: {length} UTF-16 units, the server allows {limit}")]
+    TextTooLong {
+        /// Length of the text.
+        length: usize,
+        /// The limit the server announced.
+        limit: u32,
+    },
+    /// The text is longer than the server's length for messages with images: the server always refuses it.
+    #[error("message too long: {length} UTF-16 units, the server allows {limit} including images")]
+    MessageTooLong {
+        /// Length of the text.
+        length: usize,
+        /// The limit the server announced.
+        limit: u32,
+    },
+    /// A texture is larger than the server allows.
+    #[error("image too large: {length} bytes, the server allows {limit}")]
+    TextureTooLarge {
+        /// Size of the texture in bytes.
+        length: usize,
+        /// The limit the server announced, in bytes.
+        limit: u32,
+    },
+    /// The encoded message is larger than one frame of the protocol.
+    #[error("message too large for one frame: {length} bytes")]
+    FrameTooLarge {
+        /// Size of the encoded message in bytes.
+        length: usize,
+    },
+    /// A limit this version of the bot does not know; the library's description is logged at `debug`.
+    #[error("the message is over a limit of the server")]
+    Unknown,
+}
+
+impl LimitRejection {
+    /// Reads the library's refusal; a limit the library adds later becomes [`LimitRejection::Unknown`].
+    pub(crate) fn from_library(exceeded: LimitExceeded) -> Self {
+        match exceeded {
+            LimitExceeded::TextTooLong { length, limit } => Self::TextTooLong { length, limit },
+            LimitExceeded::MessageTooLong { length, limit } => Self::MessageTooLong { length, limit },
+            LimitExceeded::TextureTooLarge { length, limit } => Self::TextureTooLarge { length, limit },
+            LimitExceeded::FrameTooLarge { length } => Self::FrameTooLarge { length },
+            other => {
+                tracing::debug!(limit = %other, "a limit of the library that the bot does not know");
+                Self::Unknown
+            }
+        }
+    }
+}
+
+/// How long a channel created by [`Bot::create_channel`](crate::bot::Bot::create_channel) lives.
+///
+/// Exhaustive: the protocol has one boolean for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChannelLifetime {
+    /// The channel stays until it is removed.
+    Permanent,
+    /// The channel disappears when it is empty; the server moves its creator in.
+    Temporary,
+}
+
+impl ChannelLifetime {
+    /// The protocol's `temporary` flag.
+    pub(crate) const fn is_temporary(self) -> bool {
+        matches!(self, Self::Temporary)
+    }
+}
+
 /// A refusal reported by the server in a `PermissionDenied` message.
+///
+/// Built by the bot from the server's message; [`Denial::new`] builds one for tests and adapters.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Denial {
     /// What was refused.
     pub kind: DenialKind,
@@ -165,6 +249,11 @@ pub enum DenialKind {
 }
 
 impl Denial {
+    /// A denial of `kind` with the server's textual `reason`, if it gave one.
+    pub fn new(kind: DenialKind, reason: Option<String>) -> Self {
+        Self { kind, reason }
+    }
+
     /// Reads a denial from the server's message.
     pub(crate) fn from_proto(message: &PermissionDenied) -> Self {
         let session = message.session.map(SessionId);
@@ -325,7 +414,7 @@ pub enum CommandError {
     InvalidArgument(#[from] InvalidArgument),
     /// The message exceeds a limit the server announced; nothing was sent.
     #[error("the message exceeds a server limit: {0}")]
-    Rejected(LimitExceeded),
+    Rejected(LimitRejection),
     /// The bot's queue for this kind of command is full.
     #[error("the command queue is full")]
     QueueFull,
@@ -602,7 +691,8 @@ impl fmt::Debug for Wire {
 
 impl Wire {
     /// Checks the message against the server's text limits.
-    pub(crate) fn check_limits(&self, limits: &ServerTextLimits) -> Result<(), LimitExceeded> {
+    pub(crate) fn check_limits(&self, limits: &TextLimits) -> Result<(), LimitRejection> {
+        let limits = limits.library();
         match self {
             Self::UserState(m) => m.check_limits(limits),
             Self::UserRemove(m) => m.check_limits(limits),
@@ -611,6 +701,7 @@ impl Wire {
             Self::TextMessage(m) => m.check_limits(limits),
             Self::RequestBlob(m) => m.check_limits(limits),
         }
+        .map_err(LimitRejection::from_library)
     }
 }
 
@@ -1065,10 +1156,7 @@ mod tests {
         let no_effect: Outcome<u8> = Outcome::NoEffect(NoEffectReason::Empty);
         assert!(!no_effect.is_applied());
         assert_eq!(no_effect.applied(), Err(NotApplied::NoEffect(NoEffectReason::Empty)));
-        let denial = Denial {
-            kind: DenialKind::SuperUser,
-            reason: None,
-        };
+        let denial = Denial::new(DenialKind::SuperUser, None);
         let denied: Outcome<u8> = Outcome::Denied(denial.clone());
         assert_eq!(denied.map(|v| v + 1), Outcome::Denied(denial.clone()));
         assert_eq!(
@@ -1079,6 +1167,48 @@ mod tests {
 
     fn denial(kind: DenialKind) -> Denial {
         Denial { kind, reason: None }
+    }
+
+    #[test]
+    fn limit_rejection_display_matches_the_library_text() {
+        let cases = [
+            LimitExceeded::TextTooLong { length: 9, limit: 3 },
+            LimitExceeded::MessageTooLong { length: 9, limit: 3 },
+            LimitExceeded::TextureTooLarge { length: 9, limit: 3 },
+            LimitExceeded::FrameTooLarge { length: 9 },
+        ];
+        for exceeded in cases {
+            let rejection = LimitRejection::from_library(exceeded);
+            assert_eq!(rejection.to_string(), exceeded.to_string());
+            assert_ne!(rejection, LimitRejection::Unknown, "{exceeded:?}");
+        }
+        assert_eq!(
+            LimitRejection::from_library(LimitExceeded::TextureTooLarge { length: 9, limit: 3 }),
+            LimitRejection::TextureTooLarge { length: 9, limit: 3 }
+        );
+        assert_eq!(
+            LimitRejection::Unknown.to_string(),
+            "the message is over a limit of the server"
+        );
+        assert_eq!(
+            CommandError::Rejected(LimitRejection::FrameTooLarge { length: 4 }).to_string(),
+            "the message exceeds a server limit: message too large for one frame: 4 bytes"
+        );
+    }
+
+    #[test]
+    fn channel_lifetime_maps_to_the_protocol_flag() {
+        assert!(ChannelLifetime::Temporary.is_temporary());
+        assert!(!ChannelLifetime::Permanent.is_temporary());
+    }
+
+    #[test]
+    fn denial_new_keeps_its_kind_and_reason() {
+        let denial = Denial::new(DenialKind::ChannelFull, Some("full".to_owned()));
+        assert_eq!(denial.kind, DenialKind::ChannelFull);
+        assert_eq!(denial.reason.as_deref(), Some("full"));
+        assert_eq!(Denial::new(DenialKind::SuperUser, None).reason, None);
+        assert_ne!(denial, Denial::new(DenialKind::ChannelFull, None));
     }
 
     #[test]
@@ -1277,10 +1407,8 @@ mod tests {
     }
 
     fn state() -> StateMut {
-        let outcome = HandshakeOutcome {
-            session: OWN.0,
-            ..HandshakeOutcome::default()
-        };
+        let mut outcome = HandshakeOutcome::default();
+        outcome.session = OWN.0;
         let limits = StateLimits {
             max_users: 10,
             max_channels: 10,
@@ -1426,7 +1554,7 @@ mod tests {
 
     #[test]
     fn text_over_the_limit_is_rejected_by_wire_check() {
-        let limits = ServerTextLimits::CLIENT_DEFAULT;
+        let limits = TextLimits::CLIENT_DEFAULT;
         let long = CommandKind::Text {
             to: Recipient::Channel(ChannelId(0)),
             message: "x".repeat(200_000),
@@ -1444,10 +1572,9 @@ mod tests {
         use mumble_client::message::Message;
         use mumble_client::mumble_proto::tcp::{ChannelState, UserState};
 
-        let outcome = HandshakeOutcome {
-            session: 5,
-            ..HandshakeOutcome::default()
-        };
+        let mut outcome = HandshakeOutcome::default();
+
+        outcome.session = 5;
         let limits = StateLimits {
             max_users: 10,
             max_channels: 10,

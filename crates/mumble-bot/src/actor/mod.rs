@@ -12,12 +12,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use mumble_client::handshake::HandshakeOutcome;
 use mumble_client::message::Message;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
-use zeroize::Zeroize;
 
 use self::live::Live;
 use crate::backoff::Backoff;
@@ -26,7 +24,7 @@ use crate::blob_store::BlobStore;
 use crate::bot::ConnectionStatus;
 use crate::clock;
 use crate::command::{CommandError, Reply, Requested};
-use crate::config::{BotConfig, ConfigError, RejectPolicy};
+use crate::config::{BotConfig, ConfigError, ReconnectPolicy, RejectPolicy};
 use crate::connect::{ConnectError, Connector, Established, establish_reporting};
 use crate::event::{Event, EventEnvelope};
 use crate::ids::{ConnectionSeq, SessionId};
@@ -278,13 +276,10 @@ impl Actor {
             Ok(Ok(Err(error))) => self.connect_failed(attempt, error),
             Ok(Err(join_error)) => {
                 warn!(%join_error, "the connection task did not finish");
-                self.connect_failed(
-                    attempt,
-                    ConnectError::Handshake("the connection task failed".to_owned()),
-                );
+                self.connect_failed(attempt, ConnectError::Internal);
             }
             Err(Some(Request::Shutdown) | None) => {
-                // The credentials guard inside the task wipes the secrets when the task is aborted. The task is
+                // The credentials inside the task wipe themselves when the task is aborted. The task is
                 // awaited, so a poll that was running on another worker finishes (and may write the outcome of the
                 // certificate check) before the status becomes `Stopped`.
                 task.abort();
@@ -317,7 +312,7 @@ impl Actor {
             }
             Some(Request::Shutdown) | None => {
                 if let Phase::Connecting { task, .. } = &self.phase {
-                    // The credentials guard inside the task wipes the secrets when the task is aborted.
+                    // The credentials inside the task wipe themselves when the task is aborted.
                     task.abort();
                 }
                 self.stopping = true;
@@ -354,7 +349,7 @@ impl Actor {
         let Established {
             connection: link,
             mut outcome,
-            mut early,
+            early,
             udp_peer,
             server_config_seen,
             certificate,
@@ -382,7 +377,6 @@ impl Actor {
         let state = match state {
             Ok(state) => state,
             Err(error) => {
-                wipe_handshake_secrets(&mut outcome, &mut early);
                 self.connect_failed(attempt, handshake_state_error(&error));
                 return;
             }
@@ -411,8 +405,9 @@ impl Actor {
             Arc::clone(&self.stats),
             voice,
         );
-        // The voice task has built its session from the key material; the copies of the handshake are wiped.
-        wipe_handshake_secrets(&mut outcome, &mut early);
+        // The voice task has built its session from the key material; dropping the handshake's copies wipes them.
+        drop(outcome.crypt_setup.take());
+        drop(early);
         self.seq += 1;
         let snapshot = Arc::new(self.state.snapshot(self.seq));
         self.state_tx.send_replace(Arc::clone(&snapshot));
@@ -473,22 +468,7 @@ impl Actor {
 
     /// The delay before the next attempt after `error`, or `None` when the bot must not retry.
     fn retry_delay(&mut self, error: &ConnectError) -> Option<Duration> {
-        if !self.config.reconnect.enabled {
-            return None;
-        }
-        match error {
-            ConnectError::Rejected { kind, .. } if kind.is_configuration() => match self.config.reconnect.on_reject {
-                RejectPolicy::Stop => None,
-                RejectPolicy::SlowRetry => Some(self.backoff.max_delay()),
-                RejectPolicy::Retry => Some(self.backoff.next_delay()),
-            },
-            // A certificate a person must look at, or a trust configuration that cannot be used: another attempt
-            // would only spend a connection of the budget on the same refusal.
-            ConnectError::Shutdown
-            | ConnectError::UntrustedCertificate { .. }
-            | ConnectError::Config(ConfigError::Trust(_)) => None,
-            _ => Some(self.backoff.next_delay()),
-        }
+        retry_delay(&self.config.reconnect, &mut self.backoff, error)
     }
 
     /// Moves to the wait before the next attempt.
@@ -514,18 +494,6 @@ impl Actor {
     }
 }
 
-/// Wipes the key material the handshake left behind: the `CryptSetup` of the outcome and the ones among the messages
-/// that followed `ServerSync`. `CryptSetup` has `Zeroize` but no `Drop`, so each copy the bot owns is wiped where it
-/// ends.
-fn wipe_handshake_secrets(outcome: &mut HandshakeOutcome, early: &mut [Message]) {
-    outcome.crypt_setup.zeroize();
-    for message in early {
-        if let Message::CryptSetup(setup) = message {
-            setup.zeroize();
-        }
-    }
-}
-
 /// Logs a failed connection attempt. The generic record of a certificate refusal carries no error text, which holds
 /// the presented fingerprint: it names the kind only, and the details go to the target of the trust module, which a
 /// consumer can filter as a group.
@@ -545,8 +513,38 @@ fn log_connect_failure(error: &ConnectError, attempt: Option<u32>, retry_in: Opt
     }
 }
 
+/// The delay before the next attempt after `error` under `policy`, or `None` when the bot must not retry.
+///
+/// A rejection for a configuration reason and a refusal for a limit are deterministic: the same server refuses again
+/// until a person changes something, and every attempt spends a slot of the connection budget. Both follow
+/// [`ReconnectPolicy::on_reject`] instead of the normal backoff.
+fn retry_delay(policy: &ReconnectPolicy, backoff: &mut Backoff, error: &ConnectError) -> Option<Duration> {
+    if !policy.enabled {
+        return None;
+    }
+    match error {
+        ConnectError::Rejected { kind, .. } if kind.is_configuration() => reject_delay(policy, backoff),
+        ConnectError::Handshake(protocol) if protocol.is_limit_refusal() => reject_delay(policy, backoff),
+        // A certificate a person must look at, or a trust configuration that cannot be used: another attempt
+        // would only spend a connection of the budget on the same refusal.
+        ConnectError::Shutdown
+        | ConnectError::UntrustedCertificate { .. }
+        | ConnectError::Config(ConfigError::Trust(_)) => None,
+        _ => Some(backoff.next_delay()),
+    }
+}
+
+/// The delay [`RejectPolicy`] gives to a deterministic refusal.
+fn reject_delay(policy: &ReconnectPolicy, backoff: &mut Backoff) -> Option<Duration> {
+    match policy.on_reject {
+        RejectPolicy::Stop => None,
+        RejectPolicy::SlowRetry => Some(backoff.max_delay()),
+        RejectPolicy::Retry => Some(backoff.next_delay()),
+    }
+}
+
 fn handshake_state_error(error: &StateError) -> ConnectError {
-    ConnectError::Handshake(error.to_string())
+    ConnectError::Handshake(error.protocol_error())
 }
 
 #[cfg(test)]
@@ -556,46 +554,71 @@ fn panic_for_test() -> ! {
 
 #[cfg(test)]
 mod tests {
-    use mumble_client::mumble_proto::tcp::{CryptSetup, ServerConfig};
-
     use super::*;
+    use crate::error::ProtocolError;
 
-    fn setup() -> CryptSetup {
-        CryptSetup {
-            key: Some(vec![1; 16]),
-            client_nonce: Some(vec![2; 16]),
-            server_nonce: Some(vec![3; 16]),
+    fn limit_refusals() -> [ConnectError; 3] {
+        [
+            ConnectError::Handshake(ProtocolError::TooManyUsers { limit: 1 }),
+            ConnectError::Handshake(ProtocolError::TooManyChannels { limit: 1 }),
+            ConnectError::Handshake(ProtocolError::TooMuchState { limit: 1 }),
+        ]
+    }
+
+    fn policy_with(on_reject: RejectPolicy) -> ReconnectPolicy {
+        ReconnectPolicy {
+            on_reject,
+            ..ReconnectPolicy::default()
         }
     }
 
     #[test]
-    fn the_handshake_crypt_setup_is_wiped_after_the_voice_session_starts() {
-        let mut outcome = HandshakeOutcome {
-            crypt_setup: Some(setup()),
-            ..HandshakeOutcome::default()
+    fn a_limit_refusal_follows_the_reject_policy() {
+        for error in limit_refusals() {
+            let policy = policy_with(RejectPolicy::Stop);
+            assert_eq!(
+                retry_delay(&policy, &mut Backoff::new(&policy), &error),
+                None,
+                "{error:?}"
+            );
+
+            // The default policy waits the (jittered) maximum, at least half of it.
+            let policy = policy_with(RejectPolicy::SlowRetry);
+            let slow = retry_delay(&policy, &mut Backoff::new(&policy), &error).unwrap();
+            assert!(
+                slow >= policy.max_delay / 2 && slow <= policy.max_delay,
+                "{error:?}: {slow:?}"
+            );
+
+            // `Retry` is the normal backoff: the first delay is within the initial delay.
+            let policy = policy_with(RejectPolicy::Retry);
+            let normal = retry_delay(&policy, &mut Backoff::new(&policy), &error).unwrap();
+            assert!(normal <= policy.initial_delay, "{error:?}: {normal:?}");
+        }
+    }
+
+    #[test]
+    fn other_protocol_errors_keep_the_normal_backoff() {
+        let policy = policy_with(RejectPolicy::Stop);
+        for error in [
+            ConnectError::Handshake(ProtocolError::MissingSession),
+            ConnectError::Handshake(ProtocolError::ClosedBeforeConfiguration),
+            ConnectError::Handshake(ProtocolError::FrameTooLarge { length: 1 }),
+            ConnectError::Internal,
+        ] {
+            let delay = retry_delay(&policy, &mut Backoff::new(&policy), &error).unwrap();
+            assert!(delay <= policy.initial_delay, "{error:?}: {delay:?}");
+        }
+    }
+
+    #[test]
+    fn a_disabled_reconnect_never_retries() {
+        let policy = ReconnectPolicy {
+            enabled: false,
+            ..policy_with(RejectPolicy::Retry)
         };
-        let mut early = vec![
-            Message::CryptSetup(setup()),
-            Message::ServerConfig(ServerConfig {
-                max_bandwidth: Some(72_000),
-                ..ServerConfig::default()
-            }),
-        ];
-        wipe_handshake_secrets(&mut outcome, &mut early);
-        assert!(
-            outcome
-                .crypt_setup
-                .as_ref()
-                .is_none_or(|setup| *setup == CryptSetup::default()),
-            "the outcome keeps no key material"
-        );
-        let Message::CryptSetup(wiped) = &early[0] else {
-            panic!("the message kept its type");
-        };
-        assert_eq!(*wiped, CryptSetup::default(), "the early message keeps no key material");
-        assert!(
-            matches!(&early[1], Message::ServerConfig(config) if config.max_bandwidth == Some(72_000)),
-            "other messages are left alone"
-        );
+        for error in limit_refusals() {
+            assert_eq!(retry_delay(&policy, &mut Backoff::new(&policy), &error), None);
+        }
     }
 }

@@ -35,14 +35,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use bytes::Bytes;
-use mumble_client::codec::{Encoder, Preset, SAMPLE_RATE};
+use mumble_client::codec::{Channels, Encoder, Preset, SAMPLE_RATE, Vbr};
+use mumble_client::message::SecretCryptSetup;
 use mumble_client::mumble_proto::tcp::{CryptSetup, Version};
 use mumble_client::voice::{VoiceSession, WireFormat};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, warn};
-use zeroize::Zeroize;
 
 pub use gain::Gain;
 pub use playback::{Playback, PlaybackEnd};
@@ -128,7 +128,7 @@ pub(crate) enum VoiceCommand {
     /// The bandwidth the server allows changed (`None`: unknown).
     ServerBandwidth(Option<u32>),
     /// A `CryptSetup` the server sent after the handshake.
-    CryptSetup(Box<CryptSetup>),
+    CryptSetup(Box<SecretCryptSetup>),
     /// The keep-alive clock of the actor ticked: the voice task sends a UDP ping.
     PingTick,
     /// The pong of a keep-alive ping arrived with the server's count of the bot's datagrams that decrypted (absent:
@@ -178,7 +178,7 @@ pub(crate) struct ConnectionVoice<'a> {
     pub(crate) bandwidth: &'a watch::Sender<u32>,
     /// The bandwidth the server allows.
     pub(crate) server_bandwidth: Option<u32>,
-    pub(crate) crypt_setup: Option<&'a CryptSetup>,
+    pub(crate) crypt_setup: Option<&'a SecretCryptSetup>,
     pub(crate) server_version: Option<&'a Version>,
 }
 
@@ -284,20 +284,27 @@ fn channel_count(channels: AudioChannels) -> usize {
     }
 }
 
+/// The codec's channel layout for the configured one.
+fn codec_channels(channels: AudioChannels) -> Channels {
+    match channels {
+        AudioChannels::Mono => Channels::Mono,
+        AudioChannels::Stereo => Channels::Stereo,
+    }
+}
+
 /// The voice session of a connection: the Opus encoder (CBR, so that no peak crosses the server's bandwidth check)
 /// over the crypto state from `CryptSetup`.
 fn build_session(
     channels: AudioChannels,
-    crypt_setup: Option<&CryptSetup>,
+    crypt_setup: Option<&SecretCryptSetup>,
     server_version: Option<&Version>,
 ) -> Result<VoiceSession, VoiceUnavailable> {
     let crypt_setup = crypt_setup.ok_or(VoiceUnavailable::NoCryptSetup)?;
-    let count = u8::try_from(channel_count(channels)).unwrap_or(1);
-    let mut encoder = Encoder::new(count, SAMPLE_RATE, Preset::Audio).map_err(|error| {
+    let mut encoder = Encoder::new(codec_channels(channels), SAMPLE_RATE, Preset::Audio).map_err(|error| {
         warn!(?error, "the Opus encoder could not be created");
         VoiceUnavailable::EncoderFailed
     })?;
-    encoder.toggle_vbr(false).map_err(|error| {
+    encoder.set_vbr(Vbr::Off).map_err(|error| {
         warn!(?error, "the Opus encoder refused constant bitrate");
         VoiceUnavailable::EncoderFailed
     })?;
@@ -352,11 +359,8 @@ impl VoiceLink {
         if let Self::Running { commands, .. } = self
             && let Err(error) = commands.try_send(command)
         {
+            // A `CryptSetup` in the error carries key material and wipes itself when the error is dropped.
             warn!(%error, "the voice task did not take a control command");
-            // A `CryptSetup` carries key material: wiped where it is recovered.
-            if let VoiceCommand::CryptSetup(mut message) = error.into_inner() {
-                message.zeroize();
-            }
         }
     }
 
