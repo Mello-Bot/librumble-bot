@@ -293,7 +293,7 @@ mod tests {
     async fn a_key_inside_the_window_is_kept() {
         let budget = ConnectionBudget::new(3, WINDOW);
         drop(budget.reserve("a.example.org").await);
-        tokio::time::advance(WINDOW - Duration::from_secs(1)).await;
+        tokio::time::advance(Duration::from_secs(119)).await;
         drop(budget.reserve("b.example.org").await);
         assert_eq!(budget.key_count(), 2);
     }
