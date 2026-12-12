@@ -1,8 +1,7 @@
 # WP-B06 — librumble-bot: review fixes, wave 2 (one breaking release, with the move to librumble WP-L07)
 
-**Status:** Draft, rev. 2 (2026-12-12), answering the adversarial review of rev. 1
-(`docs/plans/WP-B06-review-fixes-wave-2.review.md`, MJ-1..MJ-4, MN-1..MN-15; answers in §13), for the owner. Nothing
-here is decided until the owner answers §12 and an amendment of ADR-0014 records it (T0), as WP-B05 did.
+**Status:** Accepted (owner, 2026-12-12: every decision as recommended in rev. 2; D-7 (A) approved with `rt-multi-thread` as a dev-dependency feature only; the handshake memory limit is 16 MiB, passed as `inbound_bytes`; a limit refusal follows the rejects policy, maximum wait; D-5 (B); tags placed by the owner). Rev. 2, answering the adversarial review of rev. 1
+(`docs/plans/WP-B06-review-fixes-wave-2.review.md`, MJ-1..MJ-4, MN-1..MN-15; answers in §13), for the owner. The decisions are recorded in the amendment of ADR-0014 (T0), as WP-B05 did.
 **Target repository:** `librumble-bot`, worktree `/home/user/librumble-bot-wp-b06`, branch
 `claude/vibrant-planck-m2scxi-wp-b06`, base `origin/main` at `9591402` (WP-B05 merged; librumble pinned at `27e057e`,
 WP-L06). `origin/main` has not moved since (checked when rev. 2 was written), so no merge was needed; the rule for

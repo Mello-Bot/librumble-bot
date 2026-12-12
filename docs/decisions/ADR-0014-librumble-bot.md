@@ -309,3 +309,26 @@ without the fingerprint (details under the target `mumble_bot::trust`), a pin re
 classifies (the next attempt needs a valid chain; `UntrustedReason::NoLongerValid` when the same leaf no longer
 validates; a first-use pin keeps accepting its leaf), and the server pin printed by the conformance setup. This replaces
 the part of the 2026-12-12 amendment that held a server to the pin of an earlier valid chain.
+
+**Amendment (2026-12-12, accepted; WP-B06, `docs/plans/WP-B06-review-fixes-wave-2.md`, revision 2):** the owner accepted the
+plan and every decision as recommended in revision 2 (D-1 (A), D-2 (A), D-3 (A), D-4 (A), D-5 (B), D-6 (A), D-8, D-9 (B),
+D-11 (A)), with these additions and clarifications.
+
+- **One breaking release of the bot** (D-1 (A)): the bot-only items first (lane 1), then the move to librumble WP-L07 (lane 2).
+  Version tags are placed by the owner, never by an agent (D-10).
+- **No librumble type in the public API** (M4, D-2 (A), D-3 (A)): the bot's own `TextLimits` and `LimitRejection` (`Unknown`
+  without payload, so the enum stays `Copy`); `ResourceLimits::frame_limit_bytes` replaces `FrameLimit`, its bounds derived
+  from librumble's constants.
+- **Typed protocol errors, and bot defects apart** (B4, D-5 (B)): `ProtocolError` (`#[non_exhaustive]`, opaque source);
+  `DisconnectReason::Internal` and `ConnectError::Internal` are separate variants, so a defect of the bot never reads as
+  a fault of the server.
+- **`Transport` carries the certificate report** (F5, D-1): `CheckedTransport` and `Connector::connect_checked` are removed,
+  which supersedes B05-3/B05-4 on that point: a connector that wraps another forwards `connect` and so forwards the report.
+- **`create_channel` takes a `ChannelLifetime`** (B8, D-4 (A)); the `set_*(bool)` setters keep `bool`.
+- **Dependency decision (D-7 (A)):** `tokio`'s `rt-multi-thread` feature, in `[dev-dependencies]` only, for the
+  deterministic test of the shutdown race. No new package; the lockfile does not gain one.
+- **Handshake limits** (HL, D-8): the bot passes `HandshakeLimits` built from `ResourceLimits` unchanged (`max_users`,
+  `max_channels`, and `inbound_bytes` as the byte bound of the state before the sync); the memory limit stays 16 MiB.
+- **Retry after a limit refusal** (RL, D-11 (A)): a handshake refused by a limit follows `ReconnectPolicy::on_reject`
+  (default `SlowRetry`, the maximum delay), like a configuration reject.
+- **No credentials test in the bot** (D-9 (B)): the wiping is librumble's.
