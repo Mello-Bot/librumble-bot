@@ -39,6 +39,8 @@ A row that is closed moves to "Closed" at the end with what closed it.
 | F-B05-4 | near stores a pin per instance, shows "certificate to accept" and "certificate changed", offers the acceptance, stores the pin on `FirstUse` and `Pkix`, announces the M3 text change (WP-N31). Mirrors librumble's F-R1-10e | WP-B05 plan §6 | upstream (near, WP-N31) |
 | F-B05-5 | Fold `CheckedTransport` into `Transport` (`#[non_exhaustive]`) when wave 2 breaks the API | WP-B05 plan §3.3.3, §12 | open (wave 2) |
 | F-B05-6 | Say in librumble's rustdoc what a pin bypasses (a matching pin is accepted before and without PKIX: no validity period, no name check, no chain) (request R4 of near's WP-N31) | WP-B05 plan rev. 3 | upstream (librumble) |
+| F-B05-7 | WP-N31: store a pin only after `Connected`, not on `Accepted` in `watch_certificate`: a server accepted at TLS can still reject the login (`Accepted` describes the certificate), and with `FirstUse::Accept` that would store the pin of a server that never completed a login | WP-B05 review 2026-12-12, B2 | upstream (near) |
+| F-B05-8 | The conformance scenario `temporary_channel_create_moves_the_creator_in` is unstable against Murmur: the `ChannelRemove` of the temporary channel sometimes arrives before the barrier pong (3/5 green on `main` `7dbde07`, 2/3 and 4/5 on WP-B05). Accept the remove on either side of the barrier, or `settle` before it. Present before WP-B05 | WP-B05 review 2026-12-12, B5 | open |
 
 ## Closed
 

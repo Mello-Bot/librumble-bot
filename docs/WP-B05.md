@@ -101,3 +101,19 @@ certificate"` and no error text. near can exclude the target from Sentry (its pr
   to store a pin waits for `Connected`.
 - R4 (document in librumble what a pin bypasses) is a librumble package, not done here.
 - Residuals of librumble's `CryptSetup` wipes (R-1, F-R1-4b): the sites without an observable hook are not tested.
+
+## Independent review (2026-12-12) and its corrections
+
+Report: `docs/reviews/2026-12-12-WP-B05-review.md` (commit `5d4171b`): approved with corrections; gate, `cargo deny`,
+the near consumer check and the Murmur conformance (T14 included) were green; the one failing conformance scenario is
+unstable on `main` too (B5).
+
+| Finding | Correction |
+| --- | --- |
+| A1 (high) the start-up sweep removed any old sibling directory | `cd1b9bb`: only a directory with a `.last-used` marker and a name of the form of `server_dir_name` is removed; the fallback on the directory's mtime is gone (plan 3.10 says why: a directory's mtime changes only when entries are added or removed); `BotConfig::blob_dir` says the directory belongs to the bot. Test `only_a_marked_server_directory_unused_for_30_days_is_swept` (old unmarked, unmarked server-shaped, foreign-named and marked-foreign directories stay); fail-before on a scratch copy with the previous sweep: "backups is not a marked server directory" |
+| B1 an outcome could be written after `Stopped` on a shutdown during an attempt | The shutdown path of `step_connecting` aborts the task and awaits it before `Stopped`. **No test:** the race needs a poll running on another worker thread while the actor handles the shutdown, and the tests of this crate run on a current-thread runtime (`tokio`'s `rt-multi-thread` feature is not enabled and enabling it is a dependency decision); on one thread an abort and a poll cannot overlap |
+| B2 `Accepted` followed by a Mumble reject | Register row F-B05-7 (near stores a pin only after `Connected`) |
+| B3 `BotConfig::trust` ignored by other connectors | Rustdoc of the field (in `cd1b9bb`) |
+| B4 T14 partial | A fourth step with `FirstUse::Refuse` and no pin: `NotValid`, `retry_in: None`, the pin in `watch_certificate`; a warning when `MUMBLE_BOT_MURMUR_PIN` is not set. One more connection (four, plus the suite's probe); compiled with `--no-run`, not run |
+| B5 unstable conformance scenario | Register row F-B05-8 (fix outside WP-B05) |
+| N1 the checked configuration built under the latch mutex | Built outside the lock, then inserted (the plan's 3.11 holds) |
