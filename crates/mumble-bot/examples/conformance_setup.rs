@@ -9,7 +9,9 @@
 //!     cargo run -p mumble-bot --example conformance_setup
 //! ```
 //!
-//! It prints the root ACL the server answered with, which documents the defaults of the pinned image.
+//! It prints the root ACL the server answered with, which documents the defaults of the pinned image, and the pin of
+//! the server's certificate as `MUMBLE_BOT_MURMUR_PIN=sha256:<hex>` (read from the first connection, which accepts
+//! every certificate), so that other suites can be compared against the same container.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -18,6 +20,7 @@
 )]
 #![allow(clippy::print_stdout, reason = "an operator tool")]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mumble_bot::budget::ConnectionBudget;
@@ -30,6 +33,9 @@ use mumble_client::message::Message;
 use mumble_client::mumble_proto::tcp as proto;
 use mumble_client::tcp::MessageType;
 use tokio::time::timeout;
+
+/// Whether the server's pin was printed: the certificate is the same on every connection.
+static PIN_PRINTED: AtomicBool = AtomicBool::new(false);
 
 /// The identity the conformance backend logs its admin bot in with.
 const ADMIN_IDENTITY: &[u8] = include_bytes!("../tests/fixtures/identity_pkcs1.pem");
@@ -45,10 +51,16 @@ async fn login(
     identity: Option<&Identity>,
 ) -> (Connection<BoxStream>, u32) {
     let connector = TcpTlsConnector::new(identity, Duration::from_secs(10));
-    let transport = connector
-        .connect(address, &ConnectionBudget::unlimited())
+    let checked = connector
+        .connect_checked(address, &ConnectionBudget::unlimited())
         .await
         .expect("connect");
+    if let Some(certificate) = &checked.certificate
+        && !PIN_PRINTED.swap(true, Ordering::Relaxed)
+    {
+        println!("MUMBLE_BOT_MURMUR_PIN={}", certificate.pin);
+    }
+    let transport = checked.transport;
     let info = ClientInfo {
         hide_os: true,
         ..ClientInfo::default()

@@ -41,6 +41,7 @@ use mumble_client::voice_crypto::DecryptError;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
+use zeroize::Zeroize;
 
 use super::bitrate::{BandwidthTooLow, VoiceTransport, plan_bitrate};
 use super::datagram::DatagramPath;
@@ -98,7 +99,8 @@ pub(super) struct TaskParts {
     /// `None` unless the bot receives raw voice.
     pub(super) raw: Option<RawParts>,
     pub(super) channels: usize,
-    pub(super) requested_bandwidth: u32,
+    /// The bandwidth the bot asks for; the task reads it when it starts and again at every change.
+    pub(super) bandwidth: watch::Receiver<u32>,
     pub(super) server_bandwidth: Option<u32>,
 }
 
@@ -146,7 +148,12 @@ pub(crate) struct VoiceTask {
     udp: Option<UdpState>,
     raw: Option<RawParts>,
     channels: usize,
+    /// The bandwidth the bot asks for, as last read from `bandwidth`.
     requested: u32,
+    /// The latest value of the bandwidth the bot asks for: a change never queues and never gets lost.
+    bandwidth: watch::Receiver<u32>,
+    /// Whether `bandwidth` can still change (its sender is the actor's; a task that outlives it keeps the last value).
+    bandwidth_open: bool,
     server_max: Option<u32>,
     transport: VoiceTransport,
     /// The Opus bitrate for the bandwidth in force, or why there is none.
@@ -178,6 +185,8 @@ struct Active {
 /// What woke the voice task.
 enum Wake {
     Command(Option<VoiceCommand>),
+    /// The bandwidth the bot asks for changed (`Err`: the actor's sender is gone).
+    Bandwidth(Result<(), watch::error::RecvError>),
     Stop,
     Primed(Option<SourceItem>),
     Tick,
@@ -215,9 +224,10 @@ impl VoiceTask {
             udp,
             raw,
             channels,
-            requested_bandwidth,
+            mut bandwidth,
             server_bandwidth,
         } = parts;
+        let requested = *bandwidth.borrow_and_update();
         let now = Instant::now();
         let udp = udp.map(|parts| {
             let known_broken = parts.known_broken.load(Ordering::Relaxed);
@@ -248,7 +258,9 @@ impl VoiceTask {
             udp,
             raw,
             channels,
-            requested: requested_bandwidth,
+            requested,
+            bandwidth,
+            bandwidth_open: true,
             server_max: server_bandwidth,
             transport,
             plan: Ok(0),
@@ -277,6 +289,8 @@ impl VoiceTask {
                 }
                 // The actor is gone: its connection tasks are being aborted. Its end of the tunnel closes with it.
                 Wake::Command(None) | Wake::Tunnel(None) => return,
+                Wake::Bandwidth(Ok(())) => self.bandwidth_changed(),
+                Wake::Bandwidth(Err(_)) => self.bandwidth_open = false,
                 Wake::Stop => self.stop(),
                 Wake::Primed(item) => self.prime(item),
                 Wake::Tick => self.tick(),
@@ -297,11 +311,14 @@ impl VoiceTask {
         };
         let Self {
             commands,
+            bandwidth,
+            bandwidth_open,
             active,
             udp,
             raw,
             ..
         } = self;
+        let bandwidth_open = *bandwidth_open;
         // Commands come before datagrams. When a `TcpPong` and the echo of the same tick's ping are both ready in one
         // poll, the policy reads the local count before the echo is decrypted, so a rise shows one tick later. This is
         // a second source, inside the process, of the one tick of lag that the documented bounds of the fallback and
@@ -309,6 +326,13 @@ impl VoiceTask {
         tokio::select! {
             biased;
             command = commands.recv() => Wake::Command(command),
+            changed = async {
+                if bandwidth_open {
+                    bandwidth.changed().await
+                } else {
+                    pending().await
+                }
+            } => Wake::Bandwidth(changed),
             () = async {
                 match &shared {
                     Some(shared) => shared.stop_signal().await,
@@ -350,11 +374,7 @@ impl VoiceTask {
                 self.server_max = max;
                 self.replan();
             }
-            VoiceCommand::Bandwidth(requested) => {
-                self.requested = requested;
-                self.replan();
-            }
-            VoiceCommand::CryptSetup(message) => self.crypt_setup(&message),
+            VoiceCommand::CryptSetup(mut message) => self.crypt_setup(&mut message),
             VoiceCommand::PingTick => self.ping_tick(),
             VoiceCommand::TcpPong { remote_good } => self.tcp_pong(remote_good),
             VoiceCommand::Close { done } => {
@@ -368,6 +388,12 @@ impl VoiceTask {
     }
 
     // ---- bandwidth ------------------------------------------------------------------------------------------
+
+    /// Takes the latest bandwidth the bot asks for and plans the bitrate for it.
+    fn bandwidth_changed(&mut self) {
+        self.requested = *self.bandwidth.borrow_and_update();
+        self.replan();
+    }
 
     /// Recomputes the bitrate from the bandwidth in force and applies it. A bandwidth below what voice needs ends
     /// the playback in progress.
@@ -397,19 +423,16 @@ impl VoiceTask {
 
     // ---- crypto ---------------------------------------------------------------------------------------------
 
-    fn crypt_setup(&mut self, message: &mumble_client::mumble_proto::tcp::CryptSetup) {
-        match self.session.apply_crypt_setup_update(message) {
+    /// Applies a `CryptSetup` of the server and wipes `message`: it carries key material and is dropped by the caller.
+    fn crypt_setup(&mut self, message: &mut mumble_client::mumble_proto::tcp::CryptSetup) {
+        let applied = self.session.apply_crypt_setup_update(message);
+        message.zeroize();
+        match applied {
             // The server asked for the decrypt IV: the reply goes out on the control lane, whose only producer is
             // the actor.
             Ok(CryptSetupUpdate::UnexpectedShape) => {
                 let reply = build_decrypt_iv_reply(self.session.crypt_state());
-                if self
-                    .to_actor
-                    .try_send(VoiceToActor::SendCryptSetup(Box::new(reply)))
-                    .is_err()
-                {
-                    warn!("the decrypt IV reply was not queued");
-                }
+                self.send_crypt_setup(Box::new(reply), "the decrypt IV reply was not queued");
             }
             Ok(_) => {}
             Err(error) => warn!(?error, "a CryptSetup of the server was not applied"),
@@ -417,15 +440,18 @@ impl VoiceTask {
         self.publish_crypt();
     }
 
+    /// Hands a `CryptSetup` to the actor for the control lane; one that does not fit is wiped where it is recovered.
+    fn send_crypt_setup(&self, message: Box<mumble_client::mumble_proto::tcp::CryptSetup>, not_queued: &str) {
+        if let Err(error) = self.to_actor.try_send(VoiceToActor::SendCryptSetup(message)) {
+            warn!("{not_queued}");
+            let VoiceToActor::SendCryptSetup(mut message) = error.into_inner();
+            message.zeroize();
+        }
+    }
+
     /// Publishes the crypt counters for the TCP pings.
     fn publish_crypt(&self) {
-        let crypt = self.session.crypt_state();
-        self.crypt.store(PingStats {
-            good: crypt.good(),
-            late: crypt.late(),
-            lost: crypt.lost(),
-            resync: crypt.resync(),
-        });
+        self.crypt.store(PingStats::from(self.session.crypt_state()));
     }
 
     // ---- transport ------------------------------------------------------------------------------------------
@@ -538,10 +564,7 @@ impl VoiceTask {
             Err(VoiceSessionError::Decrypt(DecryptError::Rejected)) => {
                 if udp.resync.on_decrypt_failure(now) {
                     debug!("datagrams do not decrypt: asking the server to resynchronise");
-                    let request = Box::new(build_resync_request());
-                    if self.to_actor.try_send(VoiceToActor::SendCryptSetup(request)).is_err() {
-                        warn!("the resync request was not queued");
-                    }
+                    self.send_crypt_setup(Box::new(build_resync_request()), "the resync request was not queued");
                 }
             }
             // Shorter than the wire header: dropped before decryption, as the official client does. It is neither a
@@ -795,6 +818,8 @@ mod tests {
 
     struct Rig {
         commands: mpsc::Sender<VoiceCommand>,
+        /// The bandwidth the bot asks for, as the actor sets it.
+        bandwidth: watch::Sender<u32>,
         from_task: mpsc::Receiver<VoiceToActor>,
         heard: Heard,
         stats: Arc<StatsAtomics>,
@@ -816,10 +841,11 @@ mod tests {
         let stats = Arc::new(StatsAtomics::default());
         let (lane, mut lane_rx) = mpsc::channel(lane_capacity.unwrap_or(64));
         let setup = crypt_setup();
+        let bandwidth = watch::channel(requested).0;
         let (link, task) = start(
             channels,
             ConnectionVoice {
-                requested_bandwidth: requested,
+                bandwidth: &bandwidth,
                 server_bandwidth: server,
                 crypt_setup: Some(&setup),
                 server_version: None,
@@ -858,6 +884,7 @@ mod tests {
         };
         Rig {
             commands,
+            bandwidth,
             from_task,
             heard,
             stats,
@@ -1216,7 +1243,7 @@ mod tests {
         let (link, task) = start(
             AudioChannels::Mono,
             ConnectionVoice {
-                requested_bandwidth: 72_000,
+                bandwidth: &watch::channel(72_000).0,
                 server_bandwidth: None,
                 crypt_setup: Some(&setup),
                 server_version: None,
@@ -1260,7 +1287,7 @@ mod tests {
         let (link, task) = start(
             AudioChannels::Mono,
             ConnectionVoice {
-                requested_bandwidth: 72_000,
+                bandwidth: &watch::channel(72_000).0,
                 server_bandwidth: None,
                 crypt_setup: Some(&setup),
                 server_version: None,
@@ -1280,6 +1307,144 @@ mod tests {
             link.notify_control(VoiceCommand::CryptSetup(Box::new(setup.clone())));
         }
         (link, task.expect("a voice task"))
+    }
+
+    /// Handles what `task` wakes for, as [`VoiceTask::run`] does, until the bandwidth wakes it.
+    async fn until_the_bandwidth_wakes(task: &mut VoiceTask) {
+        loop {
+            match task.wait().await {
+                Wake::Command(Some(command)) => {
+                    task.command(command);
+                }
+                Wake::Bandwidth(Ok(())) => return task.bandwidth_changed(),
+                _ => panic!("another wake"),
+            }
+        }
+    }
+
+    /// A bandwidth change reaches a voice task whose command channel is full down to the reserve: it does not travel
+    /// through that channel.
+    #[tokio::test(start_paused = true)]
+    async fn set_bandwidth_reaches_a_voice_task_whose_queue_is_full() {
+        let setup = crypt_setup();
+        let bandwidth = watch::channel(72_000).0;
+        let (lane, _lane_rx) = mpsc::channel(4);
+        let (link, task) = start(
+            AudioChannels::Mono,
+            ConnectionVoice {
+                bandwidth: &bandwidth,
+                server_bandwidth: None,
+                crypt_setup: Some(&setup),
+                server_version: None,
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
+                raw: None,
+            },
+            lane,
+            Arc::default(),
+            Arc::default(),
+        );
+        let mut task = task.expect("a voice task");
+        for _ in 0..40 {
+            link.notify(VoiceCommand::PingTick);
+        }
+        assert_eq!(
+            link_capacity(&link),
+            super::super::CONTROL_RESERVE,
+            "the queue is full down to the reserve"
+        );
+        bandwidth.send_replace(30_000);
+        assert_eq!(task.requested, 72_000);
+        until_the_bandwidth_wakes(&mut task).await;
+        assert_eq!(task.requested, 30_000);
+        assert!(task.plan.is_ok_and(|rate| rate < 11_000), "{:?}", task.plan);
+    }
+
+    /// Changes made while nothing reads coalesce to the last value: one wake, no queue.
+    #[tokio::test(start_paused = true)]
+    async fn bandwidth_changes_coalesce_to_the_last_value() {
+        let setup = crypt_setup();
+        let bandwidth = watch::channel(72_000).0;
+        let (lane, _lane_rx) = mpsc::channel(4);
+        let (_link, task) = start(
+            AudioChannels::Mono,
+            ConnectionVoice {
+                bandwidth: &bandwidth,
+                server_bandwidth: None,
+                crypt_setup: Some(&setup),
+                server_version: None,
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
+                raw: None,
+            },
+            lane,
+            Arc::default(),
+            Arc::default(),
+        );
+        let mut task = task.expect("a voice task");
+        for bits in [60_000, 50_000, 40_000, 30_000] {
+            bandwidth.send_replace(bits);
+        }
+        until_the_bandwidth_wakes(&mut task).await;
+        assert_eq!(task.requested, 30_000);
+        // Nothing else is pending: the next wake is a timeout, not a second change.
+        let again = timeout(Duration::from_secs(1), task.wait()).await;
+        assert!(again.is_err());
+    }
+
+    /// A task that starts after the value was set begins with it, not with the configured one.
+    #[tokio::test(start_paused = true)]
+    async fn a_task_starts_with_the_latest_bandwidth() {
+        let rig = rig_with(AudioChannels::Mono, 72_000, None, None);
+        rig.bandwidth.send_replace(20_000);
+        let setup = crypt_setup();
+        let (lane, _lane_rx) = mpsc::channel(4);
+        let (_link, task) = start(
+            AudioChannels::Mono,
+            ConnectionVoice {
+                bandwidth: &rig.bandwidth,
+                server_bandwidth: None,
+                crypt_setup: Some(&setup),
+                server_version: None,
+                udp_mode: crate::config::UdpMode::Auto,
+                udp_peer: None,
+                known_broken: &Arc::default(),
+                raw: None,
+            },
+            lane,
+            Arc::default(),
+            Arc::default(),
+        );
+        assert_eq!(task.expect("a voice task").requested, 20_000);
+        rig.stop().await;
+    }
+
+    fn link_capacity(link: &VoiceLink) -> usize {
+        match link {
+            VoiceLink::Running { commands, .. } => commands.capacity(),
+            VoiceLink::Unavailable(_) => panic!("voice is unavailable"),
+        }
+    }
+
+    /// The `CryptSetup` a task is given is wiped once it is applied, and the key material it carried is in force.
+    #[tokio::test(start_paused = true)]
+    async fn a_forwarded_crypt_setup_is_wiped_after_it_is_applied() {
+        let (_link, mut task) = full_link();
+        let before = task.session.crypt_state().encrypt_iv();
+        // A server nonce update: the shape the session applies.
+        let mut update = CryptSetup {
+            server_nonce: Some(vec![9; 16]),
+            ..CryptSetup::default()
+        };
+        task.crypt_setup(&mut update);
+        assert_eq!(update, CryptSetup::default(), "nothing of the update is left");
+        // A full setup, with the key.
+        let mut setup = crypt_setup();
+        task.crypt_setup(&mut setup);
+        assert_eq!(setup, CryptSetup::default(), "nothing of the key material is left");
+        assert_ne!(task.session.crypt_state().encrypt_iv(), [0; 16], "{before:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1324,7 +1489,7 @@ mod tests {
         let (link, _task) = start(
             AudioChannels::Mono,
             ConnectionVoice {
-                requested_bandwidth: 72_000,
+                bandwidth: &watch::channel(72_000).0,
                 server_bandwidth: None,
                 crypt_setup: Some(&setup),
                 server_version: None,
@@ -1365,7 +1530,7 @@ mod tests {
         let (link, task) = start(
             AudioChannels::Mono,
             ConnectionVoice {
-                requested_bandwidth: 72_000,
+                bandwidth: &watch::channel(72_000).0,
                 server_bandwidth: None,
                 crypt_setup: Some(&setup),
                 server_version: None,
@@ -1613,7 +1778,7 @@ mod tests {
         writer.write_all(&tone(100, 1, 8000.0)).await.unwrap();
         sleep(Duration::from_millis(100)).await;
         let first = rig.audio().len();
-        rig.commands.send(VoiceCommand::Bandwidth(30_000)).await.unwrap();
+        rig.bandwidth.send_replace(30_000);
         sleep(Duration::from_millis(200)).await;
         let audio = rig.audio();
         // 30 kb/s leaves 10.4 kb/s of Opus in the tunnel: 26 bytes.
@@ -1678,7 +1843,7 @@ mod tests {
         let (link, task) = start(
             AudioChannels::Mono,
             ConnectionVoice {
-                requested_bandwidth: 72_000,
+                bandwidth: &watch::channel(72_000).0,
                 server_bandwidth: None,
                 crypt_setup: None,
                 server_version: None,
@@ -1705,7 +1870,7 @@ mod tests {
         let (link, _) = start(
             AudioChannels::Mono,
             ConnectionVoice {
-                requested_bandwidth: 72_000,
+                bandwidth: &watch::channel(72_000).0,
                 server_bandwidth: None,
                 crypt_setup: Some(&wrong),
                 server_version: None,
@@ -1732,7 +1897,7 @@ mod tests {
         let (link, task) = start(
             AudioChannels::Mono,
             ConnectionVoice {
-                requested_bandwidth: 72_000,
+                bandwidth: &watch::channel(72_000).0,
                 server_bandwidth: None,
                 crypt_setup: Some(&setup),
                 server_version: Some(&version),
@@ -1825,7 +1990,7 @@ mod tests {
                 tunnel: tunnel_rx,
             }),
             channels: 1,
-            requested_bandwidth: 72_000,
+            bandwidth: watch::channel(72_000).1,
             server_bandwidth: None,
         });
         Alloc {

@@ -204,6 +204,7 @@ mod tests {
             text_limits: ServerTextLimits::CLIENT_DEFAULT,
             max_users: None,
             recording_allowed: None,
+            server_certificate: None,
         };
         assert_redacted(&info, "the connection info");
     }

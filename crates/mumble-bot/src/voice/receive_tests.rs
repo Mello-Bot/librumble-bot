@@ -90,7 +90,7 @@ fn rig(queue: usize) -> Rig {
     let (link, task) = start_with_path(
         AudioChannels::Mono,
         ConnectionVoice {
-            requested_bandwidth: 72_000,
+            bandwidth: &watch::channel(72_000).0,
             server_bandwidth: None,
             crypt_setup: Some(&setup),
             server_version: None,
@@ -316,7 +316,7 @@ async fn a_full_tunnel_queue_drops_and_counts() {
     let (link, _task) = start_with_path(
         AudioChannels::Mono,
         ConnectionVoice {
-            requested_bandwidth: 72_000,
+            bandwidth: &watch::channel(72_000).0,
             server_bandwidth: None,
             crypt_setup: Some(&setup),
             server_version: None,
@@ -356,7 +356,7 @@ async fn without_raw_receive_the_tunnel_is_not_read() {
     let (link, _task) = start_with_path(
         AudioChannels::Mono,
         ConnectionVoice {
-            requested_bandwidth: 72_000,
+            bandwidth: &watch::channel(72_000).0,
             server_bandwidth: None,
             crypt_setup: Some(&setup),
             server_version: None,

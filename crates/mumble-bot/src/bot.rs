@@ -23,6 +23,7 @@ use crate::event::Events;
 use crate::ids::{ChannelId, ConnectionSeq, SessionId};
 use crate::state::{Channel, ServerState, User};
 use crate::stats::{BotStats, OutcomeKind, StatsAtomics};
+use crate::trust::CertificateOutcome;
 use crate::voice::{self, Gain, PlayError, PlayRequest, Playback, VoicePackets};
 
 /// Where a bot stands in its connection cycle.
@@ -69,6 +70,7 @@ struct Shared {
     requests: mpsc::Sender<Request>,
     status: watch::Receiver<ConnectionStatus>,
     state: watch::Receiver<Arc<ServerState>>,
+    certificate: watch::Receiver<Option<CertificateOutcome>>,
     /// Weak, so that the events end when the actor ends: a strong sender held here would keep the channel open for
     /// as long as any handle exists, and [`Events::recv`] would never report `Closed`.
     events: broadcast::WeakSender<Arc<crate::event::EventEnvelope>>,
@@ -164,6 +166,7 @@ impl Bot {
             }
             _ => (None, None),
         };
+        let (certificate_tx, certificate_rx) = watch::channel(None);
         let label = config.label.clone();
         let span = info_span!("mumble_bot", bot = %label);
         let args = actor::Args {
@@ -176,6 +179,7 @@ impl Bot {
             stats: Arc::clone(&stats),
             voice_packets: voice_sender,
             first,
+            certificate: certificate_tx,
         };
         // The actor reports its end through the status, so the join handle is not kept.
         runtime.spawn(actor::run(args).instrument(span));
@@ -185,6 +189,7 @@ impl Bot {
                 requests,
                 status: status_rx,
                 state: state_rx,
+                certificate: certificate_rx,
                 events: events_tx.downgrade(),
                 stats: Arc::clone(&stats),
                 voice_packets: Mutex::new(voice_packets),
@@ -223,6 +228,28 @@ impl Bot {
     /// A receiver of state snapshots, for a consumer that wants to be woken by changes.
     pub fn watch_state(&self) -> watch::Receiver<Arc<ServerState>> {
         self.shared.state.clone()
+    }
+
+    /// A receiver of the outcome of the certificate check: `None` until an attempt has seen a certificate, then the
+    /// outcome of the latest such attempt, accepted or refused.
+    ///
+    /// Every outcome carries a `seq`, one more than the outcome it replaces and never reset: deduplicate by it, not by
+    /// `attempt`, which starts again after a stable connection.
+    ///
+    /// The value is written before the `Connected` or `ConnectFailed` event of the same attempt and before the status
+    /// becomes `Stopped`, so a consumer that reads it when it receives the event finds it. Unlike the event stream it
+    /// never lags, and it keeps its last value after the bot has stopped. A connector that reports no certificate
+    /// (an in-memory one) writes nothing. An attempt that fails before TLS completes, or after the certificate was
+    /// accepted and before the connection is up, leaves the previous value or its own accepted outcome as it is.
+    pub fn watch_certificate(&self) -> watch::Receiver<Option<CertificateOutcome>> {
+        let mut receiver = self.shared.certificate.clone();
+        // A receiver starts with its current value marked as seen. An outcome written before this call is marked as
+        // changed, so `changed()` returns for it at once: the caller never misses an outcome written before it
+        // subscribed.
+        if receiver.borrow().is_some() {
+            receiver.mark_changed();
+        }
+        receiver
     }
 
     /// Subscribes to the events from now on.
@@ -565,6 +592,10 @@ impl Bot {
     /// [`Bot::play`] fail with [`VoiceUnavailable::BandwidthTooLow`](crate::voice::VoiceUnavailable::BandwidthTooLow)
     /// until it is raised.
     ///
+    /// The value reaches the voice task as the latest one, never queued behind other commands and never dropped:
+    /// several calls in a row coalesce to the last, and a value set while a frame is being planned applies from the
+    /// next frame.
+    ///
     /// # Errors
     ///
     /// [`CommandError::Terminated`] when the bot has stopped. The setting is stored while the bot is not connected.
@@ -675,6 +706,57 @@ mod tests {
         assert_eq!(bot.wait_connected().await, Err(CommandError::Terminated));
     }
 
+    /// Sets a flag when it is dropped.
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A connector whose connect never completes and drops its flag when the future is dropped.
+    struct Hanging(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Connector for Hanging {
+        fn connect<'a>(
+            &'a self,
+            _server: &'a ServerAddress,
+            _budget: &'a ConnectionBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<Transport, ConnectError>> + Send + 'a>> {
+            let flag = DropFlag(Arc::clone(&self.0));
+            Box::pin(async move {
+                let _flag = flag;
+                std::future::pending().await
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panicking_actor_aborts_the_connect_task() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (bot, _events) = Bot::spawn_with(config(), Arc::new(Hanging(Arc::clone(&dropped)))).unwrap();
+        sleep(Duration::from_millis(10)).await;
+        assert!(
+            !dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "the attempt is still running"
+        );
+        bot.shared.requests.send(Request::Panic).await.unwrap();
+        // The wait stays inside the runtime: dropping the runtime would also drop an orphaned task and set the flag
+        // for the wrong reason.
+        for _ in 0..100 {
+            if dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "the connect task outlives the actor that spawned it"
+        );
+        assert_eq!(bot.wait_connected().await, Err(CommandError::Terminated));
+    }
+
     #[tokio::test]
     async fn status_and_debug_show_the_label() {
         let config = config().with_label("music");
@@ -698,6 +780,7 @@ mod tests {
                 requests,
                 status: status_rx,
                 state: state_rx,
+                certificate: watch::channel(None).1,
                 events: events.downgrade(),
                 stats: Arc::default(),
                 voice_packets: Mutex::new(None),

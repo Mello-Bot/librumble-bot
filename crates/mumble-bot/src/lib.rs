@@ -29,6 +29,7 @@ pub mod ids;
 pub mod secret;
 pub mod state;
 pub mod stats;
+pub mod trust;
 pub mod voice;
 
 mod actor;
@@ -40,6 +41,7 @@ mod correlate;
 mod io;
 mod ratelimit;
 mod redact;
+mod task;
 #[cfg(test)]
 mod test_alloc;
 #[cfg(test)]

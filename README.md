@@ -220,6 +220,52 @@ window's 10 s margin covers the difference. `BotConfig::with_connection_budget` 
 budget lives inside one process while Murmur counts per source address: two processes against one server, or a
 process restarted within the window, can exceed 10 together.
 
+### Trusting the server certificate
+
+Murmur creates a self-signed certificate when none is configured, so a chain alone cannot decide. Without
+`BotConfig::with_trust` a bot accepts every certificate and reports its pin in `ConnectionInfo::server_certificate` as
+`TrustBasis::NotChecked`. With a `ServerTrust` the bot follows the official client's order: a chain that is valid for
+the host under the configured roots (`TrustBasis::Pkix`), else a known pin (`Pinned`), else the rule `FirstUse`: `Accept`
+(accept, report `TrustBasis::FirstUse`, remember the pin in memory) or `Refuse`. A pin is `sha256:` and the hex digest of
+the leaf certificate; it parses from the text a certificate viewer shows.
+
+A refusal ends the TLS handshake before any Mumble byte is written, so the password and the client certificate never
+leave. It is `ConnectError::UntrustedCertificate { presented, reason, .. }` (`Changed`: a pin was known and the chain is
+not valid; `NotValid`: no pin and `FirstUse::Refuse`; `NoLongerValid`: the leaf accepted by chain earlier no longer
+validates) and the bot **stops**, whatever `ReconnectPolicy` says: a person looks at the fingerprint, accepts it in
+the consumer and starts the bot again with the pin in `ServerTrust::pins`. The consumer stores every pin reported as
+`FirstUse` or `Pkix`: the bot remembers pins in memory only, and with `FirstUse::Accept` the first connection of a
+connector goes to an unverified server (`FirstUse::Refuse` has no such window).
+
+```rust,no_run
+use mumble_bot::bot::Bot;
+use mumble_bot::config::BotConfig;
+use mumble_bot::trust::{CertificatePin, FirstUse, ServerTrust, Verdict};
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let stored: CertificatePin = "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".parse()?;
+    let trust = ServerTrust::new().with_pins(vec![stored]).with_first_use(FirstUse::Refuse);
+    let config = BotConfig::new("mumble.example.org", 64738, "alice").with_trust(trust);
+    let (bot, _events) = Bot::spawn(config)?;
+    // The outcome of every certificate check, never lost to a lagging event stream, with a `seq` to deduplicate by.
+    let mut outcomes = bot.watch_certificate();
+    while outcomes.changed().await.is_ok() {
+        let outcome = outcomes.borrow_and_update().clone();
+        if let Some(outcome) = outcome {
+            match outcome.verdict {
+                Verdict::Accepted(basis) => println!("{} accepted ({basis:?})", outcome.presented),
+                Verdict::Refused(reason) => println!("{} refused: {reason}", outcome.presented),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+```
+
+Log records that contain a fingerprint or a refusal use the target `mumble_bot::trust`, so a consumer can filter them as
+a group; the generic failure record names only the kind.
+
 ### The blob cache
 
 Comments, textures and channel descriptions longer than the server sends inline arrive as hashes and are fetched only
@@ -322,7 +368,9 @@ docker run -d --rm --name mumble-bot-conformance -p 127.0.0.1:64738:64738/tcp -p
     -e MUMBLE_SUPERUSER_PASSWORD="$PW" -e MUMBLE_CONFIG_REMEMBERCHANNEL=false \
     docker.io/mumblevoip/mumble-server@sha256:2373aaf071dfcea95b0d45bc2ddf6c10318674a313a7e4816e826e9ba4bca942
 export MUMBLE_BOT_MURMUR_ADDR=127.0.0.1:64738 MUMBLE_BOT_SUPERUSER_PASSWORD="$PW" MUMBLE_BOT_ADMIN_USER=conf-admin
-cargo run -p mumble-bot --example conformance_setup        # channels, the admin account; once per fresh server
+cargo run -p mumble-bot --example conformance_setup        # channels, the admin account; once per fresh server;
+                                                           # it prints MUMBLE_BOT_MURMUR_PIN=sha256:<hex>, the server's pin
+export MUMBLE_BOT_MURMUR_PIN=sha256:...                    # that value, for the suites that compare certificates
 CARGO_BUILD_JOBS=2 cargo test -p mumble-bot --test conformance -- --ignored --test-threads=1 \
     --skip reconnect_storm_without_a_budget_is_banned       # compare with the committed transcripts
 MUMBLE_BOT_RECORD=1 CARGO_BUILD_JOBS=2 cargo test -p mumble-bot --test conformance -- --ignored --test-threads=1 \

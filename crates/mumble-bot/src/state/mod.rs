@@ -10,6 +10,7 @@ pub use mumble_client::limits::{LimitExceeded, ServerTextLimits};
 
 use crate::ids::{BlobHash, ChannelId, ConnectionSeq, Permissions, SessionId};
 use crate::redact::opt_len;
+use crate::trust::ServerCertificate;
 
 pub(crate) use apply::{Change, Kicked, StateError, StateLimits, StateMut};
 
@@ -222,6 +223,9 @@ pub struct ConnectionInfo {
     pub max_users: Option<u32>,
     /// Whether the server allows recording.
     pub recording_allowed: Option<bool>,
+    /// The certificate the server presented and why it was accepted; `None` when the connector reports nothing (an
+    /// in-memory connector, such as the fake server's).
+    pub server_certificate: Option<ServerCertificate>,
 }
 
 impl fmt::Debug for ConnectionInfo {
@@ -236,6 +240,7 @@ impl fmt::Debug for ConnectionInfo {
             .field("text_limits", &self.text_limits)
             .field("max_users", &self.max_users)
             .field("recording_allowed", &self.recording_allowed)
+            .field("server_certificate", &self.server_certificate)
             .finish()
     }
 }

@@ -8,6 +8,7 @@ use mumble_client::mumble_proto::tcp::CryptSetup;
 use mumble_client::tcp::{FramingError, MessageType};
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
+use zeroize::Zeroize;
 
 use super::inbound::Inbound;
 use crate::command::Wire;
@@ -130,8 +131,11 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                             return send_failure(error);
                         }
                     }
-                    WriterJob::CryptSetup(message) => {
-                        if let Err(error) = writer.send_raw(MessageType::CryptSetup, &*message).await {
+                    WriterJob::CryptSetup(mut message) => {
+                        let sent = writer.send_raw(MessageType::CryptSetup, &*message).await;
+                        // The message may carry key material or a nonce: wiped whether or not it was sent.
+                        message.zeroize();
+                        if let Err(error) = sent {
                             return send_failure(error);
                         }
                     }

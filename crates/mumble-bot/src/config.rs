@@ -17,6 +17,7 @@ pub use mumble_client::tcp::FrameLimit;
 use crate::budget::ConnectionBudget;
 use crate::identity::Identity;
 use crate::secret::Secret;
+use crate::trust::{ServerTrust, TrustError};
 
 /// The user name of the server's built-in administrator account.
 ///
@@ -49,6 +50,9 @@ pub enum ConfigError {
     /// A limit or capacity is out of range; the value names the setting.
     #[error("invalid limit `{0}`")]
     InvalidLimit(&'static str),
+    /// The server trust configuration is unusable.
+    #[error("invalid server trust configuration: {0}")]
+    Trust(#[from] TrustError),
 }
 
 /// The host and port of a Mumble server.
@@ -188,6 +192,10 @@ pub enum RejectPolicy {
 /// A retry delay is drawn between half and all of `min(initial_delay × 2ⁿ, max_delay)`. A delay of 30 years or more is
 /// waited as about 30 years, so a `max_delay` of `Duration::MAX` means in practice no further attempt until the bot is
 /// shut down; a `reset_after` of `Duration::MAX` never resets the delays.
+///
+/// A server certificate refused by the trust configuration ([`crate::trust`]) ends the bot whatever this policy says:
+/// the event is `ConnectFailed` with `retry_in: None` and the status becomes `Stopped`, because another attempt
+/// would spend a connection of the budget on the same refusal and a person must look at the certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReconnectPolicy {
@@ -292,6 +300,12 @@ pub struct ResourceLimits {
     pub max_channels: usize,
     /// Bytes of blobs kept in memory (default 8 MiB); 0 disables the in-memory cache.
     pub blob_cache_bytes: usize,
+    /// Bytes the on-disk blob cache may take in the directory of this bot's server (default 256 MiB); `None` leaves
+    /// it unbounded. When the blob files pass the cap the oldest are removed (the least recently read or written
+    /// first) until they take 90 % of it. Server directories next to it (a marker and a name made by the bot) that no
+    /// bot has used for 30 days are removed too. The bound is therefore per server directory: the total on disk is the cap times the servers used in the
+    /// last 30 days. Has no effect without [`BotConfig::blob_dir`].
+    pub blob_disk_bytes: Option<u64>,
     /// Capacity of the event broadcast channel (default 1024).
     pub event_capacity: usize,
     /// Capacity of the request channel from `Bot` handles to the actor (default 256).
@@ -322,6 +336,7 @@ impl Default for ResourceLimits {
             max_users: 65_536,
             max_channels: 65_536,
             blob_cache_bytes: 8 * 1024 * 1024,
+            blob_disk_bytes: Some(256 * 1024 * 1024),
             event_capacity: 1024,
             request_queue: 256,
             lane_capacity: 256,
@@ -366,7 +381,19 @@ pub struct BotConfig {
     /// with every other bot that uses it.
     pub connection_budget: Arc<ConnectionBudget>,
     /// Directory of the on-disk blob cache; `None` keeps blobs in memory only.
+    ///
+    /// The directory belongs to the bot: it holds one subdirectory per server, and a bot with a disk bound
+    /// ([`ResourceLimits::blob_disk_bytes`]) removes the subdirectories of servers that have a `.last-used` marker, a
+    /// name made by the bot and no use for 30 days. Anything else in it is left alone, but point it at a directory
+    /// of its own, never at a shared one.
     pub blob_dir: Option<PathBuf>,
+    /// How the server certificate is checked; `None`: every certificate is accepted and reported as
+    /// [`TrustBasis::NotChecked`](crate::trust::TrustBasis::NotChecked).
+    ///
+    /// Applied only by connectors built with [`TcpTlsConnector::from_config`](crate::connect::TcpTlsConnector::from_config)
+    /// (what `Bot::spawn` and `Bot::connect` use). A connector passed to `Bot::spawn_with` or `Bot::connect_with`
+    /// applies its own trust, and this field is ignored.
+    pub trust: Option<ServerTrust>,
 }
 
 impl BotConfig {
@@ -388,6 +415,7 @@ impl BotConfig {
             limits: ResourceLimits::default(),
             connection_budget: ConnectionBudget::process_default(),
             blob_dir: None,
+            trust: None,
         }
     }
 
@@ -409,6 +437,13 @@ impl BotConfig {
     #[must_use]
     pub fn with_identity(mut self, identity: Identity) -> Self {
         self.identity = Some(identity);
+        self
+    }
+
+    /// Sets how the server certificate is checked (see [`crate::trust`]).
+    #[must_use]
+    pub fn with_trust(mut self, trust: ServerTrust) -> Self {
+        self.trust = Some(trust);
         self
     }
 
@@ -482,7 +517,8 @@ impl BotConfig {
     /// [`ConfigError::InvalidHost`] and [`ConfigError::InvalidPort`] for the server address,
     /// [`ConfigError::EmptyUsername`] and [`ConfigError::SuperUserUsername`] for the user name,
     /// [`ConfigError::InvalidTimeout`] for a zero or inconsistent duration and [`ConfigError::InvalidLimit`] for a
-    /// zero capacity or rate; the payload names the setting.
+    /// zero capacity or rate; the payload names the setting. [`ConfigError::Trust`] when the trust roots hold no
+    /// anchor.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.server.validate()?;
         let username = self.username.trim();
@@ -498,6 +534,9 @@ impl BotConfig {
         self.limits.validate()?;
         if self.voice.bandwidth == 0 {
             return Err(ConfigError::InvalidLimit("voice.bandwidth"));
+        }
+        if let Some(trust) = &self.trust {
+            trust.validate()?;
         }
         Ok(())
     }
@@ -523,6 +562,7 @@ impl fmt::Debug for BotConfig {
             .field("limits", &self.limits)
             .field("connection_budget", &self.connection_budget)
             .field("blob_dir", &self.blob_dir)
+            .field("trust", &self.trust)
             .finish()
     }
 }
@@ -580,6 +620,9 @@ impl ResourceLimits {
         ];
         if let Some((name, _)) = positive.into_iter().find(|&(_, value)| value == 0) {
             return Err(ConfigError::InvalidLimit(name));
+        }
+        if self.blob_disk_bytes == Some(0) {
+            return Err(ConfigError::InvalidLimit("limits.blob_disk_bytes"));
         }
         // These size channels that allocate their slots up front or panic above their own maximum.
         let bounded = [
@@ -851,6 +894,19 @@ mod tests {
     }
 
     #[test]
+    fn the_blob_disk_bound_is_256_mib_by_default_and_zero_is_refused() {
+        let mut config = valid();
+        assert_eq!(config.limits.blob_disk_bytes, Some(256 * 1024 * 1024));
+        config.limits.blob_disk_bytes = None;
+        assert_eq!(config.validate(), Ok(()), "unbounded stays possible");
+        config.limits.blob_disk_bytes = Some(0);
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::InvalidLimit("limits.blob_disk_bytes"))
+        );
+    }
+
+    #[test]
     fn zero_blob_cache_is_allowed() {
         let mut config = valid();
         config.limits.blob_cache_bytes = 0;
@@ -879,6 +935,20 @@ mod tests {
         let mut config = valid();
         config.voice.bandwidth = 0;
         assert_eq!(config.validate(), Err(ConfigError::InvalidLimit("voice.bandwidth")));
+    }
+
+    #[test]
+    fn trust_is_off_by_default_and_validated_when_set() {
+        use crate::trust::{FirstUse, ServerTrust, TrustError};
+        let config = BotConfig::new("mumble.example.org", 64738, "alice");
+        assert!(config.trust.is_none());
+        let refuse = config
+            .clone()
+            .with_trust(ServerTrust::new().with_first_use(FirstUse::Refuse));
+        assert_eq!(refuse.validate(), Ok(()));
+        assert!(format!("{refuse:?}").contains("first_use: Refuse"));
+        let empty = config.with_trust(ServerTrust::new().with_roots(Arc::new(rustls::RootCertStore::empty())));
+        assert_eq!(empty.validate(), Err(ConfigError::Trust(TrustError::EmptyRoots)));
     }
 
     #[test]

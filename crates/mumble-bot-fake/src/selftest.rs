@@ -369,6 +369,58 @@ async fn a_sleeping_connection_does_not_read_ahead() {
     );
 }
 
+/// Pings the client writes while the server's script sleeps, until one write does not complete within a second.
+/// Returns how many were written in full.
+async fn pings_until_blocked(client: &mut Client, limit: u64) -> u64 {
+    for timestamp in 0..limit {
+        let stats = PingStats::default();
+        let write = client.send_ping(timestamp, &stats);
+        if timeout(Duration::from_secs(1), write).await.is_err() {
+            return timestamp;
+        }
+    }
+    limit
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bounded_inbound_queue_stalls_the_client_while_a_script_sleeps() {
+    let server = FakeServerBuilder::default()
+        .inbound_frames(1)
+        .stream_capacity(256)
+        .build();
+    let (id, mut client, _) = login(&server, "alice").await;
+    server.script(id, Script::new().sleep(Duration::from_mins(10))).unwrap();
+    tokio::task::yield_now().await;
+    let written = pings_until_blocked(&mut client, 1000).await;
+    assert!(written < 100, "the writes went on although nobody reads: {written}");
+    // Nothing was lost: once the sleep ends, the server answers what it received (the write that timed out may have
+    // put a part of a frame on the stream, so the count is read from the transcript of the answers).
+    tokio::time::sleep(Duration::from_mins(10) + Duration::from_secs(1)).await;
+    let mut pongs = 0;
+    while let Some(Event::Message(message)) = next_within(&mut client, Duration::from_secs(1)).await {
+        if matches!(*message, Message::Ping(_)) {
+            pongs += 1;
+        }
+    }
+    assert!(
+        pongs >= written.saturating_sub(1),
+        "{pongs} answers for {written} pings"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unbounded_inbound_queue_never_stalls_the_client() {
+    let server = FakeServerBuilder::default().stream_capacity(256).build();
+    let (id, mut client, _) = login(&server, "alice").await;
+    server.script(id, Script::new().sleep(Duration::from_mins(10))).unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(
+        pings_until_blocked(&mut client, 300).await,
+        300,
+        "the reader keeps taking frames"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn frames_are_recorded_in_wire_order_including_undecodable_ones() {
     let server = FakeServer::new();

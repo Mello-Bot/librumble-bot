@@ -12,11 +12,12 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use mumble_client::handshake::HandshakeOutcome;
 use mumble_client::message::Message;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
+use zeroize::Zeroize;
 
 use self::live::Live;
 use crate::backoff::Backoff;
@@ -25,12 +26,14 @@ use crate::blob_store::BlobStore;
 use crate::bot::ConnectionStatus;
 use crate::clock;
 use crate::command::{CommandError, Reply, Requested};
-use crate::config::{BotConfig, RejectPolicy};
-use crate::connect::{ConnectError, Connector, Established, establish};
+use crate::config::{BotConfig, ConfigError, RejectPolicy};
+use crate::connect::{ConnectError, Connector, Established, establish_reporting};
 use crate::event::{Event, EventEnvelope};
 use crate::ids::{ConnectionSeq, SessionId};
 use crate::state::{ServerState, StateError, StateLimits, StateMut};
 use crate::stats::{StatsAtomics, Welford};
+use crate::task::AbortOnDrop;
+use crate::trust::CertificateOutcome;
 use crate::voice::{ConnectionVoice, PlayError, PlayRequest, RawSink, VoicePacket};
 
 /// What a [`Bot`](crate::bot::Bot) handle asks of the actor.
@@ -60,7 +63,7 @@ enum Phase {
     /// The handshake of attempt `attempt` is running in `task`.
     Connecting {
         attempt: u32,
-        task: JoinHandle<Result<Established, ConnectError>>,
+        task: AbortOnDrop<Result<Established, ConnectError>>,
     },
     /// A connection is up.
     Connected(Box<Live>),
@@ -81,6 +84,8 @@ pub(crate) struct Args {
     pub(crate) voice_packets: Option<mpsc::Sender<VoicePacket>>,
     /// Answers `Bot::connect`: the first attempt's result. With it, a failed first attempt ends the bot.
     pub(crate) first: Option<oneshot::Sender<Result<ConnectionSeq, ConnectError>>>,
+    /// Where the outcome of each certificate check is published.
+    pub(crate) certificate: watch::Sender<Option<CertificateOutcome>>,
 }
 
 /// Publishes `Stopped` when the actor ends, however it ends (a panic included).
@@ -135,8 +140,12 @@ struct Actor {
     requests_open: bool,
     /// Set once a shutdown has begun, so that the end of the connection does not schedule a retry.
     stopping: bool,
-    /// The bandwidth voice asks for, in bits per second.
-    bandwidth: u32,
+    /// The bandwidth voice asks for, in bits per second, across connections. Every voice task subscribes: a change
+    /// reaches it as the latest value and is never queued or dropped.
+    bandwidth: watch::Sender<u32>,
+    /// The outcome of the certificate check of the latest attempt that saw a certificate. Written by the connection
+    /// task before the attempt's result reaches the actor, so before the matching event.
+    certificate: Arc<watch::Sender<Option<CertificateOutcome>>>,
     /// Whether UDP was found broken on an earlier connection: the next one starts on the tunnel. In memory for the
     /// bot's runtime only, never persisted.
     udp_broken: Arc<AtomicBool>,
@@ -159,15 +168,17 @@ impl Actor {
             stats,
             voice_packets,
             first,
+            certificate,
         } = args;
         let limits = StateLimits::from(&config.limits);
         let store = config
             .blob_dir
             .as_deref()
-            .map(|dir| BlobStore::spawn(dir, &config.server, Arc::clone(&stats)));
+            .map(|dir| BlobStore::spawn(dir, &config.server, Arc::clone(&stats), config.limits.blob_disk_bytes));
         Self {
             blobs: BlobCache::new(config.limits.blob_cache_bytes),
-            bandwidth: config.voice.bandwidth,
+            bandwidth: watch::channel(config.voice.bandwidth).0,
+            certificate: Arc::new(certificate),
             udp_broken: Arc::default(),
             store,
             backoff: Backoff::new(&config.reconnect),
@@ -240,7 +251,9 @@ impl Actor {
     // ---- waiting and connecting -----------------------------------------------------------------------------
 
     async fn step_waiting(&mut self, until: Instant) {
+        // `biased;`: a shutdown request is looked at before the retry timer.
         let idle = tokio::select! {
+            biased;
             request = self.requests.recv() => Idle::Request(request),
             () = sleep_until(until) => Idle::Due,
         };
@@ -254,7 +267,9 @@ impl Actor {
         let Phase::Connecting { attempt, mut task } = std::mem::replace(&mut self.phase, Phase::Stopped) else {
             return;
         };
+        // `biased;`: a shutdown request is looked at before the result of the attempt.
         let result = tokio::select! {
+            biased;
             request = self.requests.recv() => Err(request),
             joined = &mut task => Ok(joined),
         };
@@ -267,6 +282,15 @@ impl Actor {
                     attempt,
                     ConnectError::Handshake("the connection task failed".to_owned()),
                 );
+            }
+            Err(Some(Request::Shutdown) | None) => {
+                // The credentials guard inside the task wipes the secrets when the task is aborted. The task is
+                // awaited, so a poll that was running on another worker finishes (and may write the outcome of the
+                // certificate check) before the status becomes `Stopped`.
+                task.abort();
+                let _ = (&mut task).await;
+                self.stopping = true;
+                self.phase = Phase::Stopped;
             }
             Err(request) => {
                 // A request that is not a shutdown leaves the attempt running.
@@ -288,7 +312,7 @@ impl Actor {
                 let _ = request.reply.send(Err(PlayError::NotConnected));
             }
             Some(Request::SetBandwidth { bits_per_second, reply }) => {
-                self.bandwidth = bits_per_second;
+                self.bandwidth.send_replace(bits_per_second);
                 let _ = reply.send(());
             }
             Some(Request::Shutdown) | None => {
@@ -316,7 +340,10 @@ impl Actor {
         self.publish(None, vec![Event::Connecting { attempt }]);
         let connector = Arc::clone(&self.connector);
         let config = Arc::clone(&self.config);
-        let task = tokio::spawn(async move { establish(connector.as_ref(), &config).await });
+        let certificate = Arc::clone(&self.certificate);
+        let task = AbortOnDrop::new(tokio::spawn(async move {
+            establish_reporting(connector.as_ref(), &config, (attempt, &certificate)).await
+        }));
         self.phase = Phase::Connecting { attempt, task };
     }
 
@@ -326,10 +353,11 @@ impl Actor {
         let connection = self.connection.next();
         let Established {
             connection: link,
-            outcome,
-            early,
+            mut outcome,
+            mut early,
             udp_peer,
             server_config_seen,
+            certificate,
         } = established;
         // The last `ServerConfig` of the handshake overrides the bandwidth of `ServerSync`.
         let server_bandwidth = early
@@ -343,6 +371,7 @@ impl Actor {
         debug!(server_config_seen, early = early.len(), "handshake complete");
         let limits = StateLimits::from(&self.config.limits);
         let state = StateMut::from_handshake(&outcome, connection, limits).and_then(|mut state| {
+            state.set_server_certificate(certificate);
             // What the server sent between `ServerSync` and its `ServerConfig` belongs to the initial state; the
             // snapshot of `Connected` already holds it, so its changes are not events.
             for message in &early {
@@ -353,6 +382,7 @@ impl Actor {
         let state = match state {
             Ok(state) => state,
             Err(error) => {
+                wipe_handshake_secrets(&mut outcome, &mut early);
                 self.connect_failed(attempt, handshake_state_error(&error));
                 return;
             }
@@ -368,7 +398,7 @@ impl Actor {
             udp_peer,
             known_broken: &self.udp_broken,
             raw: raw.as_ref(),
-            requested_bandwidth: self.bandwidth,
+            bandwidth: &self.bandwidth,
             server_bandwidth,
             crypt_setup: outcome.crypt_setup.as_ref(),
             server_version: outcome.server_version.as_ref(),
@@ -381,6 +411,8 @@ impl Actor {
             Arc::clone(&self.stats),
             voice,
         );
+        // The voice task has built its session from the key material; the copies of the handshake are wiped.
+        wipe_handshake_secrets(&mut outcome, &mut early);
         self.seq += 1;
         let snapshot = Arc::new(self.state.snapshot(self.seq));
         self.state_tx.send_replace(Arc::clone(&snapshot));
@@ -418,13 +450,13 @@ impl Actor {
                     retry_in: None,
                 }],
             );
-            warn!(%error, "the first connection attempt failed");
+            log_connect_failure(&error, None, None);
             let _ = first.send(Err(error));
             self.phase = Phase::Stopped;
             return;
         }
         let retry_in = self.retry_delay(&error);
-        warn!(attempt, %error, ?retry_in, "connection attempt failed");
+        log_connect_failure(&error, Some(attempt), retry_in);
         self.publish(
             None,
             vec![Event::ConnectFailed {
@@ -450,7 +482,11 @@ impl Actor {
                 RejectPolicy::SlowRetry => Some(self.backoff.max_delay()),
                 RejectPolicy::Retry => Some(self.backoff.next_delay()),
             },
-            ConnectError::Shutdown => None,
+            // A certificate a person must look at, or a trust configuration that cannot be used: another attempt
+            // would only spend a connection of the budget on the same refusal.
+            ConnectError::Shutdown
+            | ConnectError::UntrustedCertificate { .. }
+            | ConnectError::Config(ConfigError::Trust(_)) => None,
             _ => Some(self.backoff.next_delay()),
         }
     }
@@ -478,6 +514,37 @@ impl Actor {
     }
 }
 
+/// Wipes the key material the handshake left behind: the `CryptSetup` of the outcome and the ones among the messages
+/// that followed `ServerSync`. `CryptSetup` has `Zeroize` but no `Drop`, so each copy the bot owns is wiped where it
+/// ends.
+fn wipe_handshake_secrets(outcome: &mut HandshakeOutcome, early: &mut [Message]) {
+    outcome.crypt_setup.zeroize();
+    for message in early {
+        if let Message::CryptSetup(setup) = message {
+            setup.zeroize();
+        }
+    }
+}
+
+/// Logs a failed connection attempt. The generic record of a certificate refusal carries no error text, which holds
+/// the presented fingerprint: it names the kind only, and the details go to the target of the trust module, which a
+/// consumer can filter as a group.
+fn log_connect_failure(error: &ConnectError, attempt: Option<u32>, retry_in: Option<Duration>) {
+    match (error, attempt) {
+        (ConnectError::UntrustedCertificate { .. }, _) => {
+            warn!(
+                attempt,
+                kind = "untrusted certificate",
+                ?retry_in,
+                "connection attempt failed"
+            );
+            warn!(target: crate::trust::LOG_TARGET, attempt, %error, "connection attempt refused");
+        }
+        (_, None) => warn!(%error, "the first connection attempt failed"),
+        (_, Some(attempt)) => warn!(attempt, %error, ?retry_in, "connection attempt failed"),
+    }
+}
+
 fn handshake_state_error(error: &StateError) -> ConnectError {
     ConnectError::Handshake(error.to_string())
 }
@@ -485,4 +552,50 @@ fn handshake_state_error(error: &StateError) -> ConnectError {
 #[cfg(test)]
 fn panic_for_test() -> ! {
     panic!("the actor was told to panic");
+}
+
+#[cfg(test)]
+mod tests {
+    use mumble_client::mumble_proto::tcp::{CryptSetup, ServerConfig};
+
+    use super::*;
+
+    fn setup() -> CryptSetup {
+        CryptSetup {
+            key: Some(vec![1; 16]),
+            client_nonce: Some(vec![2; 16]),
+            server_nonce: Some(vec![3; 16]),
+        }
+    }
+
+    #[test]
+    fn the_handshake_crypt_setup_is_wiped_after_the_voice_session_starts() {
+        let mut outcome = HandshakeOutcome {
+            crypt_setup: Some(setup()),
+            ..HandshakeOutcome::default()
+        };
+        let mut early = vec![
+            Message::CryptSetup(setup()),
+            Message::ServerConfig(ServerConfig {
+                max_bandwidth: Some(72_000),
+                ..ServerConfig::default()
+            }),
+        ];
+        wipe_handshake_secrets(&mut outcome, &mut early);
+        assert!(
+            outcome
+                .crypt_setup
+                .as_ref()
+                .is_none_or(|setup| *setup == CryptSetup::default()),
+            "the outcome keeps no key material"
+        );
+        let Message::CryptSetup(wiped) = &early[0] else {
+            panic!("the message kept its type");
+        };
+        assert_eq!(*wiped, CryptSetup::default(), "the early message keeps no key material");
+        assert!(
+            matches!(&early[1], Message::ServerConfig(config) if config.max_bandwidth == Some(72_000)),
+            "other messages are left alone"
+        );
+    }
 }

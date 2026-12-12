@@ -255,6 +255,8 @@ pub(crate) struct Config {
     pub(crate) autoban_time: Duration,
     pub(crate) autoban_successful: bool,
     pub(crate) stream_capacity: usize,
+    /// The frames read from a client that wait for the connection task; `None` is unbounded.
+    pub(crate) inbound_frames: Option<usize>,
 }
 
 /// The mutable state shared by all connections.
@@ -375,6 +377,7 @@ impl Default for FakeServerBuilder {
                 autoban_time: Duration::from_mins(5),
                 autoban_successful: true,
                 stream_capacity: 1 << 20,
+                inbound_frames: None,
             },
             channels,
             users: BTreeMap::new(),
@@ -565,6 +568,17 @@ impl FakeServerBuilder {
         self
     }
 
+    /// Bounds to `frames` (at least 1) the frames read from a client that wait for the connection task, which does not
+    /// read while a script sleeps. The default is unbounded, so that the fake never pushes back on a client. With a
+    /// bound, a sleeping script lets the queue and then the duplex stream (see
+    /// [`FakeServerBuilder::stream_capacity`]) fill, and the client's writes block, as on a socket whose peer does
+    /// not read.
+    #[must_use]
+    pub fn inbound_frames(mut self, frames: usize) -> Self {
+        self.config.inbound_frames = Some(frames);
+        self
+    }
+
     /// Adds a channel below `parent`, which has to be channel 0 (the root, which exists) or another channel of
     /// the builder; a channel whose parent is missing is never announced. An existing id is replaced; id 0 is the
     /// root and the call is ignored.
@@ -741,6 +755,9 @@ impl FakeServer {
         let id = ConnId(state.next_conn);
         state.next_conn += 1;
         let (client, server) = tokio::io::duplex(state.config.stream_capacity);
+        // Unbounded on purpose: the model is mutated under a synchronous lock and must never wait for a connection, and a
+        // `try_send` that fails would silently drop a message the model owes the client (Murmur queues its writes to a
+        // client without a bound of its own, in the socket buffer). A test bounds what it sends.
         let (control, inbox) = mpsc::unbounded_channel();
         let now = Instant::now();
         // The autoban counts the attempt first (`Server::newClient`, `Server.cpp:1432-1439`), then the server's

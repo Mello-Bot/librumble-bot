@@ -22,7 +22,7 @@ use std::task::{Context, Poll};
 use mumble_bot::bot::Bot;
 use mumble_bot::budget::ConnectionBudget;
 use mumble_bot::config::ServerAddress;
-use mumble_bot::connect::{ConnectError, Connector, Transport};
+use mumble_bot::connect::{CheckedTransport, ConnectError, Connector, Transport};
 use mumble_bot_fake::{Names, render_message};
 use mumble_client::message::{self, Message};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -100,6 +100,19 @@ impl<C> Tapped<C> {
     }
 }
 
+impl<C: Connector> Tapped<C> {
+    /// Puts a tap on the stream of `transport`.
+    fn tap(&self, transport: &mut Transport) {
+        let tap = Tap::default();
+        self.taps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&tap));
+        let stream = std::mem::replace(&mut transport.stream, Box::new(tokio::io::empty()));
+        transport.stream = Box::new(TeeStream { inner: stream, tap });
+    }
+}
+
 impl<C: Connector> Connector for Tapped<C> {
     fn connect<'a>(
         &'a self,
@@ -108,14 +121,21 @@ impl<C: Connector> Connector for Tapped<C> {
     ) -> Pin<Box<dyn Future<Output = Result<Transport, ConnectError>> + Send + 'a>> {
         Box::pin(async move {
             let mut transport = self.inner.connect(server, budget).await?;
-            let tap = Tap::default();
-            self.taps
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(Arc::clone(&tap));
-            let stream = std::mem::replace(&mut transport.stream, Box::new(tokio::io::empty()));
-            transport.stream = Box::new(TeeStream { inner: stream, tap });
+            self.tap(&mut transport);
             Ok(transport)
+        })
+    }
+
+    // Forwarded, so the certificate report of the inner connector is not lost.
+    fn connect_checked<'a>(
+        &'a self,
+        server: &'a ServerAddress,
+        budget: &'a ConnectionBudget,
+    ) -> Pin<Box<dyn Future<Output = Result<CheckedTransport, ConnectError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut checked = self.inner.connect_checked(server, budget).await?;
+            self.tap(&mut checked.transport);
+            Ok(checked)
         })
     }
 }
