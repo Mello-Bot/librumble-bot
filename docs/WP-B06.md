@@ -78,13 +78,17 @@ request) stay: they are not `SecretCryptSetup`. The test that asserted the wipin
 
 ## T11
 
-`conformance_setup` links `Lobby` and `Music` (a `ChannelState` with `links_add` from `SuperUser`, then a ping round trip;
-a refusal arrives as `PermissionDenied` and stops the tool). The ignored test
-`handshake_caps_accept_linked_channels_at_the_exact_count` reads the channel count of a first connection, connects with
-`max_channels` equal to it (expects `Connected`), with one below it (expects `Handshake(TooManyChannels)`), and through
-`Bot::spawn` checks that the retry waits `ReconnectPolicy::max_delay` (the `SlowRetry` default), not the normal backoff.
-It compiles and passes clippy; it was **not run**. If the reviewer cannot create the link in the container, P-4 and the
-tests of WP-L07 stand in (register row F-B06-1).
+The ignored test `handshake_caps_accept_linked_channels_at_the_exact_count` links two channels of its own, reads the
+channel count of a probe connection, connects with `max_channels` equal to it (expects `Connected`), with one below it
+(expects `Handshake(TooManyChannels)`), and through `Bot::spawn` checks that the retry waits as the reject policy says
+(`SlowRetry`, the longest delay with jitter), not the normal backoff.
+
+The fixture is not changed: linking `Lobby` and `Music` in `conformance_setup` made Murmur send two more `ChannelState`
+messages in every handshake, which broke the recorded `handshake_burst` transcript (the fake's world has no linked
+channels, so re-recording was not an option). The test creates its own pair of linked channels through a raw `SuperUser`
+connection, counts the channels of a probe connection (the new ones included), connects at the exact count and one below,
+checks that the retry delay of the refusal is in `[max_delay / 2, max_delay]` (the jitter of `Backoff::max_delay`) and
+greater than `initial_delay`, and removes the pair at the end.
 
 ## Near consumer check (LESSONS L15)
 
@@ -105,8 +109,11 @@ tests are reached only after those are fixed):
 | non-exhaustive `Transport` literal | `src/convert/tests.rs:401`, `src/pump/tests.rs:36` (and, by grep, `tests/stack.rs:77`, `tests/support/rig.rs:89`) | `Transport` literal |
 
 WP-N31's head has no `connect_checked` code yet (its `near-mumble` work is not written), so the WP-N31 rows of 8.3 have
-nothing to compile against; the two branches give the same errors. Nothing was migrated and nothing was changed in near.
-The scratch copies and targets are deleted.
+nothing to compile against; the two branches give the same errors. The work's own check did not apply the migration.
+The independent review (2026-12-12, `docs/reviews/2026-12-12-WP-B06-review.md`) applied the migration of the plan (8.3, now
+complete: the `TextLimits as BotTextLimits` alias and the full error count were added) to a copy of near `origin/main`
+(`f92d1d9`): `cargo check -p near-mumble --all-targets` is clean (lib, tests and integration tests, 0 warnings). Nothing was
+changed in near itself. The scratch copies and targets are deleted.
 
 ## Deviations from the plan
 
@@ -116,6 +123,10 @@ The scratch copies and targets are deleted.
   because the event borrows the session; the order of the counters is as before.
 - A reader error of the fake is any error (`FramingError` is `#[non_exhaustive]`); clippy asked for `if let`.
 - The doc of `ResourceLimits::{max_users, max_channels, inbound_bytes}` says that the caps act during the handshake.
+- `2302e05` (`build(deps)!`) has the `!` but no `BREAKING CHANGE:` footer (the breaking list is in its body). The history is
+  not rewritten; the `!` makes the version computation correct.
+- The test of the shutdown race (`tests/shutdown_race.rs`) fails without the fix and passes with it: the review measured 5
+  of 5 failing without the fix and 3 of 3 passing with it.
 
 ## Open items
 

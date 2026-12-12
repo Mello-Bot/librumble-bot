@@ -2,7 +2,7 @@
 
 **Status:** Accepted (owner, 2026-12-12: every decision as recommended in rev. 2; D-7 (A) approved with `rt-multi-thread` as a dev-dependency feature only; the handshake memory limit is 16 MiB, passed as `inbound_bytes`; a limit refusal follows the rejects policy, maximum wait; D-5 (B); tags placed by the owner). Rev. 2, answering the adversarial review of rev. 1
 (`docs/plans/WP-B06-review-fixes-wave-2.review.md`, MJ-1..MJ-4, MN-1..MN-15; answers in §13), for the owner. The decisions are recorded in the amendment of ADR-0014 (T0), as WP-B05 did.
-**Target repository:** `librumble-bot`, worktree `/home/user/librumble-bot-wp-b06`, branch
+**Target repository:** `librumble-bot`, worktree `librumble-bot-wp-b06` (next to the main checkout), branch
 `claude/vibrant-planck-m2scxi-wp-b06`, base `origin/main` at `9591402` (WP-B05 merged; librumble pinned at `27e057e`,
 WP-L06). `origin/main` has not moved since (checked when rev. 2 was written), so no merge was needed; the rule for
 keeping the base current is in §8.1. Crates: `mumble-bot` (library), `mumble-bot-fake` (test infrastructure,
@@ -480,7 +480,10 @@ mumble-bot-fake` && `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps` && for T9 a
   (`CLAUDE.md`, "Conformance tests against Murmur"). The suite with `--test-threads=1 --skip
   reconnect_storm_without_a_budget_is_banned`, then the ban control alone; `temporary_channel_create_moves_the_creator_in`
   five times (F8).
-- **Handshake caps against Murmur (MN-14, new step).** `examples/conformance_setup.rs` creates two fixture channels and
+- **Handshake caps against Murmur (MN-14, new step).** *As built, the test creates, links and removes its own pair of
+  channels; the shared fixture is not linked, because the link adds two `ChannelState` messages to every handshake and
+  breaks the `handshake_burst` transcript (review 2026-12-12, A2). The plan's first wording follows.*
+  `examples/conformance_setup.rs` creates two fixture channels and
   links them: it sends `ChannelState { channel_id, links_add: [other] }` through its librumble connection as
   `SuperUser` (the setup already connects with librumble directly, `examples/conformance_setup.rs:68`; the container is
   disposable, so this is not a live-server action). A conformance test `handshake_caps_accept_linked_channels_at_the_exact_count`
@@ -558,15 +561,16 @@ None: rumble does not depend on librumble-bot.
 
 | Change | Sites | Migration |
 | --- | --- | --- |
-| `ServerTextLimits` → `TextLimits` | `src/convert.rs:22, 147, 154-160`, test `src/convert/tests.rs:619` (`CLIENT_DEFAULT`) | rename the import, the parameter type and `TextLimits::CLIENT_DEFAULT`; the method calls stay |
+| `ServerTextLimits` → `TextLimits` | `src/convert.rs:22, 147, 154-160`, test `src/convert/tests.rs:619` (`CLIENT_DEFAULT`) | rename the parameter type and `TextLimits::CLIENT_DEFAULT`; the method calls stay. `convert.rs` already imports `near_clients::...::TextLimits`, so the bot's type is imported as `TextLimits as BotTextLimits` (a plain rename conflicts) |
 | `LimitExceeded` → `LimitRejection` | `src/convert.rs:306` (unchanged code: `limit.to_string()`), test `src/convert/tests.rs:13, 309` | rename; the `Display` text is the same (M4-2) |
 | `DisconnectReason::Protocol` | `src/convert.rs:184`, test `src/convert/tests.rs:130` | `Protocol(error) => Reason::Protocol(error.to_string())`; the test builds `DisconnectReason::Protocol(ProtocolError::TooManyUsers { limit: 1 })` |
 | `DisconnectReason::Internal` (new) | `src/convert.rs:188` (`other => Reason::Other(..)`) | compiles unchanged; near may map it to its own reason later |
 | `UserField::ALL` | test `src/convert/tests.rs:199` | pass `UserField::ALL.iter().copied()` (`session_changes_of` takes `impl IntoIterator<Item = UserField>`, `src/convert.rs:217`) |
 | `Denial` literal | test `src/convert/tests.rs:262-267` | `Denial::new(DenialKind::SuperUser, reason.map(str::to_owned))` |
 | `create_channel(.., bool)` | `src/session.rs:243` (only; the conformance and fake tests call near's port, MN-12) | `if temporary { ChannelLifetime::Temporary } else { ChannelLifetime::Permanent }` |
-| `Transport` literal | tests `src/convert/tests.rs:401`, `src/pump/tests.rs:36`, `tests/stack.rs:77`, `tests/support/rig.rs:89` | `Transport::new(Box::new(stream))` (+ `with_udp_peer` where set) |
+| `Transport` literal | tests `src/convert/tests.rs:401`, `src/pump/tests.rs:36`, `tests/stack.rs:77`, `tests/support/rig.rs:89` (the two `Transport` literals of `tests/stack.rs:77` and `tests/support/rig.rs:89` are counted in the test target's 9 errors below) | `Transport::new(Box::new(stream))` (+ `with_udp_peer` where set) |
 | Connect errors | none in `src/` | — |
+| Error count of the unmigrated check (near `f92d1d9`, `cargo check -p near-mumble --all-targets`) | 3 in the lib target (`src/convert.rs:22`, `src/session.rs:243`, `src/convert.rs:184`) and 9 in the test targets (`src/convert/tests.rs:13, 130, 199, 263, 401`, `src/pump/tests.rs:36`, `tests/stack.rs:77`, `tests/support/rig.rs:89` and the `LimitExceeded`/`ServerTextLimits` sites that follow the first errors) | every one is covered by a row above; with the rows applied the check is clean |
 | Behaviour | §4, last paragraph | the handshake caps come from `ResourceLimits` near already sets (or the defaults); a limit refusal follows `on_reject`; plugin-facing texts are unaffected (denial texts are WP-B05's) |
 | **WP-N31: test connectors that report** (MJ-1) | planned: `tests/stack.rs` connectors implementing `connect_checked` (`N31/plan:1333-1337`), the reporting connectors of `N31/plan:765-767` | implement `connect` only and return `Transport::new(stream).with_certificate(ServerCertificate::new(pin, basis))`; a refusal stays `Err(ConnectError::UntrustedCertificate { .. })` |
 | **WP-N31: `ConnectorFactory` rustdoc** | planned rule "a factory that wraps a connector forwards `Connector::connect_checked`" (`N31/plan:763-765`) | dropped: a wrapper that forwards `connect` forwards the report by construction (F5) |

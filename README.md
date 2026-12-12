@@ -398,6 +398,8 @@ Murmur's autoban counts connections per source address and the connection budget
 - restart the container (and run `conformance_setup` again) between test processes;
 - run `reconnect_storm_without_a_budget_is_banned`, the control of the storm test, last and alone on a fresh
   container: it bans the host, and the ban outlasts the test;
+- run `reconnect_storm_respects_attempt_budget` alone on a fresh container when it fails in a full run: the attempt
+  budget is per process and the earlier tests of the run spend part of it (follow-up F-B06-3);
 - a full run takes about 25 minutes, most of it waiting for the budget, the storm and the UDP outage tests.
 
 ### Live check
