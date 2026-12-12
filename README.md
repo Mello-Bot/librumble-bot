@@ -8,9 +8,9 @@ typed outcomes, built for running many bots inside one tokio runtime.
 | `mumble-bot` | the library |
 | `mumble-bot-fake` | in-process fake Mumble server for tests (not published) |
 
-Servers supported are those librumble supports (upstream Murmur 1.5 and later). The design is recorded in the plan
-`WP-B01-librumble-bot.md` and in ADR-0014 of the `near` repository; the work log of this repository is
-`docs/WP-B01.md`.
+Servers supported are those librumble supports (upstream Murmur 1.5 and later). The design is recorded in
+`docs/plans/WP-B01-librumble-bot.md` and `docs/decisions/ADR-0014-librumble-bot.md`; the work logs are
+`docs/WP-B01.md` to `docs/WP-B06.md`, and the open items are in `docs/FOLLOW-UPS.md`.
 
 ## `mumble-bot`
 
@@ -72,6 +72,21 @@ Defaults follow the official client where it has a setting: keep-alive ping ever
 stay unanswered, 30 s for TCP and TLS per address, reconnect backoff from 1 s to 60 s with jitter (reset after 60 s of
 stable connection). A rejected login (wrong password, invalid name, missing certificate) is retried at the maximum delay
 (`RejectPolicy::SlowRetry`), or ends the bot with `RejectPolicy::Stop`.
+
+The caps of `ResourceLimits` also apply during the handshake, before the server's `ServerSync`: a server that announces
+more distinct users or channels than `max_users` or `max_channels`, or more state than `inbound_bytes` (an estimate of
+its decoded size), is refused with `ConnectError::Handshake(ProtocolError::TooManyUsers | TooManyChannels |
+TooMuchState)`. That refusal is deterministic, so it is retried like a rejected login (`ReconnectPolicy::on_reject`),
+not with the normal backoff. A `ServerSync` that names no session is refused as well (`ProtocolError::MissingSession`).
+
+### Errors
+
+`ProtocolError` says why the server's traffic was not accepted (a frame over the limit, a message that does not decode,
+a state over a cap, a connection closed before the configuration); `DisconnectReason::Protocol` and
+`ConnectError::Handshake` carry it, and its `Display` keeps the library's text. A transport failure during the handshake
+is `ConnectError::Io`, and a failure inside the bot (a panicked or lost task) is `DisconnectReason::Internal` or
+`ConnectError::Internal`, never a protocol error: the server is not blamed for a defect of the bot. The enums are
+`#[non_exhaustive]`; match them with a wildcard arm. No type of librumble appears in the public API.
 
 ### Commands and their outcomes
 
