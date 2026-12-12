@@ -192,6 +192,10 @@ pub enum RejectPolicy {
 /// A retry delay is drawn between half and all of `min(initial_delay × 2ⁿ, max_delay)`. A delay of 30 years or more is
 /// waited as about 30 years, so a `max_delay` of `Duration::MAX` means in practice no further attempt until the bot is
 /// shut down; a `reset_after` of `Duration::MAX` never resets the delays.
+///
+/// A server certificate refused by the trust configuration ([`crate::trust`]) ends the bot whatever this policy says:
+/// the event is `ConnectFailed` with `retry_in: None` and the status becomes `Stopped`, because another attempt
+/// would spend a connection of the budget on the same refusal and a person must look at the certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReconnectPolicy {

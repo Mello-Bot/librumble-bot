@@ -29,14 +29,24 @@
 //! `mumble_bot::trust`, so that a consumer can filter them as one group (for example to keep them out of an error
 //! reporting service). A pin is the digest of a public certificate, not a secret.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use mumble_client::tls as link;
-use rustls::RootCertStore;
 use rustls::client::VerifierBuilderError;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::ServerCertVerifier;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, RootCertStore};
 use thiserror::Error;
+use tracing::{info, warn};
+
+use crate::config::ServerAddress;
+
+/// The tracing target of the records about certificates and pins.
+pub(crate) const LOG_TARGET: &str = "mumble_bot::trust";
 
 /// The hash a [`CertificatePin`] is computed with.
 ///
@@ -50,6 +60,13 @@ pub enum PinAlgorithm {
 }
 
 impl PinAlgorithm {
+    /// The algorithm of the library, in the one place that maps the two.
+    pub(crate) fn to_link(self) -> link::PinAlgorithm {
+        match self {
+            Self::Sha256 => link::PinAlgorithm::Sha256,
+        }
+    }
+
     /// The bot's algorithm for a library algorithm, `None` for one this crate does not map.
     fn from_link(algorithm: link::PinAlgorithm) -> Option<Self> {
         match algorithm {
@@ -95,6 +112,26 @@ impl CertificatePin {
     /// The digest bytes.
     pub fn digest(&self) -> &[u8] {
         self.0.digest()
+    }
+
+    /// The pin of the leaf `certificate`, with `algorithm`.
+    pub(crate) fn of(certificate: &CertificateDer<'_>, algorithm: PinAlgorithm) -> Self {
+        Self(link::CertificatePin::of(certificate, algorithm.to_link()))
+    }
+
+    /// Wraps a pin of the library.
+    pub(crate) fn from_link(pin: link::CertificatePin) -> Self {
+        Self(pin)
+    }
+
+    /// The library's pin.
+    pub(crate) fn as_link(&self) -> &link::CertificatePin {
+        &self.0
+    }
+
+    /// Whether `certificate` has this pin.
+    pub(crate) fn matches(&self, certificate: &CertificateDer<'_>) -> bool {
+        self.0.matches(certificate)
     }
 }
 
@@ -345,6 +382,205 @@ impl TrustError {
     }
 }
 
+/// A pin no certificate has: SHA-256 of 32 zero bytes (finding a certificate with that digest is a preimage attack).
+/// A checked configuration with only this pin refuses every server inside the TLS handshake, and the refusal carries
+/// the presented pin; librumble's `pin_server_certificate` refuses an empty list of pins by design.
+fn no_match() -> Result<link::CertificatePin, TrustError> {
+    link::CertificatePin::from_digest(link::PinAlgorithm::Sha256, &[0_u8; 32])
+        .map_err(|error| TrustError::Verifier(error.to_string()))
+}
+
+/// The TLS configuration that enforces `known` and `roots`, built on `base`; `None` when nothing can refuse (no known
+/// pin and `FirstUse::Accept`).
+fn checked_config(
+    base: &ClientConfig,
+    known: &[CertificatePin],
+    roots: Option<&Arc<RootCertStore>>,
+    first_use: FirstUse,
+) -> Result<Option<Arc<ClientConfig>>, TrustError> {
+    if known.is_empty() && first_use == FirstUse::Accept {
+        return Ok(None);
+    }
+    let mut config = base.clone();
+    let mut pins: Vec<link::CertificatePin> = known.iter().map(|pin| pin.as_link().clone()).collect();
+    if let Some(roots) = roots {
+        link::pin_or_pkix_server_certificate(&mut config, pins, Arc::clone(roots))
+            .map_err(TrustError::from_verifier)?;
+    } else {
+        if pins.is_empty() {
+            pins.push(no_match()?);
+        }
+        link::pin_server_certificate(&mut config, pins).map_err(|error| TrustError::Verifier(error.to_string()))?;
+    }
+    Ok(Some(Arc::new(config)))
+}
+
+/// The pin a connector remembers for a server, and the configuration that enforces it.
+struct Latched {
+    pin: CertificatePin,
+    checked: Arc<ClientConfig>,
+}
+
+/// What one connection attempt is checked against.
+pub(crate) struct Attempt {
+    /// The TLS configuration of the attempt.
+    pub(crate) config: Arc<ClientConfig>,
+    /// The pins known for the server: configured and remembered.
+    known: Vec<CertificatePin>,
+}
+
+impl Attempt {
+    /// Whether a pin is known for the server, which decides between [`UntrustedReason::Changed`] and
+    /// [`UntrustedReason::NotValid`] when the attempt is refused.
+    pub(crate) fn pin_known(&self) -> bool {
+        !self.known.is_empty()
+    }
+}
+
+/// The trust policy of one connector: what to enforce, and what it remembered.
+///
+/// The memory is a map under a `std::sync::Mutex` that is never held across an `.await`; it holds one entry per
+/// server the connector is used for.
+pub(crate) struct Policy {
+    trust: ServerTrust,
+    base: Arc<ClientConfig>,
+    /// Checks a chain for the classification; `Some` when roots are configured.
+    verifier: Option<Arc<WebPkiServerVerifier>>,
+    /// The configuration for the configured pins alone.
+    initial: Option<Arc<ClientConfig>>,
+    latch: Mutex<HashMap<(String, u16), Latched>>,
+}
+
+impl Policy {
+    /// The policy of `trust` over the TLS configuration `base` (the identity's, or the default one).
+    ///
+    /// # Errors
+    ///
+    /// [`TrustError`] when the PKIX verifier cannot be built from the roots.
+    pub(crate) fn new(trust: ServerTrust, base: Arc<ClientConfig>) -> Result<Self, TrustError> {
+        let verifier = match &trust.roots {
+            Some(roots) => Some(
+                WebPkiServerVerifier::builder_with_provider(Arc::clone(roots), Arc::clone(base.crypto_provider()))
+                    .build()
+                    .map_err(TrustError::from_verifier)?,
+            ),
+            None => None,
+        };
+        let initial = checked_config(&base, &trust.pins, trust.roots.as_ref(), trust.first_use)?;
+        Ok(Self {
+            trust,
+            base,
+            verifier,
+            initial,
+            latch: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The algorithm of the pins this policy reports.
+    pub(crate) fn pin_algorithm(&self) -> PinAlgorithm {
+        self.trust.pin_algorithm
+    }
+
+    fn key(server: &ServerAddress) -> (String, u16) {
+        (server.host.to_ascii_lowercase(), server.port)
+    }
+
+    /// The configuration and the known pins for an attempt to `server`.
+    pub(crate) fn begin(&self, server: &ServerAddress) -> Attempt {
+        let latch = self.latch.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut known = self.trust.pins.clone();
+        match latch.get(&Self::key(server)) {
+            Some(latched) => {
+                known.push(latched.pin.clone());
+                Attempt {
+                    config: Arc::clone(&latched.checked),
+                    known,
+                }
+            }
+            None => Attempt {
+                config: self.initial.clone().unwrap_or_else(|| Arc::clone(&self.base)),
+                known,
+            },
+        }
+    }
+
+    /// Classifies the certificate chain `certificates` that `server` presented in a handshake that was accepted, and
+    /// remembers its pin when it is new. `None` when the server presented no certificate.
+    ///
+    /// # Errors
+    ///
+    /// [`TrustError`] when the configuration for the remembered pin cannot be built; nothing is remembered then.
+    pub(crate) fn accepted(
+        &self,
+        server: &ServerAddress,
+        attempt: &Attempt,
+        certificates: &[CertificateDer<'_>],
+    ) -> Result<Option<ServerCertificate>, TrustError> {
+        let Some(leaf) = certificates.first() else {
+            return Ok(None);
+        };
+        let pin = CertificatePin::of(leaf, self.trust.pin_algorithm);
+        let basis = self.classify(server, attempt, certificates);
+        info!(target: LOG_TARGET, %pin, ?basis, "server certificate accepted");
+        // A pin is remembered when the chain was valid or the server was first used; a configured pin is already
+        // enforced, and a known one that matched stays as it is.
+        let remember = matches!(basis, TrustBasis::Pkix | TrustBasis::FirstUse) && !self.trust.pins.contains(&pin);
+        if remember {
+            let mut latch = self.latch.lock().unwrap_or_else(PoisonError::into_inner);
+            let key = Self::key(server);
+            if latch.get(&key).is_none_or(|latched| latched.pin != pin) {
+                let mut known = self.trust.pins.clone();
+                known.push(pin.clone());
+                let checked = checked_config(&self.base, &known, self.trust.roots.as_ref(), self.trust.first_use)?
+                    .ok_or_else(|| TrustError::Verifier("a remembered pin builds no configuration".to_owned()))?;
+                let replaced = latch.insert(
+                    key,
+                    Latched {
+                        pin: pin.clone(),
+                        checked,
+                    },
+                );
+                info!(target: LOG_TARGET, %pin, replaced = replaced.is_some(), "server certificate pin remembered");
+            }
+        }
+        Ok(Some(ServerCertificate::new(pin, basis)))
+    }
+
+    /// Why the handshake that was accepted was: a valid chain first, then a known pin, else the first use.
+    fn classify(&self, server: &ServerAddress, attempt: &Attempt, certificates: &[CertificateDer<'_>]) -> TrustBasis {
+        let Some((leaf, intermediates)) = certificates.split_first() else {
+            return TrustBasis::FirstUse;
+        };
+        let valid = match (&self.verifier, ServerName::try_from(server.host.clone())) {
+            (Some(verifier), Ok(name)) => verifier
+                .verify_server_cert(leaf, intermediates, &name, &[], UnixTime::now())
+                .is_ok(),
+            _ => false,
+        };
+        if valid {
+            return TrustBasis::Pkix;
+        }
+        if attempt.known.iter().any(|pin| pin.matches(leaf)) {
+            TrustBasis::Pinned
+        } else {
+            TrustBasis::FirstUse
+        }
+    }
+
+    /// Logs a refusal. A refusal remembers nothing.
+    pub(crate) fn log_refusal(presented: &CertificatePin, reason: UntrustedReason) {
+        warn!(target: LOG_TARGET, pin = %presented, %reason, "server certificate refused");
+    }
+}
+
+impl fmt::Debug for Policy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Policy")
+            .field("trust", &self.trust)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,6 +706,104 @@ mod tests {
         // The "fetch the fingerprint" flow: nothing is trusted, everything is refused with its pin.
         assert_eq!(ServerTrust::new().with_first_use(FirstUse::Refuse).validate(), Ok(()));
         assert_eq!(ServerTrust::new().validate(), Ok(()));
+    }
+
+    const CA: &[u8] = include_bytes!("../tests/fixtures/ca_cert.der");
+    const LEAF: &[u8] = include_bytes!("../tests/fixtures/server_leaf_cert.der");
+    const RENEWED: &[u8] = include_bytes!("../tests/fixtures/server_renewed_cert.der");
+    const SELF_SIGNED: &[u8] = include_bytes!("../tests/fixtures/selfsigned_cert.der");
+
+    fn der(bytes: &[u8]) -> CertificateDer<'static> {
+        CertificateDer::from(bytes.to_vec())
+    }
+
+    fn pin_of(bytes: &[u8]) -> CertificatePin {
+        CertificatePin::of(&der(bytes), PinAlgorithm::Sha256)
+    }
+
+    fn roots() -> Arc<RootCertStore> {
+        let mut roots = RootCertStore::empty();
+        roots.add(der(CA)).unwrap();
+        Arc::new(roots)
+    }
+
+    fn policy(trust: ServerTrust) -> Policy {
+        Policy::new(trust, Arc::new(mumble_client::tls::client_config())).unwrap()
+    }
+
+    fn server(host: &str, port: u16) -> ServerAddress {
+        ServerAddress::new(host, port)
+    }
+
+    /// Runs one accepted handshake: the attempt, then the report.
+    fn accept(policy: &Policy, server: &ServerAddress, certificate: &[u8]) -> ServerCertificate {
+        let attempt = policy.begin(server);
+        policy.accepted(server, &attempt, &[der(certificate)]).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_renewed_chain_replaces_the_remembered_pin() {
+        let policy = policy(ServerTrust::new().with_roots(roots()));
+        let server = server("127.0.0.1", 64738);
+        assert_eq!(accept(&policy, &server, LEAF).trust, TrustBasis::Pkix);
+        assert_eq!(policy.begin(&server).known, [pin_of(LEAF)]);
+        // The renewal is accepted by its chain, and its pin takes the place of the old one.
+        let renewed = accept(&policy, &server, RENEWED);
+        assert_eq!(renewed, ServerCertificate::new(pin_of(RENEWED), TrustBasis::Pkix));
+        assert_eq!(policy.begin(&server).known, [pin_of(RENEWED)]);
+    }
+
+    #[test]
+    fn first_use_is_remembered_per_server_and_ignores_the_case_of_the_host() {
+        let policy = policy(ServerTrust::new());
+        let first = server("Mumble.Example.org", 64738);
+        assert!(!policy.begin(&first).pin_known());
+        assert_eq!(accept(&policy, &first, SELF_SIGNED).trust, TrustBasis::FirstUse);
+        assert_eq!(
+            policy.begin(&server("mumble.example.org", 64738)).known,
+            [pin_of(SELF_SIGNED)]
+        );
+        // Another port, another host: nothing is known.
+        assert!(!policy.begin(&server("mumble.example.org", 64739)).pin_known());
+        assert!(!policy.begin(&server("other.example.org", 64738)).pin_known());
+    }
+
+    #[test]
+    fn a_configured_pin_is_not_remembered_again() {
+        let policy = policy(ServerTrust::new().with_pins(vec![pin_of(SELF_SIGNED)]));
+        let server = server("127.0.0.1", 64738);
+        assert_eq!(accept(&policy, &server, SELF_SIGNED).trust, TrustBasis::Pinned);
+        // Only the configured pin is known: a pinned acceptance remembers nothing.
+        assert_eq!(policy.begin(&server).known, [pin_of(SELF_SIGNED)]);
+    }
+
+    #[test]
+    fn a_configured_pin_that_matches_a_valid_chain_is_reported_pkix_and_not_remembered() {
+        let policy = policy(ServerTrust::new().with_roots(roots()).with_pins(vec![pin_of(LEAF)]));
+        let server = server("127.0.0.1", 64738);
+        assert_eq!(accept(&policy, &server, LEAF).trust, TrustBasis::Pkix);
+        assert_eq!(policy.begin(&server).known, [pin_of(LEAF)]);
+    }
+
+    #[test]
+    fn no_certificate_is_no_report() {
+        let policy = policy(ServerTrust::new());
+        let server = server("127.0.0.1", 64738);
+        let attempt = policy.begin(&server);
+        assert_eq!(policy.accepted(&server, &attempt, &[]).unwrap(), None);
+        assert!(!policy.begin(&server).pin_known());
+    }
+
+    #[test]
+    fn nothing_can_refuse_without_a_pin_and_with_first_use_accept() {
+        let open = policy(ServerTrust::new());
+        assert!(Arc::ptr_eq(&open.begin(&server("127.0.0.1", 1)).config, &open.base));
+        // `Refuse` builds a configuration that refuses every certificate, even with no pin and no root.
+        let closed = policy(ServerTrust::new().with_first_use(FirstUse::Refuse));
+        assert!(!Arc::ptr_eq(
+            &closed.begin(&server("127.0.0.1", 1)).config,
+            &closed.base
+        ));
     }
 
     #[test]

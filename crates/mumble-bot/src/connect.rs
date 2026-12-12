@@ -28,6 +28,10 @@ use crate::clock;
 use crate::config::{BotConfig, ConfigError, ServerAddress};
 use crate::identity::Identity;
 use crate::io::{adaptive_frame_limit, weight};
+use crate::trust::{
+    Attempt, CertificatePin, PinAlgorithm, Policy, ServerCertificate, ServerTrust, TrustBasis, TrustError,
+    UntrustedReason,
+};
 
 #[cfg(test)]
 use mumble_client::tcp::FrameLimit;
@@ -157,6 +161,19 @@ pub enum ConnectError {
     /// The TLS handshake failed.
     #[error("the TLS handshake failed: {0}")]
     Tls(Arc<io::Error>),
+    /// The server presented a certificate the trust configuration refuses. The TLS handshake ended before anything of
+    /// the Mumble protocol was sent, so no password and no client certificate left the bot. Reconnecting cannot
+    /// help: the bot stops, and a person decides about the certificate.
+    #[error("the server certificate {presented} is not trusted: {reason}")]
+    UntrustedCertificate {
+        /// The pin of the certificate the server presented, to show to a person or to store.
+        presented: CertificatePin,
+        /// Why it is refused.
+        reason: UntrustedReason,
+        /// The TLS error.
+        #[source]
+        source: Arc<io::Error>,
+    },
     /// An address (or the Mumble handshake) did not answer in time.
     #[error("the server did not answer in time")]
     Timeout,
@@ -183,6 +200,34 @@ fn reason_suffix(reason: Option<&String>) -> String {
     reason.map_or_else(String::new, |text| format!(": {text}"))
 }
 
+/// A connected transport and what the connector learnt about the server's certificate.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct CheckedTransport {
+    /// The connected transport.
+    pub transport: Transport,
+    /// The certificate the server presented and why it was accepted; `None` when the connector reports nothing (an
+    /// in-memory connector).
+    pub certificate: Option<ServerCertificate>,
+}
+
+impl CheckedTransport {
+    /// A transport with no certificate report.
+    pub fn new(transport: Transport) -> Self {
+        Self {
+            transport,
+            certificate: None,
+        }
+    }
+
+    /// Adds the certificate report.
+    #[must_use]
+    pub fn with_certificate(mut self, certificate: ServerCertificate) -> Self {
+        self.certificate = Some(certificate);
+        self
+    }
+}
+
 /// Opens connected, TLS-wrapped streams to a Mumble server.
 ///
 /// Implement it to run a bot over another transport; [`TcpTlsConnector`] is the production implementation.
@@ -195,6 +240,19 @@ pub trait Connector: Send + Sync + 'static {
         server: &'a ServerAddress,
         budget: &'a ConnectionBudget,
     ) -> Pin<Box<dyn Future<Output = Result<Transport, ConnectError>> + Send + 'a>>;
+
+    /// Like [`Connector::connect`], with the report of the server certificate. The bot calls this one. The default
+    /// calls `connect` and reports no certificate; [`TcpTlsConnector`] implements it.
+    ///
+    /// **A connector that wraps another must forward this method**, not only `connect`, or the report, the refusal
+    /// and the remembered pin of the inner connector are lost.
+    fn connect_checked<'a>(
+        &'a self,
+        server: &'a ServerAddress,
+        budget: &'a ConnectionBudget,
+    ) -> Pin<Box<dyn Future<Output = Result<CheckedTransport, ConnectError>> + Send + 'a>> {
+        Box::pin(async move { self.connect(server, budget).await.map(CheckedTransport::new) })
+    }
 }
 
 /// Connects over TCP and TLS with the bot's identity.
@@ -203,55 +261,125 @@ pub trait Connector: Send + Sync + 'static {
 /// attempt reserves a slot in the connection budget and then gets one timeout for TCP connect plus TLS handshake,
 /// restarted for the next address. The next address is tried after a TCP error or a timeout, not after a TLS error:
 /// the server answered, and another address of the same host would cost a second budget slot for the same refusal.
+///
+/// Without a [`ServerTrust`] every certificate is accepted and reported as [`TrustBasis::NotChecked`]. With one
+/// ([`TcpTlsConnector::with_trust`], or `BotConfig::trust` through [`TcpTlsConnector::from_config`]) the connector
+/// enforces it and remembers, in memory, the pin of each server it accepted; see [`crate::trust`]. Clones share that
+/// memory.
 #[derive(Clone)]
 pub struct TcpTlsConnector {
     tls: Arc<rustls::ClientConfig>,
     timeout: Duration,
+    /// The trust policy, or the reason it cannot be built (kept, so that a connector never falls back to accepting
+    /// every certificate).
+    policy: Option<Result<Arc<Policy>, TrustError>>,
 }
 
 impl TcpTlsConnector {
-    /// A connector presenting `identity` as TLS client certificate (none: anonymous), with `timeout` per address.
+    /// A connector presenting `identity` as TLS client certificate (none: anonymous), with `timeout` per address, that
+    /// accepts every certificate.
     pub fn new(identity: Option<&Identity>, timeout: Duration) -> Self {
         let tls = identity.map_or_else(
             || Arc::new(mumble_client::tls::client_config()),
             |identity| Arc::clone(identity.tls_config()),
         );
-        Self { tls, timeout }
+        Self {
+            tls,
+            timeout,
+            policy: None,
+        }
     }
 
-    /// A connector for the identity and the connect timeout of `config`.
+    /// A connector for the identity, the connect timeout and the trust of `config`.
+    ///
+    /// A trust that cannot be used (which [`BotConfig::validate`] reports) makes every connection fail with
+    /// [`ConfigError::Trust`] instead of accepting every certificate.
     pub fn from_config(config: &BotConfig) -> Self {
-        Self::new(config.identity.as_ref(), config.timeouts.connect)
+        let connector = Self::new(config.identity.as_ref(), config.timeouts.connect);
+        match &config.trust {
+            Some(trust) => connector.with_policy(trust.clone()),
+            None => connector,
+        }
     }
 
-    async fn connect_host(&self, server: &ServerAddress, budget: &ConnectionBudget) -> Result<Transport, ConnectError> {
+    /// The same connector, enforcing `trust` and starting with an empty memory.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Trust`] when the PKIX verifier cannot be built from the roots.
+    pub fn with_trust(self, trust: ServerTrust) -> Result<Self, ConfigError> {
+        let connector = self.with_policy(trust);
+        match connector.policy {
+            Some(Err(error)) => Err(ConfigError::Trust(error)),
+            _ => Ok(connector),
+        }
+    }
+
+    fn with_policy(mut self, trust: ServerTrust) -> Self {
+        self.policy = Some(Policy::new(trust, Arc::clone(&self.tls)).map(Arc::new));
+        self
+    }
+
+    async fn connect_host(
+        &self,
+        server: &ServerAddress,
+        budget: &ConnectionBudget,
+    ) -> Result<CheckedTransport, ConnectError> {
+        let (policy, attempt) = match &self.policy {
+            None => (None, None),
+            Some(Err(error)) => return Err(ConnectError::Config(ConfigError::Trust(error.clone()))),
+            Some(Ok(policy)) => (Some(policy), Some(policy.begin(server))),
+        };
+        let tls = attempt
+            .as_ref()
+            .map_or_else(|| Arc::clone(&self.tls), |attempt| Arc::clone(&attempt.config));
         let timeouts = link::Timeouts::default().with_connect(self.timeout);
-        let (stream, address) =
-            link::connect_host_with(&server.host, server.port, Arc::clone(&self.tls), &timeouts, |address| {
-                // Called synchronously by the library for each address it is about to try: the slot is awaited by the
-                // attempt, and Murmur counts per source address.
-                let reserved = budget.reserve_address(address);
-                async move {
-                    let slot = reserved.await;
-                    // Runs once, when the TCP connect completes: dates the slot then (see `budget` for how that
-                    // relates to Murmur's count). Dropped unrun (a timeout, a cancellation), the slot's own `Drop`
-                    // dates it at that moment.
-                    move || {
-                        slot.mark().connected();
-                        drop(slot);
-                    }
+        let (stream, address) = link::connect_host_with(&server.host, server.port, tls, &timeouts, |address| {
+            // Called synchronously by the library for each address it is about to try: the slot is awaited by the
+            // attempt, and Murmur counts per source address.
+            let reserved = budget.reserve_address(address);
+            async move {
+                let slot = reserved.await;
+                // Runs once, when the TCP connect completes: dates the slot then (see `budget` for how that
+                // relates to Murmur's count). Dropped unrun (a timeout, a cancellation), the slot's own `Drop`
+                // dates it at that moment.
+                move || {
+                    slot.mark().connected();
+                    drop(slot);
                 }
-            })
-            .await
-            .map_err(|error| {
+            }
+        })
+        .await
+        .map_err(|error| {
+            let algorithm = policy.map_or(PinAlgorithm::default(), |policy| policy.pin_algorithm());
+            let pin_known = attempt.as_ref().is_some_and(Attempt::pin_known);
+            let error = ConnectError::from_link(error, algorithm, pin_known);
+            match &error {
+                ConnectError::UntrustedCertificate { presented, reason, .. } => {
+                    Policy::log_refusal(presented, *reason);
+                }
                 // The library names the stage that failed, the bot's error does not.
-                debug!(%error, "TCP and TLS step failed");
-                ConnectError::from_link(error)
-            })?;
-        Ok(Transport {
+                other => debug!(error = %other, "TCP and TLS step failed"),
+            }
+            error
+        })?;
+        let certificates = mumble_client::tls::peer_certificates(&stream).unwrap_or_default();
+        let certificate = match (policy, &attempt) {
+            (Some(policy), Some(attempt)) => policy
+                .accepted(server, attempt, certificates)
+                .map_err(|error| ConnectError::Config(ConfigError::Trust(error)))?,
+            _ => certificates.first().map(|leaf| {
+                ServerCertificate::new(
+                    CertificatePin::of(leaf, PinAlgorithm::default()),
+                    TrustBasis::NotChecked,
+                )
+            }),
+        };
+        let transport = Transport {
             stream: Box::new(stream),
             udp_peer: Some(address),
-        })
+        };
+        Ok(CheckedTransport { transport, certificate })
     }
 }
 
@@ -259,6 +387,7 @@ impl fmt::Debug for TcpTlsConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TcpTlsConnector")
             .field("timeout", &self.timeout)
+            .field("trust", &self.policy)
             .finish_non_exhaustive()
     }
 }
@@ -269,6 +398,14 @@ impl Connector for TcpTlsConnector {
         server: &'a ServerAddress,
         budget: &'a ConnectionBudget,
     ) -> Pin<Box<dyn Future<Output = Result<Transport, ConnectError>> + Send + 'a>> {
+        Box::pin(async move { self.connect_host(server, budget).await.map(|checked| checked.transport) })
+    }
+
+    fn connect_checked<'a>(
+        &'a self,
+        server: &'a ServerAddress,
+        budget: &'a ConnectionBudget,
+    ) -> Pin<Box<dyn Future<Output = Result<CheckedTransport, ConnectError>> + Send + 'a>> {
         Box::pin(self.connect_host(server, budget))
     }
 }
@@ -290,7 +427,27 @@ impl ConnectError {
     }
 
     /// The bot's error for an error of `connect_host_with`.
-    fn from_link(error: link::ConnectError) -> Self {
+    ///
+    /// A pinned configuration that refused the server becomes [`ConnectError::UntrustedCertificate`], with the pin
+    /// of the presented certificate in `algorithm`; `pin_known` tells whether a pin was known for the attempt.
+    fn from_link(error: link::ConnectError, algorithm: PinAlgorithm, pin_known: bool) -> Self {
+        if let Some(mismatch) = error.pin_mismatch() {
+            let presented = CertificatePin::from_link(mismatch.presented_pin(algorithm.to_link()));
+            let reason = if pin_known {
+                UntrustedReason::Changed
+            } else {
+                UntrustedReason::NotValid
+            };
+            if let link::ConnectError::Tls(source) = error {
+                return Self::UntrustedCertificate {
+                    presented,
+                    reason,
+                    source: Arc::new(source),
+                };
+            }
+            // `pin_mismatch` is `Some` for a TLS error only.
+            return Self::Tcp(Arc::new(io::Error::other(error)));
+        }
         match error {
             // Every stage, the budget included (the bot sets no overall deadline, so that stage cannot end it).
             link::ConnectError::TimedOut { .. } => Self::Timeout,
@@ -368,6 +525,8 @@ pub(crate) struct Established {
     pub(crate) server_config_seen: bool,
     /// Where UDP voice goes, when the transport has an address.
     pub(crate) udp_peer: Option<SocketAddr>,
+    /// The certificate the server presented, when the connector reports it.
+    pub(crate) certificate: Option<ServerCertificate>,
 }
 
 /// Connects through `connector`, runs the Mumble handshake as a bot and waits for the first `ServerConfig`.
@@ -391,7 +550,12 @@ async fn establish_with(
     config: &BotConfig,
     guard: CredentialsGuard,
 ) -> Result<Established, ConnectError> {
-    let Transport { stream, udp_peer } = connector.connect(&config.server, &config.connection_budget).await?;
+    let CheckedTransport {
+        transport: Transport { stream, udp_peer },
+        certificate,
+    } = connector
+        .connect_checked(&config.server, &config.connection_budget)
+        .await?;
     let timeouts = config.timeouts.to_link();
     // The handshake and the wait for the `ServerConfig` end together: librumble takes the same bound from its own
     // reading of the clock a few microseconds later, so its handshake never ends before this deadline.
@@ -449,6 +613,7 @@ async fn establish_with(
         early,
         server_config_seen: seen,
         udp_peer,
+        certificate,
     })
 }
 
@@ -508,6 +673,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
+    fn from_link_plain(error: link::ConnectError) -> ConnectError {
+        ConnectError::from_link(error, PinAlgorithm::default(), false)
+    }
+
     // ---- library errors --------------------------------------------------------------------------------------
 
     #[test]
@@ -517,11 +686,11 @@ mod tests {
             after: Duration::from_secs(30),
             overall: false,
         };
-        assert!(matches!(ConnectError::from_link(timed_out), ConnectError::Timeout));
+        assert!(matches!(from_link_plain(timed_out), ConnectError::Timeout));
 
         let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
         let text = refused.to_string();
-        match ConnectError::from_link(link::ConnectError::Tcp(refused)) {
+        match from_link_plain(link::ConnectError::Tcp(refused)) {
             ConnectError::Tcp(error) => {
                 assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
                 assert_eq!(error.to_string(), text);
@@ -530,23 +699,23 @@ mod tests {
         }
 
         let invalid = io::Error::from(io::ErrorKind::InvalidData);
-        match ConnectError::from_link(link::ConnectError::Tls(invalid)) {
+        match from_link_plain(link::ConnectError::Tls(invalid)) {
             ConnectError::Tls(error) => assert_eq!(error.kind(), io::ErrorKind::InvalidData),
             other => panic!("{other:?}"),
         }
 
-        match ConnectError::from_link(link::ConnectError::InvalidServerName("a b".to_owned())) {
+        match from_link_plain(link::ConnectError::InvalidServerName("a b".to_owned())) {
             ConnectError::Tls(error) => assert_eq!(error.kind(), io::ErrorKind::InvalidInput),
             other => panic!("{other:?}"),
         }
 
         assert!(matches!(
-            ConnectError::from_link(link::ConnectError::NoAddress),
+            from_link_plain(link::ConnectError::NoAddress),
             ConnectError::NoAddress
         ));
 
         let unresolved = io::Error::from(io::ErrorKind::NotFound);
-        match ConnectError::from_link(link::ConnectError::Resolve(unresolved)) {
+        match from_link_plain(link::ConnectError::Resolve(unresolved)) {
             ConnectError::Resolve(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
             other => panic!("{other:?}"),
         }

@@ -26,7 +26,7 @@ use crate::blob_store::BlobStore;
 use crate::bot::ConnectionStatus;
 use crate::clock;
 use crate::command::{CommandError, Reply, Requested};
-use crate::config::{BotConfig, RejectPolicy};
+use crate::config::{BotConfig, ConfigError, RejectPolicy};
 use crate::connect::{ConnectError, Connector, Established, establish};
 use crate::event::{Event, EventEnvelope};
 use crate::ids::{ConnectionSeq, SessionId};
@@ -339,6 +339,7 @@ impl Actor {
             mut early,
             udp_peer,
             server_config_seen,
+            certificate,
         } = established;
         // The last `ServerConfig` of the handshake overrides the bandwidth of `ServerSync`.
         let server_bandwidth = early
@@ -352,6 +353,7 @@ impl Actor {
         debug!(server_config_seen, early = early.len(), "handshake complete");
         let limits = StateLimits::from(&self.config.limits);
         let state = StateMut::from_handshake(&outcome, connection, limits).and_then(|mut state| {
+            state.set_server_certificate(certificate);
             // What the server sent between `ServerSync` and its `ServerConfig` belongs to the initial state; the
             // snapshot of `Connected` already holds it, so its changes are not events.
             for message in &early {
@@ -430,13 +432,13 @@ impl Actor {
                     retry_in: None,
                 }],
             );
-            warn!(%error, "the first connection attempt failed");
+            log_connect_failure(&error, None, None);
             let _ = first.send(Err(error));
             self.phase = Phase::Stopped;
             return;
         }
         let retry_in = self.retry_delay(&error);
-        warn!(attempt, %error, ?retry_in, "connection attempt failed");
+        log_connect_failure(&error, Some(attempt), retry_in);
         self.publish(
             None,
             vec![Event::ConnectFailed {
@@ -462,7 +464,11 @@ impl Actor {
                 RejectPolicy::SlowRetry => Some(self.backoff.max_delay()),
                 RejectPolicy::Retry => Some(self.backoff.next_delay()),
             },
-            ConnectError::Shutdown => None,
+            // A certificate a person must look at, or a trust configuration that cannot be used: another attempt
+            // would only spend a connection of the budget on the same refusal.
+            ConnectError::Shutdown
+            | ConnectError::UntrustedCertificate { .. }
+            | ConnectError::Config(ConfigError::Trust(_)) => None,
             _ => Some(self.backoff.next_delay()),
         }
     }
@@ -499,6 +505,18 @@ fn wipe_handshake_secrets(outcome: &mut HandshakeOutcome, early: &mut [Message])
         if let Message::CryptSetup(setup) = message {
             setup.zeroize();
         }
+    }
+}
+
+/// Logs a failed connection attempt. A certificate refusal carries the presented fingerprint, so it goes to the
+/// target of the trust module, which a consumer can filter as a group.
+fn log_connect_failure(error: &ConnectError, attempt: Option<u32>, retry_in: Option<Duration>) {
+    match (error, attempt) {
+        (ConnectError::UntrustedCertificate { .. }, _) => {
+            warn!(target: crate::trust::LOG_TARGET, attempt, %error, ?retry_in, "connection attempt refused");
+        }
+        (_, None) => warn!(%error, "the first connection attempt failed"),
+        (_, Some(attempt)) => warn!(attempt, %error, ?retry_in, "connection attempt failed"),
     }
 }
 

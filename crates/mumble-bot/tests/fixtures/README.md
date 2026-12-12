@@ -7,3 +7,68 @@ Throw-away key material for tests only; none of it identifies a real server or u
   librumble's `client_rsa_pkcs1_key.der` and `client_rsa_cert.der` test fixtures.
 - `other_key_pkcs8.pem`: an unrelated P-256 private key in PKCS#8 form (`BEGIN PRIVATE KEY`), used to build
   certificate/key mismatches and to check that PKCS#8 keys are accepted.
+- `ca_cert.der`, `server_leaf_cert.der`, `server_leaf_key.der`, `server_renewed_cert.der`,
+  `server_renewed_key.der`, `selfsigned_cert.der`, `selfsigned_key.der`: the certificates of the server trust tests
+  (`tests/server_trust.rs`). A test CA signs two leaves for `127.0.0.1` (`subjectAltName = IP:127.0.0.1`): the
+  leaf and a renewal of it with another key (same name, another certificate, so another pin). The self-signed leaf
+  has the same name and no CA behind it. Certificates are DER, keys are PKCS#8 DER, all P-256, valid from
+  2025-01-01 to 2125-01-01. Throw-away and non-secret.
+
+  Made with the `openssl` command line (a tool, not a dependency), with this `ca.cnf`, an empty `index.txt` and a
+  `serial` file holding `01`:
+
+  ```ini
+  [ca]
+  default_ca = CA_default
+  [CA_default]
+  dir = .
+  database = ./index.txt
+  new_certs_dir = .
+  serial = ./serial
+  default_md = sha256
+  policy = policy_any
+  unique_subject = no
+  copy_extensions = none
+  [policy_any]
+  commonName = supplied
+  [req]
+  distinguished_name = dn
+  prompt = no
+  [dn]
+  CN = mumble-bot-test-ca
+  [ca_ext]
+  basicConstraints = critical,CA:TRUE
+  keyUsage = critical,keyCertSign,cRLSign
+  subjectKeyIdentifier = hash
+  [leaf_ext]
+  subjectAltName = IP:127.0.0.1
+  basicConstraints = critical,CA:FALSE
+  keyUsage = critical,digitalSignature
+  extendedKeyUsage = serverAuth
+  authorityKeyIdentifier = keyid
+  [ss_ext]
+  subjectAltName = IP:127.0.0.1
+  basicConstraints = critical,CA:FALSE
+  keyUsage = critical,digitalSignature
+  extendedKeyUsage = serverAuth
+  ```
+
+  ```sh
+  D="-startdate 20250101000000Z -enddate 21250101000000Z -batch -notext"
+  openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+  openssl req -new -key ca.key -subj "/CN=mumble-bot-test-ca" -out ca.csr
+  openssl ca -config ca.cnf -selfsign -keyfile ca.key -in ca.csr -extensions ca_ext $D -out ca.pem
+  openssl x509 -in ca.pem -outform DER -out ca_cert.der
+  for n in server_leaf server_renewed; do
+    openssl ecparam -name prime256v1 -genkey -noout -out $n.ec.key
+    openssl pkcs8 -topk8 -nocrypt -in $n.ec.key -outform DER -out ${n}_key.der
+    openssl req -new -key $n.ec.key -subj "/CN=127.0.0.1" -out $n.csr
+    openssl ca -config ca.cnf -cert ca.pem -keyfile ca.key -in $n.csr -extensions leaf_ext $D -out $n.pem
+    openssl x509 -in $n.pem -outform DER -out ${n}_cert.der
+  done
+  openssl ecparam -name prime256v1 -genkey -noout -out ss.ec.key
+  openssl pkcs8 -topk8 -nocrypt -in ss.ec.key -outform DER -out selfsigned_key.der
+  openssl req -new -key ss.ec.key -subj "/CN=127.0.0.1" -out ss.csr
+  openssl ca -config ca.cnf -selfsign -keyfile ss.ec.key -in ss.csr -extensions ss_ext $D -out ss.pem
+  openssl x509 -in ss.pem -outform DER -out selfsigned_cert.der
+  ```

@@ -20,6 +20,7 @@ use crate::config::ResourceLimits;
 use crate::event::{ChannelChanges, ChannelField, IncomingText, UserChanges, UserField};
 use crate::ids::{BlobHash, ChannelId, ConnectionSeq, Permissions, SessionId};
 use crate::redact::{Len, opt_len};
+use crate::trust::ServerCertificate;
 
 /// The deepest channel chain any walk follows.
 const MAX_DEPTH: usize = 1024;
@@ -232,6 +233,7 @@ impl StateMut {
             text_limits: ServerTextLimits::CLIENT_DEFAULT,
             max_users: None,
             recording_allowed: None,
+            server_certificate: None,
         };
         let mut state = Self::disconnected(limits);
         state.connection = Some(Arc::new(info));
@@ -243,6 +245,13 @@ impl StateMut {
             state.apply_user_state(user, &mut discarded)?;
         }
         Ok(state)
+    }
+
+    /// Records the certificate the server presented in the connection data.
+    pub(crate) fn set_server_certificate(&mut self, certificate: Option<ServerCertificate>) {
+        if let Some(info) = self.connection.as_mut() {
+            Arc::make_mut(info).server_certificate = certificate;
+        }
     }
 
     /// Forgets everything (the connection ended).
