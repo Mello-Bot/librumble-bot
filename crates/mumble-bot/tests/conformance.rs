@@ -342,6 +342,66 @@ async fn ban_applied() {
     record::check("ban_applied", &text);
 }
 
+/// The certificate of the server, seen three ways, each with one `Bot::connect` (a first attempt, never a retry): with
+/// no trust configuration (reported unchecked, with its pin), pinned by that pin, and against a pin it does not have
+/// (refused inside the TLS handshake, with the presented pin). Three connections through the budget of the suite.
+#[tokio::test]
+#[ignore = "needs a Murmur server, see the module documentation"]
+async fn server_certificate_first_use_then_pinned_then_refused() {
+    use mumble_bot::connect::ConnectError;
+    use mumble_bot::trust::{CertificatePin, ServerTrust, TrustBasis, UntrustedReason};
+
+    let backend = MurmurBackend::from_env().await;
+    let config = |trust: Option<ServerTrust>| {
+        let number = backend.counter.fetch_add(1, Ordering::Relaxed);
+        let config = BotConfig::new(
+            backend.host.clone(),
+            backend.port,
+            format!("cert-{}-{number}", std::process::id()),
+        );
+        match trust {
+            Some(trust) => config.with_trust(trust),
+            None => config,
+        }
+    };
+
+    let (bot, _events) = Bot::connect(config(None)).await.expect("connect without trust");
+    let certificate = bot
+        .state()
+        .connection()
+        .and_then(|info| info.server_certificate.clone())
+        .expect("the TLS connector reports the certificate");
+    assert_eq!(certificate.trust, TrustBasis::NotChecked);
+    let pin = certificate.pin;
+    bot.shutdown().await;
+    if let Ok(expected) = std::env::var("MUMBLE_BOT_MURMUR_PIN") {
+        assert_eq!(pin.to_string(), expected, "the pin printed by conformance_setup");
+    }
+
+    let pinned = ServerTrust::new().with_pins(vec![pin.clone()]);
+    let (bot, _events) = Bot::connect(config(Some(pinned))).await.expect("connect pinned");
+    let certificate = bot
+        .state()
+        .connection()
+        .and_then(|info| info.server_certificate.clone())
+        .expect("the TLS connector reports the certificate");
+    assert_eq!((certificate.pin, certificate.trust), (pin.clone(), TrustBasis::Pinned));
+    bot.shutdown().await;
+
+    let wrong: CertificatePin = format!("sha256:{}", "00".repeat(32)).parse().expect("a pin");
+    let refused = ServerTrust::new().with_pins(vec![wrong]);
+    let Err(error) = Bot::connect(config(Some(refused))).await else {
+        panic!("a certificate that matches no pin must be refused");
+    };
+    match error {
+        ConnectError::UntrustedCertificate { presented, reason, .. } => {
+            assert_eq!(presented, pin);
+            assert_eq!(reason, UntrustedReason::Changed);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The whole handshake burst of two bots that connect one after the other.
 #[tokio::test]
 #[ignore = "needs a Murmur server, see the module documentation"]
