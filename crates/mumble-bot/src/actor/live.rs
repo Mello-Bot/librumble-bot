@@ -725,6 +725,7 @@ mod tests {
             stats: Arc::new(StatsAtomics::default()),
             voice_packets: None,
             first: None,
+            certificate: watch::channel(None).0,
         });
         actor.stopping = true;
         // The writer's lane has room for the close request and is never read; the reader never ends.
@@ -797,6 +798,7 @@ mod tests {
             stats: Arc::new(StatsAtomics::default()),
             voice_packets: None,
             first: None,
+            certificate: watch::channel(None).0,
         });
         let (control, writer) = mpsc::channel(64);
         let mut live = Live::detached(&config, SessionId(1), control);

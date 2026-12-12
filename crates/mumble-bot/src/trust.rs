@@ -361,6 +361,45 @@ impl fmt::Display for UntrustedReason {
     }
 }
 
+/// What a connection attempt concluded about the certificate the server presented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Verdict {
+    /// The certificate was accepted, for this reason.
+    Accepted(TrustBasis),
+    /// The certificate was refused, for this reason.
+    Refused(UntrustedReason),
+}
+
+/// The outcome of the certificate check of one connection attempt, read through
+/// [`Bot::watch_certificate`](crate::bot::Bot::watch_certificate).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CertificateOutcome {
+    /// The number of the outcome: 1 for the first one a bot writes, then one more each time, never reset. **The
+    /// key to deduplicate by**: two outcomes of one bot are the same outcome if and only if their `seq` is equal.
+    pub seq: u64,
+    /// The number of the attempt, as in `Event::Connecting`. Information only: it starts again at 1 after every
+    /// stable connection, so two different outcomes can have the same `attempt`.
+    pub attempt: u32,
+    /// The pin of the certificate the server presented.
+    pub presented: CertificatePin,
+    /// What was concluded.
+    pub verdict: Verdict,
+}
+
+impl CertificateOutcome {
+    /// An outcome, for consumers and tests outside this crate.
+    pub fn new(seq: u64, attempt: u32, presented: CertificatePin, verdict: Verdict) -> Self {
+        Self {
+            seq,
+            attempt,
+            presented,
+            verdict,
+        }
+    }
+}
+
 /// Why a [`ServerTrust`] cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]

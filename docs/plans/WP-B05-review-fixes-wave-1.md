@@ -106,6 +106,7 @@ the certificate design of section 3.3 in the points below, and they are decided 
 | Id | Owner's decision (2026-12-12) | Task |
 | --- | --- | --- |
 | **R1** | `Bot::watch_certificate(&self) -> tokio::sync::watch::Receiver<Option<CertificateOutcome>>` in `mumble_bot::trust`. `CertificateOutcome { attempt: u32, presented: CertificatePin, verdict: Verdict }` and `Verdict { Accepted(TrustBasis), Refused(UntrustedReason) }`, both `#[non_exhaustive]`. The actor writes with `send_replace` the outcome of every attempt in which it saw a certificate, **before** it broadcasts `Event::Connected` / `Event::ConnectFailed` and before the status becomes `Stopped`. A connector that reports no certificate writes nothing. A `watch` never lags and keeps its last value after the actor ends | T16 |
+| **R1b** (near's review) | `CertificateOutcome` gains `seq: u64`, one more than the outcome it replaces and never reset: the deduplication key (`attempt` restarts from 1 after a stable connection, so a refusal after a reconnection can have the attempt of an earlier outcome). `Bot::watch_certificate()` returns a receiver on which `mark_changed()` was called when the current value is `Some`, so `changed()` fires for an outcome written before the caller subscribed; the signature of `spawn_with` does not change (it would break near) | T16 |
 | **R2** | For `ConnectError::UntrustedCertificate` the generic `warn!` "connection attempt failed" does not print the error's text: it records `attempt` and `kind = "untrusted certificate"`. The details stay in the records of target `mumble_bot::trust` | T17 |
 | **R3** | A pin remembered from a `Pkix` acceptance only **classifies**: it is not added to the pins of the checked configuration (librumble accepts a pinned leaf before PKIX, without validity, name or chain), so the next attempt needs a valid chain again. A refusal whose leaf equals that pin is `UntrustedReason::NoLongerValid`; another leaf stays `Changed`. The latch of a `FirstUse` acceptance is unchanged (an acceptance pin). B05-12 is unchanged. This replaces the second bullet of X2 ("a server that showed a valid chain once is held to its pin") | T18 |
 | **R5** | `examples/conformance_setup.rs` prints `MUMBLE_BOT_MURMUR_PIN=sha256:<hex>`; the README exports it | T19 |
@@ -117,7 +118,7 @@ not a "known pin" for the acceptance (it classifies); a refusal of the leaf of a
 latch holds `{ pin, kind: Classification | Acceptance, checked }`; a `Classification` latch builds its checked
 configuration from the configured pins alone (roots kept), an `Acceptance` latch adds its pin as before.
 
-Tests (new unless marked): T16 `a_lagging_subscriber_still_reads_the_refusal` (the broadcast overflowed between refusal
+Tests (new unless marked): T16 `a_refusal_after_a_stable_connection_has_a_greater_seq_with_the_same_attempt`, `an_outcome_written_before_the_receiver_was_taken_is_seen_by_changed`, `a_lagging_subscriber_still_reads_the_refusal` (the broadcast overflowed between refusal
 and read), `the_outcome_is_readable_after_the_bot_stopped`, `the_outcome_precedes_connect_failed`,
 `the_fake_writes_no_outcome`; T17 `a_refusal_is_logged_with_the_pin_only_under_the_trust_target` (a captured log of a
 refused attempt); T18 `a_pkix_latched_leaf_whose_chain_stops_validating_is_refused_no_longer_valid`,

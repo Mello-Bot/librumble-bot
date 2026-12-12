@@ -23,6 +23,7 @@ use crate::event::Events;
 use crate::ids::{ChannelId, ConnectionSeq, SessionId};
 use crate::state::{Channel, ServerState, User};
 use crate::stats::{BotStats, OutcomeKind, StatsAtomics};
+use crate::trust::CertificateOutcome;
 use crate::voice::{self, Gain, PlayError, PlayRequest, Playback, VoicePackets};
 
 /// Where a bot stands in its connection cycle.
@@ -69,6 +70,7 @@ struct Shared {
     requests: mpsc::Sender<Request>,
     status: watch::Receiver<ConnectionStatus>,
     state: watch::Receiver<Arc<ServerState>>,
+    certificate: watch::Receiver<Option<CertificateOutcome>>,
     /// Weak, so that the events end when the actor ends: a strong sender held here would keep the channel open for
     /// as long as any handle exists, and [`Events::recv`] would never report `Closed`.
     events: broadcast::WeakSender<Arc<crate::event::EventEnvelope>>,
@@ -164,6 +166,7 @@ impl Bot {
             }
             _ => (None, None),
         };
+        let (certificate_tx, certificate_rx) = watch::channel(None);
         let label = config.label.clone();
         let span = info_span!("mumble_bot", bot = %label);
         let args = actor::Args {
@@ -176,6 +179,7 @@ impl Bot {
             stats: Arc::clone(&stats),
             voice_packets: voice_sender,
             first,
+            certificate: certificate_tx,
         };
         // The actor reports its end through the status, so the join handle is not kept.
         runtime.spawn(actor::run(args).instrument(span));
@@ -185,6 +189,7 @@ impl Bot {
                 requests,
                 status: status_rx,
                 state: state_rx,
+                certificate: certificate_rx,
                 events: events_tx.downgrade(),
                 stats: Arc::clone(&stats),
                 voice_packets: Mutex::new(voice_packets),
@@ -223,6 +228,28 @@ impl Bot {
     /// A receiver of state snapshots, for a consumer that wants to be woken by changes.
     pub fn watch_state(&self) -> watch::Receiver<Arc<ServerState>> {
         self.shared.state.clone()
+    }
+
+    /// A receiver of the outcome of the certificate check: `None` until an attempt has seen a certificate, then the
+    /// outcome of the latest such attempt, accepted or refused.
+    ///
+    /// Every outcome carries a `seq`, one more than the outcome it replaces and never reset: deduplicate by it, not by
+    /// `attempt`, which starts again after a stable connection.
+    ///
+    /// The value is written before the `Connected` or `ConnectFailed` event of the same attempt and before the status
+    /// becomes `Stopped`, so a consumer that reads it when it receives the event finds it. Unlike the event stream it
+    /// never lags, and it keeps its last value after the bot has stopped. A connector that reports no certificate
+    /// (an in-memory one) writes nothing. An attempt that fails before TLS completes, or after the certificate was
+    /// accepted and before the connection is up, leaves the previous value or its own accepted outcome as it is.
+    pub fn watch_certificate(&self) -> watch::Receiver<Option<CertificateOutcome>> {
+        let mut receiver = self.shared.certificate.clone();
+        // A receiver starts with its current value marked as seen. An outcome written before this call is marked as
+        // changed, so `changed()` returns for it at once: the caller never misses an outcome written before it
+        // subscribed.
+        if receiver.borrow().is_some() {
+            receiver.mark_changed();
+        }
+        receiver
     }
 
     /// Subscribes to the events from now on.
@@ -753,6 +780,7 @@ mod tests {
                 requests,
                 status: status_rx,
                 state: state_rx,
+                certificate: watch::channel(None).1,
                 events: events.downgrade(),
                 stats: Arc::default(),
                 voice_packets: Mutex::new(None),

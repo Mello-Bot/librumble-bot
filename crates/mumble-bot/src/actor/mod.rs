@@ -27,12 +27,13 @@ use crate::bot::ConnectionStatus;
 use crate::clock;
 use crate::command::{CommandError, Reply, Requested};
 use crate::config::{BotConfig, ConfigError, RejectPolicy};
-use crate::connect::{ConnectError, Connector, Established, establish};
+use crate::connect::{ConnectError, Connector, Established, establish_reporting};
 use crate::event::{Event, EventEnvelope};
 use crate::ids::{ConnectionSeq, SessionId};
 use crate::state::{ServerState, StateError, StateLimits, StateMut};
 use crate::stats::{StatsAtomics, Welford};
 use crate::task::AbortOnDrop;
+use crate::trust::CertificateOutcome;
 use crate::voice::{ConnectionVoice, PlayError, PlayRequest, RawSink, VoicePacket};
 
 /// What a [`Bot`](crate::bot::Bot) handle asks of the actor.
@@ -83,6 +84,8 @@ pub(crate) struct Args {
     pub(crate) voice_packets: Option<mpsc::Sender<VoicePacket>>,
     /// Answers `Bot::connect`: the first attempt's result. With it, a failed first attempt ends the bot.
     pub(crate) first: Option<oneshot::Sender<Result<ConnectionSeq, ConnectError>>>,
+    /// Where the outcome of each certificate check is published.
+    pub(crate) certificate: watch::Sender<Option<CertificateOutcome>>,
 }
 
 /// Publishes `Stopped` when the actor ends, however it ends (a panic included).
@@ -140,6 +143,9 @@ struct Actor {
     /// The bandwidth voice asks for, in bits per second, across connections. Every voice task subscribes: a change
     /// reaches it as the latest value and is never queued or dropped.
     bandwidth: watch::Sender<u32>,
+    /// The outcome of the certificate check of the latest attempt that saw a certificate. Written by the connection
+    /// task before the attempt's result reaches the actor, so before the matching event.
+    certificate: Arc<watch::Sender<Option<CertificateOutcome>>>,
     /// Whether UDP was found broken on an earlier connection: the next one starts on the tunnel. In memory for the
     /// bot's runtime only, never persisted.
     udp_broken: Arc<AtomicBool>,
@@ -162,6 +168,7 @@ impl Actor {
             stats,
             voice_packets,
             first,
+            certificate,
         } = args;
         let limits = StateLimits::from(&config.limits);
         let store = config
@@ -171,6 +178,7 @@ impl Actor {
         Self {
             blobs: BlobCache::new(config.limits.blob_cache_bytes),
             bandwidth: watch::channel(config.voice.bandwidth).0,
+            certificate: Arc::new(certificate),
             udp_broken: Arc::default(),
             store,
             backoff: Backoff::new(&config.reconnect),
@@ -323,9 +331,10 @@ impl Actor {
         self.publish(None, vec![Event::Connecting { attempt }]);
         let connector = Arc::clone(&self.connector);
         let config = Arc::clone(&self.config);
-        let task = AbortOnDrop::new(tokio::spawn(
-            async move { establish(connector.as_ref(), &config).await },
-        ));
+        let certificate = Arc::clone(&self.certificate);
+        let task = AbortOnDrop::new(tokio::spawn(async move {
+            establish_reporting(connector.as_ref(), &config, (attempt, &certificate)).await
+        }));
         self.phase = Phase::Connecting { attempt, task };
     }
 

@@ -29,8 +29,8 @@ use crate::config::{BotConfig, ConfigError, ServerAddress};
 use crate::identity::Identity;
 use crate::io::{adaptive_frame_limit, weight};
 use crate::trust::{
-    Attempt, CertificatePin, PinAlgorithm, Policy, ServerCertificate, ServerTrust, TrustBasis, TrustError,
-    UntrustedReason,
+    Attempt, CertificateOutcome, CertificatePin, PinAlgorithm, Policy, ServerCertificate, ServerTrust, TrustBasis,
+    TrustError, UntrustedReason, Verdict,
 };
 
 #[cfg(test)]
@@ -541,21 +541,57 @@ pub(crate) struct Established {
 /// The connector's error, [`ConnectError::Rejected`] for a `Reject`, [`ConnectError::Timeout`] when the handshake
 /// does not complete in time and [`ConnectError::Handshake`] for framing or decoding errors and for a connection
 /// that ends before the `ServerConfig`.
+#[cfg(test)]
 pub(crate) async fn establish(connector: &dyn Connector, config: &BotConfig) -> Result<Established, ConnectError> {
-    establish_with(connector, config, CredentialsGuard::new(config)).await
+    establish_with(connector, config, CredentialsGuard::new(config), None).await
+}
+
+/// Where the outcome of the certificate check of attempt `.0` is written, before the attempt returns.
+pub(crate) type OutcomeSink<'a> = (u32, &'a tokio::sync::watch::Sender<Option<CertificateOutcome>>);
+
+/// Writes the outcome of attempt `.0` with the next `seq`: one more than the outcome it replaces, so the numbers
+/// are never reset and a consumer can deduplicate by them.
+fn publish_outcome((attempt, sender): OutcomeSink<'_>, presented: CertificatePin, verdict: Verdict) {
+    sender.send_modify(|current| {
+        let seq = current.as_ref().map_or(1, |previous| previous.seq.saturating_add(1));
+        *current = Some(CertificateOutcome::new(seq, attempt, presented, verdict));
+    });
+}
+
+/// [`establish`], writing the outcome of the certificate check to `sink` as soon as it is known: before the result of
+/// the attempt can reach the actor, so before any event about it.
+pub(crate) async fn establish_reporting(
+    connector: &dyn Connector,
+    config: &BotConfig,
+    sink: OutcomeSink<'_>,
+) -> Result<Established, ConnectError> {
+    establish_with(connector, config, CredentialsGuard::new(config), Some(sink)).await
 }
 
 async fn establish_with(
     connector: &dyn Connector,
     config: &BotConfig,
     guard: CredentialsGuard,
+    sink: Option<OutcomeSink<'_>>,
 ) -> Result<Established, ConnectError> {
+    let checked = connector
+        .connect_checked(&config.server, &config.connection_budget)
+        .await;
     let CheckedTransport {
         transport: Transport { stream, udp_peer },
         certificate,
-    } = connector
-        .connect_checked(&config.server, &config.connection_budget)
-        .await?;
+    } = match checked {
+        Ok(checked) => checked,
+        Err(error) => {
+            if let (Some(sink), ConnectError::UntrustedCertificate { presented, reason, .. }) = (sink, &error) {
+                publish_outcome(sink, presented.clone(), Verdict::Refused(*reason));
+            }
+            return Err(error);
+        }
+    };
+    if let (Some(sink), Some(certificate)) = (sink, &certificate) {
+        publish_outcome(sink, certificate.pin.clone(), Verdict::Accepted(certificate.trust));
+    }
     let timeouts = config.timeouts.to_link();
     // The handshake and the wait for the `ServerConfig` end together: librumble takes the same bound from its own
     // reading of the clock a few microseconds later, so its handshake never ends before this deadline.
@@ -1054,7 +1090,7 @@ mod tests {
         let (guard, wiped) = probed_guard(&cfg);
         let server = FakeServer::builder().server_password("hunter2").build();
         let connector = FakeConnector::new(server);
-        let established = establish_with(&connector, &cfg, guard).await.unwrap();
+        let established = establish_with(&connector, &cfg, guard, None).await.unwrap();
         assert!(
             wiped.load(Ordering::SeqCst),
             "wiped before the established connection is returned"
@@ -1069,7 +1105,7 @@ mod tests {
         let server = FakeServer::new();
         server.reject_next(RejectType::ServerFull, "full");
         let connector = FakeConnector::new(server);
-        assert!(establish_with(&connector, &cfg, guard).await.is_err());
+        assert!(establish_with(&connector, &cfg, guard, None).await.is_err());
         assert!(wiped.load(Ordering::SeqCst));
     }
 
@@ -1082,7 +1118,7 @@ mod tests {
         let connector = Arc::new(FakeConnector::new(server));
         let task = {
             let connector = Arc::clone(&connector);
-            tokio::spawn(async move { establish_with(connector.as_ref(), &cfg, guard).await })
+            tokio::spawn(async move { establish_with(connector.as_ref(), &cfg, guard, None).await })
         };
         settle().await;
         assert!(!wiped.load(Ordering::SeqCst), "the handshake is still running");
@@ -1106,7 +1142,7 @@ mod tests {
         let cfg = secret_config();
         let (guard, wiped) = probed_guard(&cfg);
         assert!(matches!(
-            establish_with(&Failing, &cfg, guard).await,
+            establish_with(&Failing, &cfg, guard, None).await,
             Err(ConnectError::NoAddress)
         ));
         assert!(wiped.load(Ordering::SeqCst));

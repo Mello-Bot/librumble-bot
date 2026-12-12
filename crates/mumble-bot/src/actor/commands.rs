@@ -404,6 +404,7 @@ mod tests {
             stats: Arc::new(StatsAtomics::default()),
             voice_packets: None,
             first: None,
+            certificate: watch::channel(None).0,
         });
         (actor, config)
     }

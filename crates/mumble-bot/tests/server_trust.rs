@@ -16,9 +16,10 @@ use mumble_bot::bot::{Bot, ConnectionStatus};
 use mumble_bot::budget::ConnectionBudget;
 use mumble_bot::config::{BotConfig, ConfigError, ServerAddress};
 use mumble_bot::connect::{CheckedTransport, ConnectError, Connector, TcpTlsConnector, Transport};
-use mumble_bot::event::{Event, Events};
+use mumble_bot::event::{Event, Events, EventsError};
 use mumble_bot::trust::{
-    CertificatePin, FirstUse, ServerCertificate, ServerTrust, TrustBasis, TrustError, UntrustedReason,
+    CertificateOutcome, CertificatePin, FirstUse, ServerCertificate, ServerTrust, TrustBasis, TrustError,
+    UntrustedReason, Verdict,
 };
 use mumble_bot_fake::{ConnId, FakeServer};
 use rustls::RootCertStore;
@@ -501,5 +502,119 @@ async fn the_fake_reports_no_certificate() {
     let (bot, _events) = Bot::connect_with(support::config(), connector).await.unwrap();
     assert!(bot.state().connection().is_some());
     assert_eq!(reported(&bot), None);
+    bot.shutdown().await;
+}
+
+fn outcome(bot: &Bot) -> Option<CertificateOutcome> {
+    bot.watch_certificate().borrow().clone()
+}
+
+#[tokio::test]
+async fn a_lagging_subscriber_still_reads_the_refusal() {
+    let front = Front::start(SELF_SIGNED, SELF_SIGNED_KEY).await;
+    let mut config = front
+        .config()
+        .with_trust(ServerTrust::new().with_first_use(FirstUse::Refuse));
+    config.limits.event_capacity = 1;
+    let (bot, mut events) = Bot::spawn(config).unwrap();
+    bot.wait_connected().await.unwrap_err();
+    // `Connecting` and `ConnectFailed` overflowed the queue of one event: the stream lost the refusal ...
+    assert!(matches!(events.recv().await, Err(EventsError::Lagged(_))));
+    // ... the watch still holds it, after the bot stopped.
+    assert_eq!(bot.status(), ConnectionStatus::Stopped);
+    let outcome = outcome(&bot).expect("an outcome");
+    assert_eq!(outcome.presented, pin_of(SELF_SIGNED));
+    assert_eq!(outcome.verdict, Verdict::Refused(UntrustedReason::NotValid));
+}
+
+#[tokio::test]
+async fn the_outcome_is_readable_after_the_bot_stopped() {
+    let front = Front::start(SELF_SIGNED, SELF_SIGNED_KEY).await;
+    let (bot, _events) = Bot::connect(front.config().with_trust(ServerTrust::new()))
+        .await
+        .unwrap();
+    let receiver = bot.watch_certificate();
+    bot.shutdown().await;
+    assert_eq!(bot.status(), ConnectionStatus::Stopped);
+    let outcome = receiver.borrow().clone().expect("an outcome");
+    assert_eq!(outcome.presented, pin_of(SELF_SIGNED));
+    assert_eq!(outcome.verdict, Verdict::Accepted(TrustBasis::FirstUse));
+    assert_eq!(outcome.seq, 1);
+    assert_eq!(outcome.attempt, 1);
+}
+
+#[tokio::test]
+async fn the_outcome_precedes_connect_failed() {
+    let front = Front::start(SELF_SIGNED, SELF_SIGNED_KEY).await;
+    let config = front
+        .config()
+        .with_trust(ServerTrust::new().with_first_use(FirstUse::Refuse));
+    let (bot, mut events) = Bot::spawn(config).unwrap();
+    let receiver = bot.watch_certificate();
+    // The moment the event is received, the outcome is there.
+    let (error, _) = connect_failed(&mut events).await;
+    let outcome = receiver.borrow().clone().expect("the outcome precedes the event");
+    assert_eq!(outcome.verdict, Verdict::Refused(UntrustedReason::NotValid));
+    assert_eq!(outcome.presented, *untrusted(&error).0);
+    assert_eq!(outcome.attempt, 1);
+}
+
+#[tokio::test]
+async fn the_outcome_precedes_connected() {
+    let front = Front::start(SELF_SIGNED, SELF_SIGNED_KEY).await;
+    let (bot, mut events) = Bot::spawn(front.config().with_trust(ServerTrust::new())).unwrap();
+    connected(&mut events).await;
+    let outcome = outcome(&bot).expect("the outcome precedes the event");
+    assert_eq!(outcome.verdict, Verdict::Accepted(TrustBasis::FirstUse));
+    bot.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_refusal_after_a_stable_connection_has_a_greater_seq_with_the_same_attempt() {
+    let front = Front::start(SELF_SIGNED, SELF_SIGNED_KEY).await;
+    let mut config = front.config().with_trust(ServerTrust::new());
+    config.reconnect.reset_after = Duration::from_millis(10);
+    let (bot, mut events) = Bot::connect(config).await.unwrap();
+    let first = outcome(&bot).expect("the first outcome");
+    // A connection that stays up for `reset_after` is stable: the attempts count from 1 again.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    front.serve(LEAF, LEAF_KEY);
+    front.server.drop_connection(front.last_conn()).unwrap();
+    disconnected(&mut events).await;
+    connect_failed(&mut events).await;
+    let second = outcome(&bot).expect("the refusal");
+    assert_eq!(second.verdict, Verdict::Refused(UntrustedReason::Changed));
+    assert_eq!(
+        second.attempt, first.attempt,
+        "the attempt counter starts again after a connection"
+    );
+    assert!(second.seq > first.seq, "{} > {}", second.seq, first.seq);
+}
+
+#[tokio::test]
+async fn an_outcome_written_before_the_receiver_was_taken_is_seen_by_changed() {
+    let front = Front::start(SELF_SIGNED, SELF_SIGNED_KEY).await;
+    let (bot, _events) = Bot::connect(front.config().with_trust(ServerTrust::new()))
+        .await
+        .unwrap();
+    // The outcome was written while nobody held a receiver.
+    let mut receiver = bot.watch_certificate();
+    timeout(Duration::from_secs(5), receiver.changed())
+        .await
+        .expect("changed() fires for the outcome written earlier")
+        .unwrap();
+    assert!(receiver.borrow().is_some());
+    // Seen once: nothing more is pending.
+    assert!(timeout(Duration::from_millis(100), receiver.changed()).await.is_err());
+    bot.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_fake_writes_no_outcome() {
+    let connector = support::FakeConnector::new(FakeServer::new());
+    let (bot, _events) = Bot::connect_with(support::config(), connector).await.unwrap();
+    assert_eq!(outcome(&bot), None);
+    let mut receiver = bot.watch_certificate();
+    assert!(timeout(Duration::from_millis(100), receiver.changed()).await.is_err());
     bot.shutdown().await;
 }
