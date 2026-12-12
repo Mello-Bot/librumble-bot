@@ -604,35 +604,38 @@ impl Policy {
         // A pin is remembered when the chain was valid or the server was first used; a configured pin is already
         // enforced, and a known one that matched stays as it is.
         let remember = matches!(basis, TrustBasis::Pkix | TrustBasis::FirstUse) && !self.trust.pins.contains(&pin);
-        if remember {
-            let mut latch = self.latch.lock().unwrap_or_else(PoisonError::into_inner);
-            let key = Self::key(server);
-            if latch.get(&key).is_none_or(|latched| latched.pin != pin) {
-                let (kind, mut known) = match basis {
-                    TrustBasis::Pkix => (LatchKind::Classification, self.trust.pins.clone()),
-                    _ => (LatchKind::Acceptance, self.trust.pins.clone()),
-                };
-                if kind == LatchKind::Acceptance {
-                    known.push(pin.clone());
-                }
-                let checked = checked_config(
-                    &self.base,
-                    &known,
-                    self.trust.roots.as_ref(),
-                    self.trust.first_use,
-                    kind == LatchKind::Classification,
-                )?
-                .ok_or_else(|| TrustError::Verifier("a remembered pin builds no configuration".to_owned()))?;
-                let replaced = latch.insert(
-                    key,
-                    Latched {
-                        pin: pin.clone(),
-                        kind,
-                        checked,
-                    },
-                );
-                info!(target: LOG_TARGET, %pin, replaced = replaced.is_some(), "server certificate pin remembered");
+        let key = Self::key(server);
+        let unchanged = || {
+            let latch = self.latch.lock().unwrap_or_else(PoisonError::into_inner);
+            latch.get(&key).is_some_and(|latched| latched.pin == pin)
+        };
+        if remember && !unchanged() {
+            // The configuration is built without the lock; a concurrent attempt to the same server may have stored
+            // the same pin meanwhile, and the later insert then replaces an equal value.
+            let (kind, mut known) = match basis {
+                TrustBasis::Pkix => (LatchKind::Classification, self.trust.pins.clone()),
+                _ => (LatchKind::Acceptance, self.trust.pins.clone()),
+            };
+            if kind == LatchKind::Acceptance {
+                known.push(pin.clone());
             }
+            let checked = checked_config(
+                &self.base,
+                &known,
+                self.trust.roots.as_ref(),
+                self.trust.first_use,
+                kind == LatchKind::Classification,
+            )?
+            .ok_or_else(|| TrustError::Verifier("a remembered pin builds no configuration".to_owned()))?;
+            let replaced = self.latch.lock().unwrap_or_else(PoisonError::into_inner).insert(
+                key,
+                Latched {
+                    pin: pin.clone(),
+                    kind,
+                    checked,
+                },
+            );
+            info!(target: LOG_TARGET, %pin, replaced = replaced.is_some(), "server certificate pin remembered");
         }
         Ok(Some(ServerCertificate::new(pin, basis)))
     }
