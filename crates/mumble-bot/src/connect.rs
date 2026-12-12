@@ -4,6 +4,7 @@
 //! and tests plug in the in-memory fake. `establish` runs the Mumble handshake over the stream and waits for
 //! the server's `ServerConfig`, so the text limits of the server apply from the first command.
 
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -54,8 +55,8 @@ pub struct Transport {
     pub udp_peer: Option<SocketAddr>,
 }
 
-impl std::fmt::Debug for dyn AsyncStream {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for dyn AsyncStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("AsyncStream")
     }
 }
@@ -86,6 +87,25 @@ pub enum RejectKind {
     NoNewConnections,
     /// A type this crate does not know.
     Unknown(i32),
+}
+
+/// A text for people; it may change. Callers that need the kind match on it.
+impl fmt::Display for RejectKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("no reason given"),
+            Self::WrongVersion => f.write_str("incompatible client version"),
+            Self::InvalidUsername => f.write_str("invalid user name"),
+            Self::WrongUserPassword => f.write_str("wrong certificate or password"),
+            Self::WrongServerPassword => f.write_str("wrong server password"),
+            Self::UsernameInUse => f.write_str("user name in use"),
+            Self::ServerFull => f.write_str("server full"),
+            Self::NoCertificate => f.write_str("a certificate is required"),
+            Self::AuthenticatorFail => f.write_str("the authenticator refused the user"),
+            Self::NoNewConnections => f.write_str("the server accepts no new connections"),
+            Self::Unknown(raw) => write!(f, "unknown reject type {raw}"),
+        }
+    }
 }
 
 impl RejectKind {
@@ -143,7 +163,7 @@ pub enum ConnectError {
     #[error("the server did not answer in time")]
     Timeout,
     /// The server rejected the login.
-    #[error("the server rejected the connection ({kind:?}){}", reason_suffix(reason.as_ref()))]
+    #[error("the server rejected the connection ({kind}){}", reason_suffix(reason.as_ref()))]
     Rejected {
         /// The type of the rejection.
         kind: RejectKind,
@@ -221,8 +241,8 @@ impl TcpTlsConnector {
     }
 }
 
-impl std::fmt::Debug for TcpTlsConnector {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for TcpTlsConnector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TcpTlsConnector")
             .field("timeout", &self.timeout)
             .finish_non_exhaustive()
@@ -834,6 +854,26 @@ mod tests {
     }
 
     #[test]
+    fn reject_kind_texts() {
+        let cases = [
+            (RejectKind::None, "no reason given"),
+            (RejectKind::WrongVersion, "incompatible client version"),
+            (RejectKind::InvalidUsername, "invalid user name"),
+            (RejectKind::WrongUserPassword, "wrong certificate or password"),
+            (RejectKind::WrongServerPassword, "wrong server password"),
+            (RejectKind::UsernameInUse, "user name in use"),
+            (RejectKind::ServerFull, "server full"),
+            (RejectKind::NoCertificate, "a certificate is required"),
+            (RejectKind::AuthenticatorFail, "the authenticator refused the user"),
+            (RejectKind::NoNewConnections, "the server accepts no new connections"),
+            (RejectKind::Unknown(77), "unknown reject type 77"),
+        ];
+        for (kind, text) in cases {
+            assert_eq!(kind.to_string(), text);
+        }
+    }
+
+    #[test]
     fn rejection_message_names_kind_and_reason() {
         let error = ConnectError::Rejected {
             kind: RejectKind::ServerFull,
@@ -841,7 +881,7 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "the server rejected the connection (ServerFull): Server is full"
+            "the server rejected the connection (server full): Server is full"
         );
     }
 

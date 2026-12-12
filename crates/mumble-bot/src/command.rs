@@ -58,7 +58,7 @@ pub enum NotApplied {
     #[error("the server denied the command: {0}")]
     Denied(Denial),
     /// The command had no attributable effect.
-    #[error("the command had no effect: {0:?}")]
+    #[error("the command had no effect: {0}")]
     NoEffect(NoEffectReason),
 }
 
@@ -200,9 +200,63 @@ impl Denial {
     }
 }
 
+/// A text for people, in the third person, after the messages of the official client. It never names a channel or a
+/// user the server sent in the denial (user content is not logged). The text may change: callers that need the kind
+/// match on it.
+impl fmt::Display for DenialKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Permission {
+                permission,
+                channel,
+                subject,
+            } => {
+                write!(f, "permission denied: {permission} in channel {}", channel.0)?;
+                if let Some(session) = subject {
+                    write!(f, " for session {}", session.0)?;
+                }
+                Ok(())
+            }
+            Self::SuperUser => f.write_str("cannot modify the super user"),
+            Self::ChannelName { .. } => f.write_str("invalid channel name"),
+            Self::TextTooLong => f.write_str("text message too long"),
+            Self::H9K => f.write_str("denied (H9K)"),
+            Self::TemporaryChannel => f.write_str("operation not permitted in a temporary channel"),
+            Self::MissingCertificate { session } => {
+                f.write_str("a certificate is required")?;
+                if let Some(session) = session {
+                    write!(f, " (session {})", session.0)?;
+                }
+                Ok(())
+            }
+            Self::UserName { .. } => f.write_str("invalid user name"),
+            Self::ChannelFull => f.write_str("channel is full"),
+            Self::NestingLimit => f.write_str("channel nesting limit reached"),
+            Self::ChannelCountLimit => f.write_str("channel count limit reached"),
+            Self::ChannelListenerLimit => f.write_str("no more listeners allowed in this channel"),
+            Self::UserListenerLimit => f.write_str("listener limit of the user reached"),
+            Self::Text => f.write_str("denied"),
+            Self::Unknown(raw) => write!(f, "denied for an unknown reason (type {raw})"),
+        }
+    }
+}
+
+/// A text for people; it may change.
+impl fmt::Display for NoEffectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::TargetGone => "the target is gone",
+            Self::AlreadyInState => "the target was already in the requested state",
+            Self::Empty => "the blob has no content",
+            Self::Unexplained => "the server ignored the command without a reason",
+        })
+    }
+}
+
+/// The [`DenialKind`] text, then the server's reason in parentheses when it gave one (printed as the server sent it).
 impl fmt::Display for Denial {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self.kind)?;
+        write!(f, "{}", self.kind)?;
         if let Some(reason) = &self.reason {
             write!(f, " ({reason})")?;
         }
@@ -1021,6 +1075,117 @@ mod tests {
             Outcome::<u8>::Denied(denial.clone()).applied(),
             Err(NotApplied::Denied(denial))
         );
+    }
+
+    fn denial(kind: DenialKind) -> Denial {
+        Denial { kind, reason: None }
+    }
+
+    #[test]
+    fn denial_texts_are_human() {
+        let cases = [
+            (
+                DenialKind::Permission {
+                    permission: Permissions::ENTER,
+                    channel: ChannelId(3),
+                    subject: None,
+                },
+                "permission denied: Enter in channel 3",
+            ),
+            (
+                DenialKind::Permission {
+                    permission: Permissions::MOVE | Permissions::KICK,
+                    channel: ChannelId(0),
+                    subject: Some(SessionId(7)),
+                },
+                "permission denied: Move, Kick in channel 0 for session 7",
+            ),
+            (DenialKind::SuperUser, "cannot modify the super user"),
+            (DenialKind::ChannelName { name: None }, "invalid channel name"),
+            (DenialKind::TextTooLong, "text message too long"),
+            (DenialKind::H9K, "denied (H9K)"),
+            (
+                DenialKind::TemporaryChannel,
+                "operation not permitted in a temporary channel",
+            ),
+            (
+                DenialKind::MissingCertificate { session: None },
+                "a certificate is required",
+            ),
+            (
+                DenialKind::MissingCertificate {
+                    session: Some(SessionId(9)),
+                },
+                "a certificate is required (session 9)",
+            ),
+            (DenialKind::UserName { name: None }, "invalid user name"),
+            (DenialKind::ChannelFull, "channel is full"),
+            (DenialKind::NestingLimit, "channel nesting limit reached"),
+            (DenialKind::ChannelCountLimit, "channel count limit reached"),
+            (
+                DenialKind::ChannelListenerLimit,
+                "no more listeners allowed in this channel",
+            ),
+            (DenialKind::UserListenerLimit, "listener limit of the user reached"),
+            (DenialKind::Text, "denied"),
+            (DenialKind::Unknown(42), "denied for an unknown reason (type 42)"),
+        ];
+        for (kind, text) in cases {
+            assert_eq!(kind.to_string(), text);
+            assert_eq!(
+                denial(kind.clone()).to_string(),
+                text,
+                "a denial without a reason is its kind"
+            );
+            assert!(!text.contains("Permissions("), "no Debug text: {text}");
+        }
+    }
+
+    #[test]
+    fn a_denial_prints_the_servers_reason_after_the_kind() {
+        let denial = Denial {
+            kind: DenialKind::Text,
+            reason: Some("Not allowed here".to_owned()),
+        };
+        assert_eq!(denial.to_string(), "denied (Not allowed here)");
+    }
+
+    #[test]
+    fn the_bot_adds_no_name_to_a_denial() {
+        for kind in [
+            DenialKind::ChannelName {
+                name: Some("alice-secret".to_owned()),
+            },
+            DenialKind::UserName {
+                name: Some("alice-secret".to_owned()),
+            },
+        ] {
+            let text = denial(kind).to_string();
+            assert!(!text.contains("alice-secret"), "{text}");
+        }
+    }
+
+    #[test]
+    fn no_effect_texts() {
+        let cases = [
+            (NoEffectReason::TargetGone, "the target is gone"),
+            (
+                NoEffectReason::AlreadyInState,
+                "the target was already in the requested state",
+            ),
+            (NoEffectReason::Empty, "the blob has no content"),
+            (
+                NoEffectReason::Unexplained,
+                "the server ignored the command without a reason",
+            ),
+        ];
+        for (reason, text) in cases {
+            assert_eq!(reason.to_string(), text);
+            assert_eq!(
+                NotApplied::NoEffect(reason).to_string(),
+                format!("the command had no effect: {text}")
+            );
+        }
     }
 
     #[test]

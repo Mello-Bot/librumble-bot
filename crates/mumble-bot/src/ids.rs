@@ -163,6 +163,59 @@ impl Permissions {
     }
 }
 
+/// The names of the permission bits, in bit order, as the Mumble server names them (`ChanACL::permName` in
+/// `src/ACL.cpp` of the upstream repository).
+const PERMISSION_NAMES: [(Permissions, &str); 17] = [
+    (Permissions::WRITE, "Write ACL"),
+    (Permissions::TRAVERSE, "Traverse"),
+    (Permissions::ENTER, "Enter"),
+    (Permissions::SPEAK, "Speak"),
+    (Permissions::MUTE_DEAFEN, "Mute/Deafen"),
+    (Permissions::MOVE, "Move"),
+    (Permissions::MAKE_CHANNEL, "Make channel"),
+    (Permissions::LINK_CHANNEL, "Link channel"),
+    (Permissions::WHISPER, "Whisper"),
+    (Permissions::TEXT_MESSAGE, "Text message"),
+    (Permissions::MAKE_TEMP_CHANNEL, "Make temporary"),
+    (Permissions::LISTEN, "Listen"),
+    (Permissions::KICK, "Kick"),
+    (Permissions::BAN, "Ban"),
+    (Permissions::REGISTER, "Register User"),
+    (Permissions::SELF_REGISTER, "Register Self"),
+    (Permissions::RESET_USER_CONTENT, "Reset User Content"),
+];
+
+/// The names of the set bits, in bit order and joined with `, `; bits without a name are printed together as
+/// `0x{bits:x}` and an empty set as `none`. The text is for people and may change; match on [`Permissions::bits`]
+/// or [`Permissions::contains`] instead.
+impl fmt::Display for Permissions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_empty() {
+            return f.write_str("none");
+        }
+        let mut first = true;
+        let mut known = 0;
+        for (permission, name) in PERMISSION_NAMES {
+            known |= permission.0;
+            if self.contains(permission) {
+                if !first {
+                    f.write_str(", ")?;
+                }
+                first = false;
+                f.write_str(name)?;
+            }
+        }
+        let unknown = self.0 & !known;
+        if unknown != 0 {
+            if !first {
+                f.write_str(", ")?;
+            }
+            write!(f, "{unknown:#x}")?;
+        }
+        Ok(())
+    }
+}
+
 impl BitOr for Permissions {
     type Output = Self;
 
@@ -222,6 +275,30 @@ mod tests {
         assert!(!Permissions::NONE.contains(Permissions::MOVE));
         assert!(Permissions::NONE.is_empty());
         assert!(!set.is_empty());
+    }
+
+    #[test]
+    fn permissions_display_names_the_bits() {
+        assert_eq!(Permissions::NONE.to_string(), "none");
+        assert_eq!(Permissions::ENTER.to_string(), "Enter");
+        assert_eq!(Permissions::MAKE_CHANNEL.to_string(), "Make channel");
+        assert_eq!(Permissions::MAKE_TEMP_CHANNEL.to_string(), "Make temporary");
+        // Bit order, not the order of the union.
+        assert_eq!(
+            (Permissions::KICK | Permissions::TRAVERSE | Permissions::SPEAK).to_string(),
+            "Traverse, Speak, Kick"
+        );
+        // Unknown bits come last, together, in hexadecimal.
+        assert_eq!(Permissions::from_bits(0x4000_0004).to_string(), "Enter, 0x40000000");
+        assert_eq!(Permissions::from_bits(0x4000_0000).to_string(), "0x40000000");
+        // Every named bit has a name of its own.
+        let names: HashSet<String> = (0..32)
+            .map(|bit| Permissions::from_bits(1 << bit))
+            .filter(|p| Permissions::ALL.contains(*p))
+            .map(|p| p.to_string())
+            .collect();
+        assert_eq!(names.len(), 17);
+        assert!(names.iter().all(|name| !name.starts_with("0x")));
     }
 
     #[test]
