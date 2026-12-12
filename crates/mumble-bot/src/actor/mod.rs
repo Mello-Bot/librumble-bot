@@ -12,12 +12,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use mumble_client::handshake::HandshakeOutcome;
 use mumble_client::message::Message;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
-use zeroize::Zeroize;
 
 use self::live::Live;
 use crate::backoff::Backoff;
@@ -351,7 +349,7 @@ impl Actor {
         let Established {
             connection: link,
             mut outcome,
-            mut early,
+            early,
             udp_peer,
             server_config_seen,
             certificate,
@@ -379,7 +377,6 @@ impl Actor {
         let state = match state {
             Ok(state) => state,
             Err(error) => {
-                wipe_handshake_secrets(&mut outcome, &mut early);
                 self.connect_failed(attempt, handshake_state_error(&error));
                 return;
             }
@@ -408,8 +405,9 @@ impl Actor {
             Arc::clone(&self.stats),
             voice,
         );
-        // The voice task has built its session from the key material; the copies of the handshake are wiped.
-        wipe_handshake_secrets(&mut outcome, &mut early);
+        // The voice task has built its session from the key material; dropping the handshake's copies wipes them.
+        drop(outcome.crypt_setup.take());
+        drop(early);
         self.seq += 1;
         let snapshot = Arc::new(self.state.snapshot(self.seq));
         self.state_tx.send_replace(Arc::clone(&snapshot));
@@ -496,18 +494,6 @@ impl Actor {
     }
 }
 
-/// Wipes the key material the handshake left behind: the `CryptSetup` of the outcome and the ones among the messages
-/// that followed `ServerSync`. `CryptSetup` has `Zeroize` but no `Drop`, so each copy the bot owns is wiped where it
-/// ends.
-fn wipe_handshake_secrets(outcome: &mut HandshakeOutcome, early: &mut [Message]) {
-    outcome.crypt_setup.zeroize();
-    for message in early {
-        if let Message::CryptSetup(setup) = message {
-            setup.zeroize();
-        }
-    }
-}
-
 /// Logs a failed connection attempt. The generic record of a certificate refusal carries no error text, which holds
 /// the presented fingerprint: it names the kind only, and the details go to the target of the trust module, which a
 /// consumer can filter as a group.
@@ -568,20 +554,8 @@ fn panic_for_test() -> ! {
 
 #[cfg(test)]
 mod tests {
-    use mumble_client::message::SecretCryptSetup;
-    use mumble_client::mumble_proto::tcp::{CryptSetup, ServerConfig};
-
     use super::*;
     use crate::error::ProtocolError;
-
-    fn setup() -> SecretCryptSetup {
-        CryptSetup {
-            key: Some(vec![1; 16]),
-            client_nonce: Some(vec![2; 16]),
-            server_nonce: Some(vec![3; 16]),
-        }
-        .into()
-    }
 
     fn limit_refusals() -> [ConnectError; 3] {
         [
@@ -646,38 +620,5 @@ mod tests {
         for error in limit_refusals() {
             assert_eq!(retry_delay(&policy, &mut Backoff::new(&policy), &error), None);
         }
-    }
-
-    #[test]
-    fn the_handshake_crypt_setup_is_wiped_after_the_voice_session_starts() {
-        let mut outcome = HandshakeOutcome::default();
-        outcome.crypt_setup = Some(setup());
-        let mut early = vec![
-            Message::CryptSetup(setup()),
-            Message::ServerConfig(ServerConfig {
-                max_bandwidth: Some(72_000),
-                ..ServerConfig::default()
-            }),
-        ];
-        wipe_handshake_secrets(&mut outcome, &mut early);
-        assert!(
-            outcome
-                .crypt_setup
-                .as_ref()
-                .is_none_or(|setup| *setup == SecretCryptSetup::default()),
-            "the outcome keeps no key material"
-        );
-        let Message::CryptSetup(wiped) = &early[0] else {
-            panic!("the message kept its type");
-        };
-        assert_eq!(
-            *wiped,
-            SecretCryptSetup::default(),
-            "the early message keeps no key material"
-        );
-        assert!(
-            matches!(&early[1], Message::ServerConfig(config) if config.max_bandwidth == Some(72_000)),
-            "other messages are left alone"
-        );
     }
 }

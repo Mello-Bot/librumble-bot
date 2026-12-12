@@ -421,7 +421,7 @@ impl Actor {
         let mut count = 0_usize;
         while let Some(current) = item.take() {
             match current {
-                Inbound::Message { mut message, permit } => {
+                Inbound::Message { message, permit } => {
                     // The bytes go back to the budget once the actor has taken the message.
                     drop(permit);
                     count += 1;
@@ -431,10 +431,6 @@ impl Actor {
                     }
                     forward_to_voice(live, &message, &self.stats);
                     let applied = self.state.apply(&message);
-                    // A `CryptSetup` carries key material: the voice task has its own copy, and this one is wiped.
-                    if let Message::CryptSetup(setup) = &mut *message {
-                        setup.zeroize();
-                    }
                     match applied {
                         Ok(changes) => {
                             self.keep_blobs(&changes);
