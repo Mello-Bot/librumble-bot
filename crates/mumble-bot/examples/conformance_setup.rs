@@ -1,8 +1,7 @@
 //! Prepares a fresh Murmur for `tests/conformance.rs`.
 //!
 //! Connects as `SuperUser` (never for voice, only to administer), creates the channels `Lobby` and `Music` below
-//! the root and links them (Murmur then sends a second `ChannelState` for each of the two when a client connects,
-//! which is what the handshake caps of `tests/conformance.rs` are checked against), registers the test admin account (the fixture identity of the tests, logged in without a password) and
+//! the root, registers the test admin account (the fixture identity of the tests, logged in without a password) and
 //! adds it to the `admin` group of the root channel. Run once per fresh server:
 //!
 //! ```text
@@ -105,7 +104,6 @@ async fn main() {
     let admin_name = env("MUMBLE_BOT_ADMIN_USER");
 
     let (mut su, _) = login(&address, "SuperUser", Some(env("MUMBLE_BOT_SUPERUSER_PASSWORD")), None).await;
-    let mut ids = Vec::new();
     for name in ["Lobby", "Music"] {
         let create = proto::ChannelState {
             parent: Some(0),
@@ -119,23 +117,7 @@ async fn main() {
         })
         .await;
         println!("channel {name} = {id}");
-        ids.push(id);
     }
-
-    // The link of two channels: the server sends the link of a channel as a `ChannelState` of its own after the
-    // tree. A ping round trip shows the server processed the change; a refusal arrives as `PermissionDenied`, which
-    // `until` turns into a failure.
-    let link = proto::ChannelState {
-        channel_id: Some(ids[0]),
-        links_add: vec![ids[1]],
-        ..Default::default()
-    };
-    su.send_raw(MessageType::ChannelState, &link).await.expect("send");
-    su.send_ping(1, &mumble_client::ping::PingStats::default())
-        .await
-        .expect("ping");
-    until(&mut su, |message| matches!(message, Message::Ping(_)).then_some(())).await;
-    println!("channels {} and {} are linked", ids[0], ids[1]);
 
     let identity = Identity::from_pem(ADMIN_IDENTITY).expect("fixture identity");
     let (mut admin, admin_session) = login(&address, &admin_name, None, Some(&identity)).await;
