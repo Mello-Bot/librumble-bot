@@ -22,7 +22,7 @@ use std::task::{Context, Poll};
 use mumble_bot::bot::Bot;
 use mumble_bot::budget::ConnectionBudget;
 use mumble_bot::config::ServerAddress;
-use mumble_bot::connect::{CheckedTransport, ConnectError, Connector, Transport};
+use mumble_bot::connect::{ConnectError, Connector, Transport};
 use mumble_bot_fake::{Names, render_message};
 use mumble_client::message::{self, Message};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -123,19 +123,6 @@ impl<C: Connector> Connector for Tapped<C> {
             let mut transport = self.inner.connect(server, budget).await?;
             self.tap(&mut transport);
             Ok(transport)
-        })
-    }
-
-    // Forwarded, so the certificate report of the inner connector is not lost.
-    fn connect_checked<'a>(
-        &'a self,
-        server: &'a ServerAddress,
-        budget: &'a ConnectionBudget,
-    ) -> Pin<Box<dyn Future<Output = Result<CheckedTransport, ConnectError>> + Send + 'a>> {
-        Box::pin(async move {
-            let mut checked = self.inner.connect_checked(server, budget).await?;
-            self.tap(&mut checked.transport);
-            Ok(checked)
         })
     }
 }

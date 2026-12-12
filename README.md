@@ -317,7 +317,7 @@ impl Connector for Fake {
     ) -> Pin<Box<dyn Future<Output = Result<Transport, ConnectError>> + Send + 'a>> {
         Box::pin(async move {
             let (_conn, stream) = self.0.connect();
-            Ok(Transport { stream: Box::new(stream), udp_peer: None })
+            Ok(Transport::new(Box::new(stream)))
         })
     }
 }

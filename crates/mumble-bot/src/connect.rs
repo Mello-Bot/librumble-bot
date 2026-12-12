@@ -48,14 +48,45 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> AsyncStream for T {}
 /// An owned, type-erased [`AsyncStream`].
 pub type BoxStream = Box<dyn AsyncStream>;
 
-/// A connected stream and the address UDP voice goes to.
+/// A connected stream, the address UDP voice goes to and what the connector learnt about the server's certificate.
+///
+/// Build one with [`Transport::new`] and the `with_*` methods; the struct can grow without a breaking change.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Transport {
     /// The stream, TLS already established.
     pub stream: BoxStream,
     /// The server's address as connected, or `None` when there is none (an in-memory transport), in which
     /// case there is no UDP path.
     pub udp_peer: Option<SocketAddr>,
+    /// The certificate the server presented and why it was accepted; `None` when the connector reports none (an
+    /// in-memory connector, such as the fake server's).
+    pub certificate: Option<ServerCertificate>,
+}
+
+impl Transport {
+    /// A transport over `stream` with no UDP path and no certificate report.
+    pub fn new(stream: BoxStream) -> Self {
+        Self {
+            stream,
+            udp_peer: None,
+            certificate: None,
+        }
+    }
+
+    /// Sets the address UDP voice goes to.
+    #[must_use]
+    pub fn with_udp_peer(mut self, peer: SocketAddr) -> Self {
+        self.udp_peer = Some(peer);
+        self
+    }
+
+    /// Adds the certificate report.
+    #[must_use]
+    pub fn with_certificate(mut self, certificate: ServerCertificate) -> Self {
+        self.certificate = Some(certificate);
+        self
+    }
 }
 
 impl fmt::Debug for dyn AsyncStream {
@@ -208,34 +239,6 @@ fn reason_suffix(reason: Option<&String>) -> String {
     reason.map_or_else(String::new, |text| format!(": {text}"))
 }
 
-/// A connected transport and what the connector learnt about the server's certificate.
-#[derive(Debug)]
-#[non_exhaustive]
-pub struct CheckedTransport {
-    /// The connected transport.
-    pub transport: Transport,
-    /// The certificate the server presented and why it was accepted; `None` when the connector reports nothing (an
-    /// in-memory connector).
-    pub certificate: Option<ServerCertificate>,
-}
-
-impl CheckedTransport {
-    /// A transport with no certificate report.
-    pub fn new(transport: Transport) -> Self {
-        Self {
-            transport,
-            certificate: None,
-        }
-    }
-
-    /// Adds the certificate report.
-    #[must_use]
-    pub fn with_certificate(mut self, certificate: ServerCertificate) -> Self {
-        self.certificate = Some(certificate);
-        self
-    }
-}
-
 /// Opens connected, TLS-wrapped streams to a Mumble server.
 ///
 /// Implement it to run a bot over another transport; [`TcpTlsConnector`] is the production implementation.
@@ -243,24 +246,14 @@ pub trait Connector: Send + Sync + 'static {
     /// Connects to `server`. An implementation that opens TCP connections reserves one attempt per connection in
     /// `budget` first ([`ConnectionBudget::reserve_address`], or [`ConnectionBudget::reserve`] without a resolved
     /// address) and marks the slot when the TCP connect completes ([`Slot::mark`](crate::budget::Slot::mark)).
+    ///
+    /// The [`Transport`] carries the certificate report, so a connector that wraps another and forwards this method
+    /// forwards the report with it.
     fn connect<'a>(
         &'a self,
         server: &'a ServerAddress,
         budget: &'a ConnectionBudget,
     ) -> Pin<Box<dyn Future<Output = Result<Transport, ConnectError>> + Send + 'a>>;
-
-    /// Like [`Connector::connect`], with the report of the server certificate. The bot calls this one. The default
-    /// calls `connect` and reports no certificate; [`TcpTlsConnector`] implements it.
-    ///
-    /// **A connector that wraps another must forward this method**, not only `connect`, or the report, the refusal
-    /// and the remembered pin of the inner connector are lost.
-    fn connect_checked<'a>(
-        &'a self,
-        server: &'a ServerAddress,
-        budget: &'a ConnectionBudget,
-    ) -> Pin<Box<dyn Future<Output = Result<CheckedTransport, ConnectError>> + Send + 'a>> {
-        Box::pin(async move { self.connect(server, budget).await.map(CheckedTransport::new) })
-    }
 }
 
 /// Connects over TCP and TLS with the bot's identity.
@@ -328,11 +321,7 @@ impl TcpTlsConnector {
         self
     }
 
-    async fn connect_host(
-        &self,
-        server: &ServerAddress,
-        budget: &ConnectionBudget,
-    ) -> Result<CheckedTransport, ConnectError> {
+    async fn connect_host(&self, server: &ServerAddress, budget: &ConnectionBudget) -> Result<Transport, ConnectError> {
         let (policy, attempt) = match &self.policy {
             None => (None, None),
             Some(Err(error)) => return Err(ConnectError::Config(ConfigError::Trust(error.clone()))),
@@ -388,11 +377,9 @@ impl TcpTlsConnector {
                 )
             }),
         };
-        let transport = Transport {
-            stream: Box::new(stream),
-            udp_peer: Some(address),
-        };
-        Ok(CheckedTransport { transport, certificate })
+        let mut transport = Transport::new(Box::new(stream)).with_udp_peer(address);
+        transport.certificate = certificate;
+        Ok(transport)
     }
 }
 
@@ -411,14 +398,6 @@ impl Connector for TcpTlsConnector {
         server: &'a ServerAddress,
         budget: &'a ConnectionBudget,
     ) -> Pin<Box<dyn Future<Output = Result<Transport, ConnectError>> + Send + 'a>> {
-        Box::pin(async move { self.connect_host(server, budget).await.map(|checked| checked.transport) })
-    }
-
-    fn connect_checked<'a>(
-        &'a self,
-        server: &'a ServerAddress,
-        budget: &'a ConnectionBudget,
-    ) -> Pin<Box<dyn Future<Output = Result<CheckedTransport, ConnectError>> + Send + 'a>> {
         Box::pin(self.connect_host(server, budget))
     }
 }
@@ -606,14 +585,14 @@ async fn establish_with(
     guard: CredentialsGuard,
     sink: Option<OutcomeSink<'_>>,
 ) -> Result<Established, ConnectError> {
-    let checked = connector
-        .connect_checked(&config.server, &config.connection_budget)
-        .await;
-    let CheckedTransport {
-        transport: Transport { stream, udp_peer },
+    let transport = connector.connect(&config.server, &config.connection_budget).await;
+    let Transport {
+        stream,
+        udp_peer,
         certificate,
-    } = match checked {
-        Ok(checked) => checked,
+        ..
+    } = match transport {
+        Ok(transport) => transport,
         Err(error) => {
             if let (Some(sink), ConnectError::UntrustedCertificate { presented, reason, .. }) = (sink, &error) {
                 publish_outcome(sink, presented.clone(), Verdict::Refused(*reason));
@@ -768,13 +747,10 @@ mod tests {
             Box::pin(async move {
                 let (id, stream) = self.server.connect();
                 *self.last.lock().unwrap() = Some(id);
-                Ok(Transport {
-                    stream: Box::new(ResetAtEof {
-                        inner: stream,
-                        reset_at_eof: Arc::clone(&self.reset_at_eof),
-                    }),
-                    udp_peer: None,
-                })
+                Ok(Transport::new(Box::new(ResetAtEof {
+                    inner: stream,
+                    reset_at_eof: Arc::clone(&self.reset_at_eof),
+                })))
             })
         }
     }

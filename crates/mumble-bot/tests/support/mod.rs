@@ -110,10 +110,9 @@ impl Connector for FakeConnector {
             }
             let (id, stream) = self.server.connect();
             self.inner().conns.push((id, Instant::now()));
-            Ok(Transport {
-                stream: Box::new(stream),
-                udp_peer: self.inner().udp_peer,
-            })
+            let mut transport = Transport::new(Box::new(stream));
+            transport.udp_peer = self.inner().udp_peer;
+            Ok(transport)
         })
     }
 }

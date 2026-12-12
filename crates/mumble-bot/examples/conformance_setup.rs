@@ -51,16 +51,15 @@ async fn login(
     identity: Option<&Identity>,
 ) -> (Connection<BoxStream>, u32) {
     let connector = TcpTlsConnector::new(identity, Duration::from_secs(10));
-    let checked = connector
-        .connect_checked(address, &ConnectionBudget::unlimited())
+    let transport = connector
+        .connect(address, &ConnectionBudget::unlimited())
         .await
         .expect("connect");
-    if let Some(certificate) = &checked.certificate
+    if let Some(certificate) = &transport.certificate
         && !PIN_PRINTED.swap(true, Ordering::Relaxed)
     {
         println!("MUMBLE_BOT_MURMUR_PIN={}", certificate.pin);
     }
-    let transport = checked.transport;
     let info = ClientInfo {
         hide_os: true,
         ..ClientInfo::default()
