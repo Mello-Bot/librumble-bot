@@ -302,3 +302,10 @@ detailed record; this amendment names what binds later work.
   unused for 30 days are removed; the bound is per server directory times the servers used in the last 30 days
   (accepted residual).
 - **Wave 2.** M4, B4, B6-B8 stay for wave 2 (breaking); `CheckedTransport` may be folded into `Transport` then.
+
+**Amendment (2026-12-12, WP-B05 revision 3):** the owner added four requests of near's WP-N31: a lossless certificate
+outcome (`Bot::watch_certificate`, a `watch` channel written before the matching event), a generic failure record
+without the fingerprint (details under the target `mumble_bot::trust`), a pin remembered from a valid chain that only
+classifies (the next attempt needs a valid chain; `UntrustedReason::NoLongerValid` when the same leaf no longer
+validates; a first-use pin keeps accepting its leaf), and the server pin printed by the conformance setup. This replaces
+the part of the 2026-12-12 amendment that held a server to the pin of an earlier valid chain.

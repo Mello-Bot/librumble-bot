@@ -1,11 +1,17 @@
 # WP-B05 — librumble-bot: review fixes, wave 1 (additive), server-certificate trust, librumble WP-L06 pin
 
-**Status:** revision 2, **accepted by the owner on 2026-12-12**. The owner answered §10 on 2026-12-12 (recorded in
+**Status:** revision 3 (amendment of 2026-12-12: the four requests of near's WP-N31, tasks T16-T19), revision 2
+**accepted by the owner on 2026-12-12**. The owner answered §10 on 2026-12-12 (recorded in
 "Decisions" below and, by T0, in an amendment to ADR-0014). Revision 2 answers the adversarial review
 (`docs/plans/WP-B05-review-fixes-wave-1.review.md`, `fa6163b`; §14) and asks the owner two small confirmations
 (§10.2).
 - Revision history:
   - revision 1 (`848eea5`, 2026-12-11): first plan;
+  - revision 3 (2026-12-12, amendment): the owner widens the package with four requests of near's WP-N31 (plan rev. 2,
+    commit `5752a299`, `docs/plans/WP-N31-certificate-acceptance.md` section 19): R1 a lossless certificate outcome
+    (`Bot::watch_certificate`), R2 no pin in the generic failure record, R3 a pin remembered from a valid chain only
+    classifies (`UntrustedReason::NoLongerValid`), R5 the conformance setup prints the server's pin. R4 is librumble
+    documentation and belongs to a librumble package. New tasks T16-T19 (section "Amendment, revision 3" below);
   - revision 2 (2026-12-12): the owner's decisions; the review's findings X1-X16, all adopted; the certificate design
     gains the in-memory latch (X1, X2), the stop on a refused certificate (X3), a latest-value channel for the
     bandwidth (X5), a new arm order (X4), a sweep of unused server directories (X6), `ServerCertificate::new` (X7);
@@ -91,6 +97,32 @@ provides the complete mechanism and stores nothing on disk.
 | --- | --- | --- |
 | **B05-11** | "Without configuration, as today": the default `BotConfig::trust` is `None` (no check, no memory, no refusal; only the report). Does the in-memory latch of X1 apply only when a `ServerTrust` is set? | **Yes.** Without a trust configuration the bot accepts, reports the fingerprint as unverified and remembers nothing; it remembers the accepted pin in memory only when near passes a trust configuration. The owner's reason: there is no build or deploy until librumble, librumble-bot, near and rumble are all done, so the interim does not matter |
 | **B05-12** | A later valid chain with a **different** pin replaces the remembered one (renewal, PKIX first)? | **Yes.** A PKIX-valid renewed certificate is accepted, and the remembered pin is replaced and reported, so that near stores it |
+
+### Amendment, revision 3 (2026-12-12): the requests of near's WP-N31
+
+The owner widened WP-B05 on 2026-12-12 with four requests of near's plan WP-N31 (rev. 2, section 19). They change
+the certificate design of section 3.3 in the points below, and they are decided by the owner (R3 explicitly).
+
+| Id | Owner's decision (2026-12-12) | Task |
+| --- | --- | --- |
+| **R1** | `Bot::watch_certificate(&self) -> tokio::sync::watch::Receiver<Option<CertificateOutcome>>` in `mumble_bot::trust`. `CertificateOutcome { attempt: u32, presented: CertificatePin, verdict: Verdict }` and `Verdict { Accepted(TrustBasis), Refused(UntrustedReason) }`, both `#[non_exhaustive]`. The actor writes with `send_replace` the outcome of every attempt in which it saw a certificate, **before** it broadcasts `Event::Connected` / `Event::ConnectFailed` and before the status becomes `Stopped`. A connector that reports no certificate writes nothing. A `watch` never lags and keeps its last value after the actor ends | T16 |
+| **R2** | For `ConnectError::UntrustedCertificate` the generic `warn!` "connection attempt failed" does not print the error's text: it records `attempt` and `kind = "untrusted certificate"`. The details stay in the records of target `mumble_bot::trust` | T17 |
+| **R3** | A pin remembered from a `Pkix` acceptance only **classifies**: it is not added to the pins of the checked configuration (librumble accepts a pinned leaf before PKIX, without validity, name or chain), so the next attempt needs a valid chain again. A refusal whose leaf equals that pin is `UntrustedReason::NoLongerValid`; another leaf stays `Changed`. The latch of a `FirstUse` acceptance is unchanged (an acceptance pin). B05-12 is unchanged. This replaces the second bullet of X2 ("a server that showed a valid chain once is held to its pin") | T18 |
+| **R5** | `examples/conformance_setup.rs` prints `MUMBLE_BOT_MURMUR_PIN=sha256:<hex>`; the README exports it | T19 |
+| R4 | Documentation of librumble (what a pin bypasses): not in this package, a librumble package | - |
+
+Effects on section 3.3: in 3.3.1 the row "some | yes | yes | any" keeps its outcome, and a remembered `Pkix` pin is
+not a "known pin" for the acceptance (it classifies); a refusal of the leaf of a remembered `Pkix` pin is `NoLongerValid`.
+`UntrustedReason` gains `NoLongerValid` ("the certificate was valid before and its chain no longer validates"). The
+latch holds `{ pin, kind: Classification | Acceptance, checked }`; a `Classification` latch builds its checked
+configuration from the configured pins alone (roots kept), an `Acceptance` latch adds its pin as before.
+
+Tests (new unless marked): T16 `a_lagging_subscriber_still_reads_the_refusal` (the broadcast overflowed between refusal
+and read), `the_outcome_is_readable_after_the_bot_stopped`, `the_outcome_precedes_connect_failed`,
+`the_fake_writes_no_outcome`; T17 `a_refusal_is_logged_with_the_pin_only_under_the_trust_target` (a captured log of a
+refused attempt); T18 `a_pkix_latched_leaf_whose_chain_stops_validating_is_refused_no_longer_valid`,
+`a_pkix_latch_refuses_another_invalid_leaf_as_changed` (the X2 test, adjusted), `a_first_use_latch_still_accepts_its_leaf`;
+T19 none (example; compiled by clippy).
 
 ## 1. Goal, scope and non-goals
 
@@ -909,13 +941,17 @@ agents compile at a time (machine budget).
 | **T11** M2 | `fix(connect): use librumble's address loop and budget hook` | `src/connect.rs`, `tests/connect_loopback.rs` | T11 row | T9 | d (with T12) |
 | **T12** types | `feat(trust): add certificate pins and the server trust configuration` | `src/trust.rs` (new), `src/lib.rs`, `src/config.rs` (`trust`, `with_trust`, `ConfigError::Trust`, `validate`) | T12 row | T9 | d (with T11) |
 | **T13** check | `feat(connect): verify, remember and report the server certificate` | `src/connect.rs` (`CheckedTransport`, `connect_checked`, `TcpTlsConnector`, latch), `src/actor/mod.rs` (`establish` via `connect_checked`, `retry_delay`), `src/state/mod.rs`, `src/state/apply.rs` (`from_handshake` takes the certificate), `src/config.rs` (`ReconnectPolicy` doc), `tests/server_trust.rs` (new), `tests/fixtures/` (CA, leaves, keys, `README.md`) | T13 row | T10, T11, T12 | — |
+| **T16** R1 | `feat(trust): publish the outcome of each certificate check through a watch channel` | `src/trust.rs` (`CertificateOutcome`, `Verdict`), `src/bot.rs` (`watch_certificate`), `src/actor/mod.rs`, `src/connect.rs` (the refused attempt's certificate reaches the actor), `tests/server_trust.rs` | T16 tests | T13 | - |
+| **T17** R2 | `fix(actor): keep the pin out of the generic connection failure record` | `src/actor/mod.rs`, a test with a log capture | T17 test | T13 | - |
+| **T18** R3 | `feat(trust): let a pin remembered from a valid chain only classify` | `src/trust.rs`, `src/connect.rs`, `tests/server_trust.rs` | T18 tests | T13 | - |
+| **T19** R5 | `feat(example): print the server pin in the conformance setup` | `crates/mumble-bot/examples/conformance_setup.rs`, `README.md` | compiles | T13 | - |
 | **T14** conformance | `test(conformance): check the server certificate against Murmur` | `tests/conformance.rs` | compiles (`--no-run`); run by the reviewer | T13 | — |
 | **T15** docs | `docs: record WP-B05` | `README.md` (trust section; snippets compile as doc tests), `src/lib.rs` doc where touched, `docs/WP-B05.md` (work log), `docs/FOLLOW-UPS.md` (close rows) | doc tests | T14 | — |
 
 Order: T0; then T1, T2, T6 (group a) in parallel with T3 (b) and with the fake commit of T8 (c), two at a time; T4
 after T3; T5 after T4; T7 after T5 (it may run in parallel with any of T1, T2, T6 still open); the bot test of T8 after
 T5; T9 (WP-L06 is merged, so it can come as soon as T1-T8 are in); T10; T11 and T12 in parallel (d: disjoint files);
-T13; T14; T15.
+T13; T16, T17, T18, T19 (revision 3, in this order, all after T13); T14; T15.
 
 ---
 
