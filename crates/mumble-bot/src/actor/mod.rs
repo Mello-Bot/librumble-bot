@@ -283,6 +283,15 @@ impl Actor {
                     ConnectError::Handshake("the connection task failed".to_owned()),
                 );
             }
+            Err(Some(Request::Shutdown) | None) => {
+                // The credentials guard inside the task wipes the secrets when the task is aborted. The task is
+                // awaited, so a poll that was running on another worker finishes (and may write the outcome of the
+                // certificate check) before the status becomes `Stopped`.
+                task.abort();
+                let _ = (&mut task).await;
+                self.stopping = true;
+                self.phase = Phase::Stopped;
+            }
             Err(request) => {
                 // A request that is not a shutdown leaves the attempt running.
                 self.phase = Phase::Connecting { attempt, task };
