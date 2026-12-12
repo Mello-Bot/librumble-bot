@@ -18,7 +18,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 mumble-bot-fake.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }
 tokio-rustls.workspace = true
 
 [lints]
