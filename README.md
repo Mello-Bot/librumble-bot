@@ -6,11 +6,58 @@ typed outcomes, built for running many bots inside one tokio runtime.
 | Crate | Purpose |
 | --- | --- |
 | `mumble-bot` | the library |
-| `mumble-bot-fake` | in-process fake Mumble server for tests (not published) |
+| `mumble-bot-fake` | in-process fake Mumble server for tests (test-only, not published) |
 
 Servers supported are those librumble supports (upstream Murmur 1.5 and later). The design is recorded in
 `docs/plans/WP-B01-librumble-bot.md` and `docs/decisions/ADR-0014-librumble-bot.md`; the work logs are
 `docs/WP-B01.md` to `docs/WP-B06.md`, and the open items are in `docs/FOLLOW-UPS.md`.
+
+## Why a separate library
+
+librumble is the protocol layer, and deliberately stays close to libmumble's design: it frames, encrypts and
+decodes, and leaves every policy to its user. Sending a command is fire-and-forget, and whether the server
+applied it is for the caller to work out. That suits a desktop client, where a person watches the result
+(rumble builds on librumble directly).
+
+A bot has no person watching, so this layer adds what an unattended client needs:
+
+- commands with a definite answer: each one is followed by a `Ping` barrier, and what the server sent before
+  the pong becomes `Applied`, `Denied` or `NoEffect`, never a guess;
+- a state cache with snapshots and an ordered event stream;
+- a client-side copy of Murmur's rate limiter, so texts are delayed and not dropped;
+- a connection budget, so reconnecting bots never trigger Murmur's autoban;
+- reconnection with backoff, keep-alive, the official client's UDP and TCP-tunnel fallback, server
+  certificate trust, playback and a blob cache;
+- many bots in one tokio runtime, one actor each.
+
+None of this belongs in a protocol library that a GUI client embeds, so it lives here, on top of librumble,
+which this crate depends on by git.
+
+> [!WARNING]
+> **AI-written code.** This library is "vibe-coded": its code, tests and documentation were written almost
+> entirely by AI coding agents (Claude Code). A human maintainer set the goals, took the design decisions and
+> approved every merge, and the work followed a written process (plans, adversarial reviews, tests,
+> conformance runs against a real Murmur), recorded in `docs/`. No independent human expert has audited the
+> code.
+>
+> Use it at your own risk: it is provided "as is", without warranty of any kind (see the licences). Review it
+> yourself before relying on it where a defect or a security flaw could cause harm.
+
+## Status
+
+Early-stage: the API may still change between releases. The crates are not published on crates.io; depend on
+`mumble-bot` through git, pinned to a tag or a commit:
+
+```toml
+mumble-bot = { git = "https://github.com/Mello-Bot/librumble-bot", tag = "vX.Y.Z" }
+```
+
+## Security
+
+Without `BotConfig::with_trust` a bot accepts every server certificate and sends its password to whoever
+answers, a man in the middle included: configure a `ServerTrust` (see "Trusting the server certificate").
+The open items, security ones included, are listed in `docs/FOLLOW-UPS.md`. Please report vulnerabilities
+privately, through the repository's "Security" tab, rather than in a public issue.
 
 ## `mumble-bot`
 
@@ -360,7 +407,7 @@ recorded (the fake has no UDP path), so the fake's voice relay is pinned only by
 
 ## Developing
 
-See `CLAUDE.md` for the commands and the co-development scheme with librumble.
+See `CLAUDE.md` (the instructions the AI agents follow) for the commands and the co-development scheme with librumble.
 
 ```bash
 CARGO_BUILD_JOBS=2 cargo test -p mumble-bot <filter>            # iteration
@@ -414,6 +461,15 @@ MUMBLE_TEST_HOST=mumble.example.org MUMBLE_TEST_PASSWORD=... cargo run -p mumble
 
 `MUMBLE_TEST_PORT` (default 64738) and `MUMBLE_TEST_USERNAME` (default `mumble-bot-check`) are optional. The password is
 never printed, and a failed step ends the process with status 1 and a message.
+
+## Sources
+
+- [librumble](https://github.com/Mello-Bot/librumble), the protocol library this layer builds on.
+- [Mumble](https://github.com/mumble-voip/mumble), the official client and server: defaults, keep-alive,
+  transport fallback, certificate trust and Murmur's rate limiter and autoban are modelled on them.
+- [libmumble](https://github.com/mumble-voip/libmumble), through librumble.
+- [pymumble-typed](https://github.com/Mello-Bot/pymumble-typed), the reference for the awaitable-command
+  design in the early phases.
 
 ## Licence
 
