@@ -49,7 +49,7 @@ Early-stage: the API may still change between releases. The crates are not publi
 `mumble-bot` through git, pinned to a tag or a commit:
 
 ```toml
-mumble-bot = { git = "https://github.com/Mello-Bot/librumble-bot", tag = "vX.Y.Z" }
+mumble-bot = { git = "https://github.com/Mello-Bot/librumble-bot", tag = "v1.1.18" }
 ```
 
 ## Security
