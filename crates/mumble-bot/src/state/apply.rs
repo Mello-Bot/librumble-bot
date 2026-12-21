@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
+use mumble_client::blob::{BlobKnown, BlobUpdate};
 use mumble_client::handshake::HandshakeOutcome;
 use mumble_client::message::Message;
 use mumble_client::mumble_proto::tcp::{ChannelRemove, ChannelState, ServerConfig, TextMessage, UserRemove, UserState};
@@ -25,10 +26,6 @@ use crate::trust::ServerCertificate;
 
 /// The deepest channel chain any walk follows.
 const MAX_DEPTH: usize = 1024;
-
-/// Murmur sends a comment, description or texture inline when it is shorter than this many UTF-16 units (bytes for
-/// textures), and as a hash otherwise.
-const INLINE_LIMIT: usize = 128;
 
 /// The root channel.
 const ROOT: ChannelId = ChannelId(0);
@@ -650,33 +647,10 @@ fn merge_user(
             changes.insert_if(set(slot, value), field);
         }
     }
-    // A blob reply carries no actor: it answers a `RequestBlob`, whereas a change made by someone has one.
-    let may_be_reply = message.actor.is_none();
-    let comment = message
-        .comment
-        .as_deref()
-        .map(|text| (text.as_bytes(), utf16_units(text)));
-    changes.insert_if(
-        merge_blob(
-            &mut user.comment,
-            comment,
-            message.comment_hash.as_deref(),
-            may_be_reply,
-            out,
-        ),
-        UserField::Comment,
-    );
-    let texture = message.texture.as_deref().map(|bytes| (bytes, bytes.len()));
-    changes.insert_if(
-        merge_blob(
-            &mut user.texture,
-            texture,
-            message.texture_hash.as_deref(),
-            may_be_reply,
-            out,
-        ),
-        UserField::Texture,
-    );
+    let comment = BlobUpdate::comment(message, known(&user.comment));
+    changes.insert_if(merge_blob(&mut user.comment, comment, out), UserField::Comment);
+    let texture = BlobUpdate::texture(message, known(&user.texture));
+    changes.insert_if(merge_blob(&mut user.texture, texture, out), UserField::Texture);
     changes
 }
 
@@ -694,18 +668,9 @@ fn merge_channel(
     if let Some(name) = &message.name {
         changes.insert_if(set(&mut channel.name, name.clone()), ChannelField::Name);
     }
-    let description = message
-        .description
-        .as_deref()
-        .map(|text| (text.as_bytes(), utf16_units(text)));
+    let description = BlobUpdate::description(message, known(&channel.description));
     changes.insert_if(
-        merge_blob(
-            &mut channel.description,
-            description,
-            message.description_hash.as_deref(),
-            true,
-            out,
-        ),
+        merge_blob(&mut channel.description, description, out),
         ChannelField::Description,
     );
     if let Some(temporary) = message.temporary {
@@ -755,41 +720,34 @@ fn known_ids(raw: &[u32], channels: &BTreeMap<ChannelId, Arc<Channel>>) -> BTree
         .collect()
 }
 
-/// Merges a blob (comment, texture or description) into `field`; whether the field changed.
-///
-/// `content` is the inline content with its length in the unit the server compares against [`INLINE_LIMIT`].
-/// Content of at least that length can only be a reply to a `RequestBlob` when `may_be_reply` holds and the field
-/// holds the hash it answers: the content then goes to `out` and the field keeps its hash.
-fn merge_blob(
-    field: &mut BlobField,
-    content: Option<(&[u8], usize)>,
-    hash: Option<&[u8]>,
-    may_be_reply: bool,
-    out: &mut Changes,
-) -> bool {
-    let mut value = field.clone();
-    if let Some((bytes, units)) = content {
-        match field {
-            BlobField::Hash(known) if may_be_reply && units >= INLINE_LIMIT => out.push(Change::BlobReply {
-                hash: known.clone(),
-                content: Arc::from(bytes),
-            }),
-            _ if bytes.is_empty() => value = BlobField::Empty,
-            _ => value = BlobField::Inline(Arc::from(bytes)),
-        }
+/// What librumble must know about `field` to read the next message about it.
+fn known(field: &BlobField) -> BlobKnown {
+    match field {
+        BlobField::Hash(_) => BlobKnown::Hash,
+        BlobField::Empty | BlobField::Inline(_) => BlobKnown::Content,
     }
-    if let Some(hash) = hash {
-        value = if hash.is_empty() {
-            BlobField::Empty
-        } else {
-            BlobField::Hash(BlobHash::new(hash))
-        };
-    }
-    set(field, value)
 }
 
-fn utf16_units(text: &str) -> usize {
-    text.encode_utf16().count()
+/// Merges a blob (comment, texture or description) into `field`; whether the field changed.
+///
+/// The answer to a `RequestBlob` goes to `out` and the field keeps its hash.
+fn merge_blob(field: &mut BlobField, update: BlobUpdate<'_>, out: &mut Changes) -> bool {
+    let value = match update {
+        BlobUpdate::Unchanged => return false,
+        BlobUpdate::Answer(content) => {
+            if let BlobField::Hash(hash) = field {
+                out.push(Change::BlobReply {
+                    hash: hash.clone(),
+                    content: Arc::from(content),
+                });
+            }
+            return false;
+        }
+        BlobUpdate::Cleared => BlobField::Empty,
+        BlobUpdate::Inline(content) => BlobField::Inline(Arc::from(content)),
+        BlobUpdate::Announced(hash) => BlobField::Hash(BlobHash::new(hash)),
+    };
+    set(field, value)
 }
 
 #[cfg(test)]
