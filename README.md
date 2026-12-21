@@ -10,7 +10,7 @@ typed outcomes, built for running many bots inside one tokio runtime.
 
 Servers supported are those librumble supports (upstream Murmur 1.5 and later). The design is recorded in
 `docs/plans/WP-B01-librumble-bot.md` and `docs/decisions/ADR-0014-librumble-bot.md`; the work logs are
-`docs/WP-B01.md` to `docs/WP-B06.md`, and the open items are in `docs/FOLLOW-UPS.md`.
+`docs/WP-B01.md` to `docs/WP-B07.md`, and the open items are in `docs/FOLLOW-UPS.md`.
 
 ## Why a separate library
 
