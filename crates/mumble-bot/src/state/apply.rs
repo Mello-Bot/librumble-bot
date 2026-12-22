@@ -387,7 +387,9 @@ impl StateMut {
             merge_channel(&mut channel, message, &self.channels, out);
             let channel = Arc::new(channel);
             self.channels.insert(id, Arc::clone(&channel));
+            let links = channel.links.clone();
             out.push(Change::ChannelCreated { channel });
+            self.mirror_links(id, &BTreeSet::new(), &links, out);
             return Ok(());
         };
         let mut updated = (*existing).clone();
@@ -406,13 +408,42 @@ impl StateMut {
         if !changes.is_empty() {
             let channel = Arc::new(updated);
             self.channels.insert(id, Arc::clone(&channel));
+            let (before, after) = (existing.links.clone(), channel.links.clone());
             out.push(Change::ChannelUpdated {
                 channel,
                 previous: existing,
                 changes,
             });
+            self.mirror_links(id, &before, &after, out);
         }
         Ok(())
+    }
+
+    /// Brings the other end of the links of `id` in line, after they changed from `before` to `after`: Murmur announces a
+    /// link, and its end, on one of the two channels only.
+    fn mirror_links(
+        &mut self,
+        id: ChannelId,
+        before: &BTreeSet<ChannelId>,
+        after: &BTreeSet<ChannelId>,
+        out: &mut Changes,
+    ) {
+        for other in before.symmetric_difference(after).copied() {
+            let linked = after.contains(&other);
+            let in_line = self
+                .channels
+                .get(&other)
+                .is_none_or(|channel| channel.links.contains(&id) == linked);
+            if !in_line {
+                self.update_channel(other, ChannelField::Links, out, |channel| {
+                    if linked {
+                        channel.links.insert(id);
+                    } else {
+                        channel.links.remove(&id);
+                    }
+                });
+            }
+        }
     }
 
     fn apply_channel_remove(&mut self, message: ChannelRemove, out: &mut Changes) {
@@ -985,7 +1016,10 @@ mod tests {
                 ..ChannelState::default()
             },
         );
-        assert!(matches!(changes.as_slice(), [Change::ChannelUpdated { .. }]));
+        assert!(matches!(
+            changes.as_slice(),
+            [Change::ChannelUpdated { .. }, Change::ChannelUpdated { .. }]
+        ));
         assert!(state.channel(ChannelId(1)).unwrap().links.contains(&ChannelId(2)));
     }
 
@@ -1348,6 +1382,39 @@ mod tests {
     }
 
     #[test]
+    fn a_link_has_two_ends() {
+        let mut state = connected();
+        apply_channel(&mut state, channel_msg(0, None));
+        apply_channel(&mut state, channel_msg(1, Some(0)));
+        apply_channel(&mut state, channel_msg(2, Some(0)));
+        let linked = |state: &StateMut, id: u32, other: u32| {
+            let channel = state.channel(ChannelId(id)).unwrap();
+            channel.links.contains(&ChannelId(other))
+        };
+        // Murmur names one end only, and not always the same one.
+        let changes = apply_channel(
+            &mut state,
+            ChannelState {
+                channel_id: Some(1),
+                links_add: vec![2],
+                ..ChannelState::default()
+            },
+        );
+        assert_eq!(changes.len(), 2, "both channels changed");
+        assert!(linked(&state, 1, 2) && linked(&state, 2, 1));
+        let changes = apply_channel(
+            &mut state,
+            ChannelState {
+                channel_id: Some(2),
+                links_remove: vec![1],
+                ..ChannelState::default()
+            },
+        );
+        assert_eq!(changes.len(), 2, "both channels changed");
+        assert!(!linked(&state, 1, 2) && !linked(&state, 2, 1));
+    }
+
+    #[test]
     fn channel_links_replace_add_and_remove() {
         let mut state = connected();
         apply_channel(&mut state, channel_msg(0, None));
@@ -1380,7 +1447,7 @@ mod tests {
                 ..ChannelState::default()
             },
         );
-        assert!(matches!(changes.as_slice(), [Change::ChannelUpdated { .. }]));
+        assert_eq!(changes.len(), 3, "the channel and the other end of each link");
         assert_eq!(links(&state), [3, 4]);
         let changes = apply_channel(
             &mut state,
