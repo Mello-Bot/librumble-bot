@@ -38,7 +38,6 @@ pub mod trust;
 pub mod voice;
 
 mod actor;
-mod backoff;
 mod blob;
 mod blob_store;
 mod clock;
