@@ -30,7 +30,7 @@ use crate::stats::StatsAtomics;
 /// One Opus packet of another user, as the server relayed it.
 ///
 /// The audio is user content: `Debug` prints its length, never the bytes.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub struct VoicePacket {
     /// The speaker's session, the number the state cache and the server use.
@@ -43,6 +43,9 @@ pub struct VoicePacket {
     pub is_terminator: bool,
     /// The context the audio was sent in: 0 normal speech, 1 shout, 2 whisper, 3 channel listener.
     pub context: u32,
+    /// How loud the server asks to play it, a factor that is finite and above zero: 1.0 for unchanged. Not applied to
+    /// `opus`, and without a ceiling.
+    pub volume_adjustment: f32,
 }
 
 impl fmt::Debug for VoicePacket {
@@ -53,6 +56,7 @@ impl fmt::Debug for VoicePacket {
             .field("opus", &crate::redact::Len(self.opus.len()))
             .field("is_terminator", &self.is_terminator)
             .field("context", &self.context)
+            .field("volume_adjustment", &self.volume_adjustment)
             .finish()
     }
 }
@@ -133,46 +137,20 @@ impl RawSink {
     ///
     /// The sender is checked against the latest published snapshot, so a user whose arrival the actor has not
     /// published yet is not known; the first packet of a talk spurt that races its `UserJoined` is lost.
+    /// The payload is copied into the packet's [`Bytes`] only once the sender is known, so a packet nobody asked for
+    /// costs nothing.
     pub(crate) fn deliver_ref(&self, event: RawVoiceEventRef<'_>) -> Delivery {
         let RawVoiceEventRef::Audio {
             sender_session,
             frame_number,
             context,
+            volume_adjustment,
             opus_data,
             is_terminator,
         } = event
         else {
             return Delivery::NotAudio;
         };
-        self.deliver_audio(sender_session, frame_number, context, opus_data, is_terminator)
-    }
-
-    /// [`RawSink::deliver_ref`] for an owned event, which the unit tests build.
-    #[cfg(test)]
-    pub(crate) fn deliver(&self, event: RawVoiceEvent) -> Delivery {
-        let RawVoiceEvent::Audio {
-            sender_session,
-            frame_number,
-            context,
-            opus_data,
-            is_terminator,
-        } = event
-        else {
-            return Delivery::NotAudio;
-        };
-        self.deliver_audio(sender_session, frame_number, context, &opus_data, is_terminator)
-    }
-
-    /// The sender check and the queueing of an audio packet. The payload is copied into the packet's [`Bytes`] only
-    /// once the sender is known, so a packet nobody asked for costs nothing.
-    fn deliver_audio(
-        &self,
-        sender_session: u32,
-        frame_number: u64,
-        context: u32,
-        opus_data: &[u8],
-        is_terminator: bool,
-    ) -> Delivery {
         let sender = SessionId(sender_session);
         // The borrow is a read lock held for the lookup only.
         if self.snapshots.borrow().user(sender).is_none() {
@@ -193,9 +171,33 @@ impl RawSink {
             opus: Bytes::copy_from_slice(opus_data),
             is_terminator,
             context,
+            volume_adjustment,
         });
         self.counters.add_voice_packet_received();
         Delivery::Queued
+    }
+
+    /// [`RawSink::deliver_ref`] for an owned event, which the unit tests build.
+    #[cfg(test)]
+    pub(crate) fn deliver(&self, event: &RawVoiceEvent) -> Delivery {
+        self.deliver_ref(match event {
+            RawVoiceEvent::Audio {
+                sender_session,
+                frame_number,
+                context,
+                volume_adjustment,
+                opus_data,
+                is_terminator,
+            } => RawVoiceEventRef::Audio {
+                sender_session: *sender_session,
+                frame_number: *frame_number,
+                context: *context,
+                volume_adjustment: *volume_adjustment,
+                opus_data,
+                is_terminator: *is_terminator,
+            },
+            RawVoiceEvent::Ping { timestamp } => RawVoiceEventRef::Ping { timestamp: *timestamp },
+        })
     }
 }
 
@@ -319,6 +321,7 @@ mod tests {
             sender_session: sender,
             frame_number,
             context: 0,
+            volume_adjustment: 1.0,
             opus_data: vec![7, 8, 9],
             is_terminator: false,
         }
@@ -365,17 +368,17 @@ mod tests {
     #[test]
     fn raw_receive_only_for_known_sessions() {
         let (sink, mut packets, publisher, stats) = sink(8, &[5]);
-        assert_eq!(sink.deliver(audio(5, 0)), Delivery::Queued);
-        assert_eq!(sink.deliver(audio(6, 0)), Delivery::UnknownSender);
+        assert_eq!(sink.deliver(&audio(5, 0)), Delivery::Queued);
+        assert_eq!(sink.deliver(&audio(6, 0)), Delivery::UnknownSender);
         let got = packets.try_recv().expect("the packet of the known session");
         assert_eq!(got.sender, SessionId(5));
         assert!(packets.try_recv().is_none(), "nothing of the unknown session");
         // A user that appears in a later snapshot is known from then on.
         publisher.send_replace(state_with(&[5, 6]));
-        assert_eq!(sink.deliver(audio(6, 2)), Delivery::Queued);
+        assert_eq!(sink.deliver(&audio(6, 2)), Delivery::Queued);
         // A user that leaves is unknown again.
         publisher.send_replace(state_with(&[6]));
-        assert_eq!(sink.deliver(audio(5, 4)), Delivery::UnknownSender);
+        assert_eq!(sink.deliver(&audio(5, 4)), Delivery::UnknownSender);
         let counters = stats.snapshot();
         assert_eq!(
             (counters.voice_packets_received, counters.voice_packets_dropped),
@@ -387,7 +390,7 @@ mod tests {
     #[test]
     fn a_full_queue_drops_and_counts_and_recovers_when_read() {
         let (sink, mut packets, _publisher, stats) = sink(2, &[5]);
-        let outcomes: Vec<Delivery> = (0..5).map(|n| sink.deliver(audio(5, n * 2))).collect();
+        let outcomes: Vec<Delivery> = (0..5).map(|n| sink.deliver(&audio(5, n * 2))).collect();
         assert_eq!(
             outcomes,
             [
@@ -407,7 +410,7 @@ mod tests {
         assert_eq!(packets.try_recv().map(|p| p.frame_number), Some(0));
         assert_eq!(packets.try_recv().map(|p| p.frame_number), Some(2));
         assert!(packets.try_recv().is_none());
-        assert_eq!(sink.deliver(audio(5, 10)), Delivery::Queued, "room again once read");
+        assert_eq!(sink.deliver(&audio(5, 10)), Delivery::Queued, "room again once read");
     }
 
     #[test]
@@ -417,14 +420,16 @@ mod tests {
             sender_session: 5,
             frame_number: 42,
             context: 2,
+            volume_adjustment: 0.5,
             opus_data: vec![1, 2, 3, 4],
             is_terminator: true,
         };
-        assert_eq!(sink.deliver(event), Delivery::Queued);
+        assert_eq!(sink.deliver(&event), Delivery::Queued);
         let packet = packets.try_recv().unwrap();
         assert_eq!(packet.sender, SessionId(5));
         assert_eq!(packet.frame_number, 42);
         assert_eq!(packet.context, 2);
+        assert!((packet.volume_adjustment - 0.5).abs() < f32::EPSILON);
         assert!(packet.is_terminator);
         assert_eq!(&packet.opus[..], &[1, 2, 3, 4]);
     }
@@ -432,7 +437,7 @@ mod tests {
     #[test]
     fn pings_are_not_packets() {
         let (sink, mut packets, _publisher, stats) = sink(4, &[5]);
-        assert_eq!(sink.deliver(RawVoiceEvent::Ping { timestamp: 1 }), Delivery::NotAudio);
+        assert_eq!(sink.deliver(&RawVoiceEvent::Ping { timestamp: 1 }), Delivery::NotAudio);
         assert!(packets.try_recv().is_none());
         assert_eq!(stats.snapshot().voice_packets_received, 0);
     }
@@ -441,7 +446,7 @@ mod tests {
     fn a_consumer_that_is_gone_is_not_an_error_or_a_drop() {
         let (sink, packets, _publisher, stats) = sink(4, &[5]);
         drop(packets);
-        assert_eq!(sink.deliver(audio(5, 0)), Delivery::NoConsumer);
+        assert_eq!(sink.deliver(&audio(5, 0)), Delivery::NoConsumer);
         let counters = stats.snapshot();
         assert_eq!(
             (counters.voice_packets_received, counters.voice_packets_dropped),
@@ -457,6 +462,7 @@ mod tests {
             opus: Bytes::from_static(&[0xAB, 0xCD, 0xEF, 0x12]),
             is_terminator: false,
             context: 0,
+            volume_adjustment: 1.0,
         };
         let text = format!("{packet:?} {packet:#?}");
         assert!(text.contains("<4 bytes>"), "{text}");
