@@ -12,13 +12,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use mumble_client::backoff::Backoff;
 use mumble_client::message::Message;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
 
 use self::live::Live;
-use crate::backoff::Backoff;
 use crate::blob::BlobCache;
 use crate::blob_store::BlobStore;
 use crate::bot::ConnectionStatus;
@@ -179,7 +179,7 @@ impl Actor {
             certificate: Arc::new(certificate),
             udp_broken: Arc::default(),
             store,
-            backoff: Backoff::new(&config.reconnect),
+            backoff: config.reconnect.backoff(),
             state: StateMut::disconnected(limits),
             config,
             connector,
@@ -576,15 +576,11 @@ mod tests {
     fn a_limit_refusal_follows_the_reject_policy() {
         for error in limit_refusals() {
             let policy = policy_with(RejectPolicy::Stop);
-            assert_eq!(
-                retry_delay(&policy, &mut Backoff::new(&policy), &error),
-                None,
-                "{error:?}"
-            );
+            assert_eq!(retry_delay(&policy, &mut policy.backoff(), &error), None, "{error:?}");
 
             // The default policy waits the (jittered) maximum, at least half of it.
             let policy = policy_with(RejectPolicy::SlowRetry);
-            let slow = retry_delay(&policy, &mut Backoff::new(&policy), &error).unwrap();
+            let slow = retry_delay(&policy, &mut policy.backoff(), &error).unwrap();
             assert!(
                 slow >= policy.max_delay / 2 && slow <= policy.max_delay,
                 "{error:?}: {slow:?}"
@@ -592,7 +588,7 @@ mod tests {
 
             // `Retry` is the normal backoff: the first delay is within the initial delay.
             let policy = policy_with(RejectPolicy::Retry);
-            let normal = retry_delay(&policy, &mut Backoff::new(&policy), &error).unwrap();
+            let normal = retry_delay(&policy, &mut policy.backoff(), &error).unwrap();
             assert!(normal <= policy.initial_delay, "{error:?}: {normal:?}");
         }
     }
@@ -606,7 +602,7 @@ mod tests {
             ConnectError::Handshake(ProtocolError::FrameTooLarge { length: 1 }),
             ConnectError::Internal,
         ] {
-            let delay = retry_delay(&policy, &mut Backoff::new(&policy), &error).unwrap();
+            let delay = retry_delay(&policy, &mut policy.backoff(), &error).unwrap();
             assert!(delay <= policy.initial_delay, "{error:?}: {delay:?}");
         }
     }
@@ -618,7 +614,7 @@ mod tests {
             ..policy_with(RejectPolicy::Retry)
         };
         for error in limit_refusals() {
-            assert_eq!(retry_delay(&policy, &mut Backoff::new(&policy), &error), None);
+            assert_eq!(retry_delay(&policy, &mut policy.backoff(), &error), None);
         }
     }
 }

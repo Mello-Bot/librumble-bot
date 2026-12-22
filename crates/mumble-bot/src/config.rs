@@ -12,6 +12,7 @@ use std::time::Duration;
 use rustls::pki_types::ServerName;
 use thiserror::Error;
 
+use mumble_client::backoff::Backoff;
 use mumble_client::tcp::FrameLimit;
 
 use crate::budget::ConnectionBudget;
@@ -598,6 +599,11 @@ impl Timeouts {
 }
 
 impl ReconnectPolicy {
+    /// The delays of this policy, starting at the first.
+    pub(crate) fn backoff(&self) -> Backoff {
+        Backoff::new(self.initial_delay, self.max_delay).with_reset_after(self.reset_after)
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         if self.initial_delay.is_zero() {
             return Err(ConfigError::InvalidTimeout("reconnect.initial_delay"));

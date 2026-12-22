@@ -883,6 +883,26 @@ mod tests {
         let wrong_password = RejectKind::from(Library::WrongServerPassword);
         assert_eq!(wrong_password, RejectKind::WrongServerPassword);
         assert!(wrong_password.is_configuration());
+        // One rule for every client: the bot's type is its own, its answer is the library's.
+        for kind in [
+            Library::None,
+            Library::WrongVersion,
+            Library::InvalidUsername,
+            Library::WrongUserPassword,
+            Library::WrongServerPassword,
+            Library::UsernameInUse,
+            Library::ServerFull,
+            Library::NoCertificate,
+            Library::AuthenticatorFail,
+            Library::NoNewConnections,
+            Library::Unknown(99),
+        ] {
+            assert_eq!(
+                RejectKind::from(kind).is_configuration(),
+                kind.is_configuration(),
+                "{kind:?}"
+            );
+        }
         assert_eq!(RejectKind::from(Library::None), RejectKind::None);
         assert_eq!(RejectKind::from(Library::Unknown(99)), RejectKind::Unknown(99));
         for transient in [
