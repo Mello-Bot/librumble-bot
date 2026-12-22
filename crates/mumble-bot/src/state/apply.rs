@@ -644,7 +644,9 @@ fn merge_user(
         changes.insert_if(set(&mut user.name, name.clone()), UserField::Name);
     }
     if let Some(id) = message.user_id {
-        changes.insert_if(set(&mut user.registered_id, Some(id)), UserField::RegisteredId);
+        // Murmur writes -1 when a registration is removed.
+        let id = Some(id).filter(|id| *id != u32::MAX);
+        changes.insert_if(set(&mut user.registered_id, id), UserField::RegisteredId);
     }
     if let Some(hash) = &message.hash {
         changes.insert_if(set(&mut user.cert_hash, Some(hash.clone())), UserField::CertHash);
@@ -856,6 +858,19 @@ mod tests {
         assert_eq!(user.channel, ChannelId(3));
         assert!(user.self_mute && !user.mute);
         assert!(Arc::ptr_eq(user, state.user(SessionId(10)).unwrap()));
+    }
+
+    #[test]
+    fn a_removed_registration_is_forgotten() {
+        let mut state = connected();
+        let with_id = |id| UserState {
+            user_id: Some(id),
+            ..user_msg(10)
+        };
+        apply_user(&mut state, with_id(4));
+        let changes = apply_user(&mut state, with_id(u32::MAX));
+        assert_eq!(changes.len(), 1);
+        assert_eq!(state.user(SessionId(10)).unwrap().registered_id, None);
     }
 
     #[test]
