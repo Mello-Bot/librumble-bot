@@ -17,3 +17,5 @@ Move the bot's `rev`. No change in near's code.
 ## Checks
 
 - `cargo test --workspace`, `clippy --workspace --all-targets -D warnings`, `fmt --check`, `cargo doc`, `cargo deny check`.
+- The conformance suite against disposable Murmur 1.5.939 containers: the 41 tests pass, the two reconnect storms each alone on
+  a fresh container.
