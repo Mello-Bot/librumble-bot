@@ -292,14 +292,16 @@ fn codec_channels(channels: AudioChannels) -> Channels {
     }
 }
 
-/// The voice session of a connection: the Opus encoder (CBR, so that no peak crosses the server's bandwidth check)
-/// over the crypto state from `CryptSetup`.
-fn build_session(
-    channels: AudioChannels,
-    crypt_setup: Option<&SecretCryptSetup>,
-    server_version: Option<&Version>,
-) -> Result<VoiceSession, VoiceUnavailable> {
-    let crypt_setup = crypt_setup.ok_or(VoiceUnavailable::NoCryptSetup)?;
+/// The share of packets, in percent, that the encoder expects to get lost.
+///
+/// Opus then relies less on earlier packets, so that a lost one harms the next ones less. For music at the bot's bitrates
+/// it costs almost nothing when no packet is lost (librumble, `porting/WP-L14.md`). In-band copies stay off
+/// (`InbandFec::Off`, the default): for them libopus leaves its music mode, which sounds worse.
+const EXPECTED_PACKET_LOSS_PERCENT: u8 = 5;
+
+/// The Opus encoder of a connection: made for music, with constant bitrate, so that no peak crosses the server's
+/// bandwidth check, and with [`EXPECTED_PACKET_LOSS_PERCENT`].
+fn build_encoder(channels: AudioChannels) -> Result<Encoder, VoiceUnavailable> {
     let mut encoder = Encoder::new(codec_channels(channels), SAMPLE_RATE, Preset::Audio).map_err(|error| {
         warn!(?error, "the Opus encoder could not be created");
         VoiceUnavailable::EncoderFailed
@@ -308,6 +310,23 @@ fn build_session(
         warn!(?error, "the Opus encoder refused constant bitrate");
         VoiceUnavailable::EncoderFailed
     })?;
+    encoder
+        .set_expected_packet_loss(EXPECTED_PACKET_LOSS_PERCENT)
+        .map_err(|error| {
+            warn!(?error, "the Opus encoder refused the expected packet loss");
+            VoiceUnavailable::EncoderFailed
+        })?;
+    Ok(encoder)
+}
+
+/// The voice session of a connection: the encoder of [`build_encoder`] over the crypto state from `CryptSetup`.
+fn build_session(
+    channels: AudioChannels,
+    crypt_setup: Option<&SecretCryptSetup>,
+    server_version: Option<&Version>,
+) -> Result<VoiceSession, VoiceUnavailable> {
+    let crypt_setup = crypt_setup.ok_or(VoiceUnavailable::NoCryptSetup)?;
+    let encoder = build_encoder(channels)?;
     let session = VoiceSession::new(crypt_setup, server_version, encoder).map_err(|error| {
         // The error never carries key material.
         debug!(?error, "no voice session from the CryptSetup");
@@ -403,5 +422,27 @@ impl VoiceLink {
             return request;
         }
         std::future::pending().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mumble_client::codec::InbandFec;
+
+    use super::*;
+
+    #[test]
+    fn the_encoder_is_set_up_for_music_over_a_lossy_network() {
+        for (channels, expected) in [
+            (AudioChannels::Mono, Channels::Mono),
+            (AudioChannels::Stereo, Channels::Stereo),
+        ] {
+            let encoder = build_encoder(channels).unwrap();
+            assert_eq!(encoder.channels(), expected);
+            assert_eq!(encoder.preset(), Preset::Audio);
+            assert_eq!(encoder.vbr(), Vbr::Off);
+            assert_eq!(encoder.expected_packet_loss(), 5);
+            assert_eq!(encoder.inband_fec(), InbandFec::Off);
+        }
     }
 }
